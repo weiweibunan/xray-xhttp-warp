@@ -35,7 +35,7 @@ echo -e "${GREEN}    Xray 容器/NAT 穿透模式安装向导 (Cloudflare Tunnel
 echo -e "${BLUE}====================================================================${PLAIN}"
 echo -e "${CYAN}说明：此模式利用 Cloudflare 官方隧道从容器内部主动向外建立连接，${PLAIN}"
 echo -e "${CYAN}      无需容器开放任何公网端口，本地无需申请 SSL 证书；${PLAIN}"
-echo -e "${CYAN}      同时集成纯用户态 WireGuard WARP 出口，强制 IPv6 解锁 OpenAI / Gemini！${PLAIN}"
+echo -e "${CYAN}      同时优先启用 Xray 原生 WARP MASQUE 出口（失败自动回退 WireGuard），强制 IPv6 解锁 OpenAI / Gemini！${PLAIN}"
 echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
 
 # 1-3. 交互式输入 Token、域名与本地监听端口，以及可选复用 UUID
@@ -48,12 +48,12 @@ echo -e "配置确认："
 echo -e "  - 隧道域名 : ${CYAN}${CF_DOMAIN}${PLAIN}"
 echo -e "  - 本地端口 : ${CYAN}127.0.0.1:${LOCAL_PORT}${PLAIN}"
 echo -e "  - 用户 UUID: ${CYAN}${UUID}${PLAIN}"
-echo -e "  - AI 分流  : ${GREEN}OpenAI + Gemini -> Cloudflare WARP (WireGuard ForceIPv6)${PLAIN}"
+echo -e "  - AI 分流  : ${GREEN}OpenAI + Gemini -> Cloudflare WARP (优先 Xray 原生 MASQUE H3 ForceIPv6)${PLAIN}"
 echo -e "  - 运行环境 : $(is_systemd && echo "${GREEN}标准系统 (Systemd)${PLAIN}" || echo "${YELLOW}轻量容器/沙箱 (进程自守护)${PLAIN}")"
 echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
 
 log_ok "\n>>> [TUNNEL 1/6] 安装必要系统依赖..."
-install_pkg curl unzip procps ca-certificates jq
+install_pkg curl unzip procps ca-certificates jq openssl
 ensure_net_tools
 
 if ! resolve_free_port tcp "$LOCAL_PORT" "本地隧道 TCP" "如 8080/18080"; then
@@ -261,28 +261,59 @@ try_warp_official_api() {
     return 1
 }
 
-log_ok ">>> [TUNNEL 4/6] 配置 Cloudflare WARP 原生 WireGuard 出口分流..."
-WARP_READY=false
-if try_load_cached_warp; then
-    WARP_READY=true
-    log_ok "✅ 已复用本地缓存的 Cloudflare WARP 凭据。"
-elif try_warp_official_cli; then
-    WARP_READY=true
-    log_ok "✅ 已通过官方 cloudflare-warp 客户端获取专属 WARP 凭据。"
-elif try_warp_official_api; then
-    WARP_READY=true
-    log_ok "✅ 已通过 Cloudflare 官方注册接口获取轻量 WARP 凭据。"
+log_ok ">>> [TUNNEL 4/6] 配置 Cloudflare WARP 出口分流 (优先 Xray 原生 MASQUE，失败回退 WireGuard)..."
+WARP_BACKEND_USED="none"
+MASQUE_OUTBOUND_JSON=""
+if register_warp_masque_credentials "h3" 0; then
+    _cand_mq=$(build_warp_masque_outbound_json "h3")
+    _test_mq_cfg=$(mktemp /tmp/xray-mq-test.XXXXXX.json)
+    if jq -cn --argjson mq "$_cand_mq" '{outbounds:[$mq]}' > "$_test_mq_cfg" && \
+       XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$_test_mq_cfg" >/dev/null 2>&1; then
+        MASQUE_OUTBOUND_JSON="$_cand_mq"
+        WARP_BACKEND_USED="masque"
+        log_ok "✅ Cloudflare WARP 原生 MASQUE (H3) 凭据就绪 (Endpoint: ${MASQUE_EP_V4}:443, IPv6: ${MASQUE_V6})！"
+    else
+        log_warn "⚠️ 当前 Xray 内核不支持原生 MASQUE 出站，将回退至 WireGuard 方案。"
+    fi
+    rm -f "$_test_mq_cfg"
+else
+    log_warn "⚠️ Cloudflare WARP MASQUE 注册失败，将尝试回退至 WireGuard 方案..."
 fi
 
-if [ "$WARP_READY" = "true" ]; then
-    WARP_ENDPOINT="$WARP_EP_V4"
-    if ! has_ipv4 && has_ipv6; then
-        WARP_ENDPOINT="$WARP_EP_V6"
+if [ "$WARP_BACKEND_USED" = "masque" ]; then
+    WARP_OUTBOUND_JSON=""
+    WARP_ROUTING_RULE='{
+        "type": "field",
+        "outboundTag": "warp-ipv6-out",
+        "domain": [
+          "geosite:openai",
+          "geosite:google-deepmind"
+        ]
+      },'
+    WARP_ENABLED_FLAG="1"
+else
+    WARP_READY=false
+    if try_load_cached_warp; then
+        WARP_READY=true
+        log_ok "✅ 已复用本地缓存的 Cloudflare WARP WireGuard 凭据。"
+    elif try_warp_official_cli; then
+        WARP_READY=true
+        log_ok "✅ 已通过官方 cloudflare-warp 客户端获取原生 WireGuard 凭据。"
+    elif try_warp_official_api; then
+        WARP_READY=true
+        log_ok "✅ 已通过 Cloudflare 官方注册接口获取轻量 WireGuard 凭据。"
     fi
-    RESERVED_LINE=""
-    [ -n "$WARP_RESERVED_JSON" ] && RESERVED_LINE="\"reserved\": ${WARP_RESERVED_JSON},"
 
-    WARP_OUTBOUND_JSON="{
+    if [ "$WARP_READY" = "true" ]; then
+        WARP_BACKEND_USED="wireguard"
+        WARP_ENDPOINT="$WARP_EP_V4"
+        if ! has_ipv4 && has_ipv6; then
+            WARP_ENDPOINT="$WARP_EP_V6"
+        fi
+        RESERVED_LINE=""
+        [ -n "$WARP_RESERVED_JSON" ] && RESERVED_LINE="\"reserved\": ${WARP_RESERVED_JSON},"
+
+        WARP_OUTBOUND_JSON="{
       \"tag\": \"warp-ipv6-out\",
       \"protocol\": \"freedom\",
       \"streamSettings\": {
@@ -323,7 +354,7 @@ if [ "$WARP_READY" = "true" ]; then
         \"mtu\": 1280
       }
     },"
-    WARP_ROUTING_RULE='{
+        WARP_ROUTING_RULE='{
         "type": "field",
         "outboundTag": "warp-ipv6-out",
         "domain": [
@@ -331,13 +362,14 @@ if [ "$WARP_READY" = "true" ]; then
           "geosite:google-deepmind"
         ]
       },'
-    WARP_ENABLED_FLAG="1"
-    log_ok "✅ Cloudflare WARP WireGuard 凭据就绪 (Endpoint: ${WARP_ENDPOINT}, IPv6: ${WARP_IPV6})！"
-else
-    log_warn "⚠️ 未能获取到有效的 Cloudflare WARP 凭据，AI 流量将暂退化为直连出站。"
-    WARP_OUTBOUND_JSON=""
-    WARP_ROUTING_RULE=""
-    WARP_ENABLED_FLAG="0"
+        WARP_ENABLED_FLAG="1"
+        log_ok "✅ Cloudflare WARP WireGuard 兜底凭据就绪 (Endpoint: ${WARP_ENDPOINT}, IPv6: ${WARP_IPV6})！"
+    else
+        log_warn "⚠️ 未能获取到有效的 Cloudflare WARP 凭据，AI 流量将暂退化为直连出站。"
+        WARP_OUTBOUND_JSON=""
+        WARP_ROUTING_RULE=""
+        WARP_ENABLED_FLAG="0"
+    fi
 fi
 
 log_ok ">>> [TUNNEL 5/6] 生成并校验隧道入栈 Xray 配置..."
@@ -438,6 +470,18 @@ cat > "$TMP_CFG" << JSON
   }
 }
 JSON
+
+if [ "$WARP_BACKEND_USED" = "masque" ]; then
+    jq --argjson mq "$MASQUE_OUTBOUND_JSON" '
+      .outbounds = [
+        {"tag": "direct", "protocol": "freedom"},
+        {"tag": "warp-ipv6-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": "warp-masque"}}},
+        {"tag": "warp-ipv4-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "warp-masque"}}},
+        $mq,
+        {"tag": "block", "protocol": "blackhole"}
+      ]
+    ' "$TMP_CFG" > "${TMP_CFG}.mq" && mv -f "${TMP_CFG}.mq" "$TMP_CFG"
+fi
 
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
 

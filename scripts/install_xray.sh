@@ -38,16 +38,43 @@ log_ok ">>> [XRAY 1/5] 安装必要系统依赖..."
 install_pkg curl unzip openssl jq ca-certificates
 ensure_net_tools
 
-SOCKS_PORT=""
-if command -v warp-cli >/dev/null 2>&1; then
-    SOCKS_PORT=$(warp-cli --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+WARP_BACKEND=$(echo "${WARP_BACKEND:-}" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+if [ -z "$WARP_BACKEND" ]; then
+    if command -v warp-cli >/dev/null 2>&1 && systemctl is-active --quiet warp-svc 2>/dev/null; then
+        WARP_BACKEND="socks"
+    elif [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '.outbounds[]? | select(.protocol == "masque")' "$XRAY_CONFIG" >/dev/null 2>&1; then
+        WARP_BACKEND="masque"
+    elif command -v warp-cli >/dev/null 2>&1; then
+        WARP_BACKEND="socks"
+    else
+        echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
+        echo -e "未检测到运行中的 warp-svc，请选择 WARP 接入方式："
+        echo -e "  ${GREEN}1.${PLAIN} 对接 Cloudflare 官方 WARP SOCKS5 (需先/稍后安装 warp-svc) [默认]"
+        echo -e "  ${GREEN}2.${PLAIN} Xray 原生 MASQUE 出站 (免装官方客户端，本地自动注册 P-256 凭据)"
+        _wb_choice=""
+        if read_tty -p "请输入选项 [1-2，默认 1]: " _wb_choice; then
+            _wb_choice=$(echo "$_wb_choice" | tr -d ' \t\r\n')
+            [ "$_wb_choice" = "2" ] && WARP_BACKEND="masque"
+        fi
+        [ -z "$WARP_BACKEND" ] && WARP_BACKEND="socks"
+    fi
+elif [ "$WARP_BACKEND" != "masque" ]; then
+    WARP_BACKEND="socks"
 fi
-if [ -z "$SOCKS_PORT" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-    SOCKS_PORT=$(jq -r '.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
-fi
-[ -z "$SOCKS_PORT" ] && SOCKS_PORT=40000
-if ! command -v warp-cli >/dev/null 2>&1 || ! systemctl is-active --quiet warp-svc 2>/dev/null; then
-    log_warn "⚠️ 未检测到运行中的 WARP SOCKS5 服务 (127.0.0.1:${SOCKS_PORT})，OpenAI/Gemini 分流需先运行 install.sh warp 安装并启动 WARP。"
+
+SOCKS_PORT=40000
+if [ "$WARP_BACKEND" = "socks" ]; then
+    SOCKS_PORT=""
+    if command -v warp-cli >/dev/null 2>&1; then
+        SOCKS_PORT=$(warp-cli --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+    fi
+    if [ -z "$SOCKS_PORT" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        SOCKS_PORT=$(jq -r '.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    fi
+    [ -z "$SOCKS_PORT" ] && SOCKS_PORT=40000
+    if ! command -v warp-cli >/dev/null 2>&1 || ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+        log_warn "⚠️ 未检测到运行中的 WARP SOCKS5 服务 (127.0.0.1:${SOCKS_PORT})，OpenAI/Gemini 分流需先运行 install.sh warp 或改用 Xray 原生 MASQUE。"
+    fi
 fi
 PORT_H3=8443
 PORT_XC=443
@@ -321,6 +348,25 @@ cat > "$TMP_CFG" << JSON
 }
 JSON
 
+if [ "$WARP_BACKEND" = "masque" ]; then
+    log_info ">>> 正在本地生成 ECDSA P-256 密钥并向 Cloudflare 官方接口注册 MASQUE 凭据..."
+    if ! register_warp_masque_credentials "h3" 0; then
+        log_err "❌ 注册 Cloudflare WARP MASQUE 凭据失败，无法继续生成配置！"
+        exit 1
+    fi
+    MASQUE_OUTBOUND_JSON=$(build_warp_masque_outbound_json "h3")
+    jq --argjson mq "$MASQUE_OUTBOUND_JSON" '
+      .outbounds = [
+        {"tag": "direct", "protocol": "freedom"},
+        {"tag": "warp-ipv6-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": "warp-masque"}}},
+        {"tag": "warp-ipv4-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "warp-masque"}}},
+        $mq,
+        {"tag": "block", "protocol": "blackhole"}
+      ]
+    ' "$TMP_CFG" > "${TMP_CFG}.mq" && mv -f "${TMP_CFG}.mq" "$TMP_CFG"
+    log_ok "✅ Cloudflare WARP MASQUE 凭据已就绪 (Endpoint: ${MASQUE_EP_V4}:443, IPv6: ${MASQUE_V6})！"
+fi
+
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
 
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
@@ -347,12 +393,19 @@ else
 fi
 
 log_ok ">>> [XRAY 5/5] 配置 Systemd 服务与开机自启动..."
+XRAY_SVC_AFTER="network.target nss-lookup.target warp-svc.service"
+XRAY_SVC_WANTS="Wants=warp-svc.service"
+if [ "$WARP_BACKEND" = "masque" ]; then
+    XRAY_SVC_AFTER="network.target nss-lookup.target"
+    XRAY_SVC_WANTS=""
+fi
+
 cat > /etc/systemd/system/xray.service << SERVICE
 [Unit]
 Description=Xray Service
 Documentation=https://github.com/xtls
-After=network.target nss-lookup.target warp-svc.service
-Wants=warp-svc.service
+After=${XRAY_SVC_AFTER}
+${XRAY_SVC_WANTS}
 
 [Service]
 User=root

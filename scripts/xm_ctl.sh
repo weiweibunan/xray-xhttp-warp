@@ -21,6 +21,7 @@ XRAY_ASSET_DIR="/usr/local/share/xray"
 CONFIG="/etc/xray/config.json"
 TUNNEL_CONF="/etc/xray/tunnel.conf"
 TUNNEL_ENV="/etc/xray/tunnel.env"
+WARP_MASQUE_CACHE="/etc/xray/warp-masque.json"
 CDN_HOST="www.shopify.com"
 GEO_REPO_URL="https://github.com/Loyalsoldier/v2ray-rules-dat"
 GEO_TIMER="/etc/systemd/system/xray-geo-update.timer"
@@ -31,11 +32,13 @@ GEO_CRON_TAG="# xray-xhttp-warp-geo-update"
 _NEEDS_ROOT=1
 if [ "$_CALLER_NAME" = "warp" ]; then
     case "${1:-}" in
-        ""|help|-h|--help|status|info|test|logs) _NEEDS_ROOT=0 ;;
+        ""|help|-h|--help) _NEEDS_ROOT=0 ;;
+        status|info|test|logs) [ -f "$CONFIG" ] && [ ! -r "$CONFIG" ] || _NEEDS_ROOT=0 ;;
     esac
 elif [ "${1:-}" = "warp" ]; then
     case "${2:-}" in
-        help|-h|--help|status|info|test|logs) _NEEDS_ROOT=0 ;;
+        help|-h|--help) _NEEDS_ROOT=0 ;;
+        status|info|test|logs) [ -f "$CONFIG" ] && [ ! -r "$CONFIG" ] || _NEEDS_ROOT=0 ;;
     esac
 fi
 
@@ -262,17 +265,14 @@ show_info() {
             domain=$(fetch_public_ip)
         fi
 
-        if [ "$WARP_ENABLED" = "1" ]; then
-            warp_desc="${YELLOW}OpenAI/Gemini -> warp-ipv6-out | 按需 -> warp-ipv4-out (WARP WireGuard)${PLAIN}"
-        else
-            warp_desc="${YELLOW}已退化为容器直连 (未检测到有效 WARP 凭据)${PLAIN}"
-        fi
+        local warp_desc
+        warp_desc=$(format_warp_route_desc)
 
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "  运行模式      : ${CYAN}容器/NAT 穿透模式 (Cloudflare Tunnel 隧道入栈)${PLAIN}"
         echo -e "  Xray 服务状态 : $x_status"
         echo -e "  隧道服务状态  : $cf_status"
-        echo -e "  分流出站配置  : $warp_desc"
+        echo -e "  分流出站配置  : ${YELLOW}${warp_desc}${PLAIN}"
         echo -e "  隧道绑定域名  : ${CYAN}${domain}${PLAIN}"
         echo -e "  本地监听端口  : ${CYAN}127.0.0.1:${port_local}${PLAIN} (免证书/本地回环)"
         echo -e "  用户 UUID     : ${CYAN}${uuid}${PLAIN}"
@@ -334,7 +334,7 @@ show_info() {
     echo -e "  服务器公网 IP : ${CYAN}${ip}${PLAIN}"
     echo -e "  SNI 证书域名  : ${CYAN}${sni}${PLAIN}"
     echo -e "  用户 UUID     : ${CYAN}${uuid}${PLAIN}"
-    echo -e "  分流出站配置  : ${YELLOW}OpenAI/Gemini -> warp-ipv6-out | 按需 -> warp-ipv4-out (WARP ForceIPv4) | 其余 -> direct${PLAIN}"
+    echo -e "  分流出站配置  : ${YELLOW}$(format_warp_route_desc) | 其余 -> direct${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}🌐 节点 1：【VLESS - XHTTP - CDN 优选节点】${PLAIN}(防封/CDN加速)"
     echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto#XHTTP-CDN-Shopify${PLAIN}"
@@ -2123,6 +2123,28 @@ def ensure_warp_ipv4:
         "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "socks-warp"}}
       }]
     end
+  elif ([.outbounds[]? | select(.protocol == "masque")] | length) > 0 then
+    ([.outbounds[]? | select(.protocol == "masque") | .tag] | .[0]) as $mq_tag
+    | ([.outbounds[]? | select(.tag == "warp-ipv6-out" and .protocol == "freedom")] | length > 0) as $has_v6_freedom
+    | if $has_v6_freedom then
+        .outbounds |= reduce .[] as $o ([]; . + [$o] + (if $o.tag == "warp-ipv6-out" then [{
+          "tag": "warp-ipv4-out",
+          "protocol": "freedom",
+          "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": $mq_tag}}
+        }] else [] end))
+      else
+        .outbounds |= reduce .[] as $o ([];
+          if $o.protocol == "masque" and $o.tag == $mq_tag then
+            . + [
+              {"tag": "warp-ipv6-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": $mq_tag}}},
+              {"tag": "warp-ipv4-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": $mq_tag}}},
+              $o
+            ]
+          else
+            . + [$o]
+          end
+        )
+      end
   elif ([.outbounds[]? | select(.protocol == "wireguard")] | length) > 0 then
     ([.outbounds[]? | select(.protocol == "wireguard") | .tag] | .[0]) as $wg_old
     | (if $wg_old == "warp-ipv6-out" then "warp-out" else $wg_old end) as $wg_tag
@@ -2168,8 +2190,8 @@ route_ensure_warp_v4() {
         echo -e "${GREEN}✅ 当前配置已包含 warp-ipv4-out 出站。${PLAIN}"
         return 0
     fi
-    if ! jq -e '.outbounds[]? | select(.tag == "socks-warp" or .protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1; then
-        echo -e "${RED}❌ 当前配置未包含 socks-warp 或 WireGuard WARP 出站，无法自动补全 warp-ipv4-out！${PLAIN}"
+    if ! jq -e '.outbounds[]? | select(.tag == "socks-warp" or .protocol == "wireguard" or .protocol == "masque")' "$CONFIG" >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前配置未包含 socks-warp、MASQUE 或 WireGuard WARP 出站，无法自动补全 warp-ipv4-out！${PLAIN}"
         return 1
     fi
     local jq_prog
@@ -3408,20 +3430,891 @@ warp_print_help() {
     echo "=================================================="
     echo "       Cloudflare WARP 管理 (已集成至 xm warp)    "
     echo "=================================================="
-    echo "xm warp               打开交互式 WARP 管理菜单"
-    echo "xm warp status        查看当前连接状态 (兼容 warp status)"
-    echo "xm warp test [端口]   测试 IPv4 & IPv6 出口 (兼容 warp test)"
-    echo "xm warp info          查看注册信息与设备 ID"
-    echo "xm warp start         启动连接 (connect)"
-    echo "xm warp stop          断开连接 (disconnect)"
-    echo "xm warp restart       重启连接"
-    echo "xm warp port 40000    修改 SOCKS5 端口并同步 Xray 配置"
-    echo "xm warp register      注册 WARP 客户端"
-    echo "xm warp unregister    注销当前注册设备"
-    echo "xm warp autostart on|off  开关开机自动连接服务"
-    echo "xm warp logs [行数]   查看 warp-svc 后台日志"
-    echo "xm warp update        无 GUI 精简升级官方 cloudflare-warp"
+    echo "xm warp                   打开交互式 WARP 管理菜单"
+    echo "xm warp status            查看当前 WARP 状态 (兼容 warp status)"
+    echo "xm warp test [端口]       测试 IPv4 & IPv6 出口 (MASQUE 自动临时沙箱测试)"
+    echo "xm warp info              查看注册信息与设备/节点 ID"
+    echo "xm warp mode [masque|socks]  切换 Xray 原生 MASQUE / 官方 warp-svc"
+    echo "--- Xray 原生 MASQUE 常用子命令 ---"
+    echo "xm warp proto [h3|h2]     切换 MASQUE 传输协议 (H3 QUIC / H2 TCP)"
+    echo "xm warp endpoint [地址]   修改 MASQUE 端点 IP 或 IP:端口"
+    echo "xm warp register          (MASQUE / 官方客户端) 重新注册设备凭据"
+    echo "--- 官方 warp-svc 常用子命令 ---"
+    echo "xm warp start / stop / restart / port / autostart / logs / update"
     echo "=================================================="
+}
+
+warp_has_ipv4() {
+    curl -fsS4 --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1
+}
+
+warp_has_ipv6() {
+    curl -fsS6 --connect-timeout 3 --max-time 5 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1
+}
+
+warp_detect_mode() {
+    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        if jq -e '.outbounds[]? | select(.protocol == "masque")' "$CONFIG" >/dev/null 2>&1; then
+            echo "masque"; return 0
+        fi
+        if jq -e '.outbounds[]? | select(.tag == "socks-warp")' "$CONFIG" >/dev/null 2>&1; then
+            echo "socks"; return 0
+        fi
+        if jq -e '.outbounds[]? | select(.protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1; then
+            echo "wireguard"; return 0
+        fi
+    fi
+    if command -v warp-cli >/dev/null 2>&1; then
+        echo "socks"; return 0
+    fi
+    echo "none"
+}
+
+warp_masque_alpn() {
+    local a=""
+    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        a=$(jq -r '.outbounds[]? | select(.protocol == "masque") | .streamSettings.tlsSettings.alpn[0] // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
+    fi
+    if [ -z "$a" ] && [ -f "$WARP_MASQUE_CACHE" ] && command -v jq >/dev/null 2>&1; then
+        a=$(jq -r '.alpn // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+    fi
+    [ "$a" = "h2" ] && echo "h2" || echo "h3"
+}
+
+warp_masque_tag() {
+    local t=""
+    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        t=$(jq -r '.outbounds[]? | select(.protocol == "masque") | .tag // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
+    fi
+    echo "${t:-warp-masque}"
+}
+
+format_warp_route_desc() {
+    local mode
+    mode=$(warp_detect_mode)
+    case "$mode" in
+        masque)
+            local alpn
+            alpn=$(warp_masque_alpn | tr '[:lower:]' '[:upper:]')
+            echo "OpenAI/Gemini -> warp-ipv6-out | 按需 -> warp-ipv4-out (Xray 原生 MASQUE ${alpn})"
+            ;;
+        socks)
+            echo "OpenAI/Gemini -> warp-ipv6-out | 按需 -> warp-ipv4-out (官方 WARP SOCKS5)"
+            ;;
+        wireguard)
+            echo "OpenAI/Gemini -> warp-ipv6-out | 按需 -> warp-ipv4-out (WARP WireGuard)"
+            ;;
+        *)
+            if [ "${TUNNEL_MODE:-0}" = "1" ]; then
+                echo "已退化为容器直连 (未检测到有效 WARP 凭据)"
+            else
+                echo "未配置 WARP 出站 (其余 -> direct)"
+            fi
+            ;;
+    esac
+}
+
+warp_masque_is_valid_cache() {
+    local f="${1:-$WARP_MASQUE_CACHE}"
+    [ -f "$f" ] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    local priv pub v4 v6 ep4 ep6
+    priv=$(jq -r '.private_key // empty' "$f" 2>/dev/null || true)
+    pub=$(jq -r '.public_key // empty' "$f" 2>/dev/null || true)
+    v4=$(jq -r '.v4 // empty' "$f" 2>/dev/null || true)
+    v6=$(jq -r '.v6 // empty' "$f" 2>/dev/null || true)
+    ep4=$(jq -r '.endpoint_v4 // empty' "$f" 2>/dev/null || true)
+    ep6=$(jq -r '.endpoint_v6 // empty' "$f" 2>/dev/null || true)
+    [ -n "$priv" ] && [ -n "$pub" ] && [ -n "$v4" ] && [[ "$v6" == *:* ]] && { [ -n "$ep4" ] || [ -n "$ep6" ]; }
+}
+
+warp_masque_register() {
+    local req_alpn="${1:-}"
+    local force_new="${2:-0}"
+
+    if [ "$force_new" != "1" ] && warp_masque_is_valid_cache "$WARP_MASQUE_CACHE"; then
+        MASQUE_DEVICE_ID=$(jq -r '.device_id // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_PRIVATE_KEY=$(jq -r '.private_key // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_PUBLIC_KEY=$(jq -r '.public_key // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_V4=$(jq -r '.v4 // "172.16.0.2"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "172.16.0.2")
+        MASQUE_V6=$(jq -r '.v6 // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_EP_V4=$(jq -r '.endpoint_v4 // "162.159.198.2"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "162.159.198.2")
+        MASQUE_EP_V6=$(jq -r '.endpoint_v6 // "2606:4700:103::2"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "2606:4700:103::2")
+        MASQUE_PORT=$(jq -r '.port // 443' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "443")
+        local cached_alpn
+        cached_alpn=$(jq -r '.alpn // "h3"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "h3")
+        MASQUE_ALPN="${req_alpn:-${cached_alpn:-h3}}"
+        return 0
+    fi
+
+    local alpn="${req_alpn:-h3}" cmd miss=""
+    for cmd in openssl curl jq; do
+        command -v "$cmd" >/dev/null 2>&1 || miss="${miss} ${cmd}"
+    done
+    if [ -n "$miss" ]; then
+        echo -e "${RED}❌ 注册 WARP MASQUE 缺少必需工具:${miss}${PLAIN}"
+        return 1
+    fi
+
+    local tmp_dir rand_wg serial ts reg1_body http1 dev_id dev_token
+    tmp_dir=$(mktemp -d)
+    rand_wg=$(head -c 32 /dev/urandom | base64 | tr -d '\r\n')
+    serial=$(openssl rand -hex 8)
+    ts=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+    reg1_body=$(jq -cn \
+        --arg key "$rand_wg" \
+        --arg tos "$ts" \
+        --arg serial "$serial" \
+        '{key:$key, install_id:"", fcm_token:"", tos:$tos, model:"PC", serial_number:$serial, os_version:"", key_type:"curve25519", tunnel_type:"wireguard", locale:"en_US"}')
+
+    http1=$(curl -sS --connect-timeout 15 --max-time 25 --retry 2 \
+        -o "${tmp_dir}/reg1.json" -w '%{http_code}' \
+        -X POST "https://api.cloudflareclient.com/v0a4471/reg" \
+        -H "User-Agent: WARP for Android" \
+        -H "CF-Client-Version: a-6.35-4471" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -d "$reg1_body" 2>/dev/null || echo "000")
+    if [ "$http1" != "200" ]; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}❌ Cloudflare WARP 第一步注册失败 (HTTP ${http1})！${PLAIN}"
+        return 1
+    fi
+
+    dev_id=$(jq -r '.id // empty' "${tmp_dir}/reg1.json" 2>/dev/null || true)
+    dev_token=$(jq -r '.token // empty' "${tmp_dir}/reg1.json" 2>/dev/null || true)
+    if [ -z "$dev_id" ] || [ -z "$dev_token" ]; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}❌ Cloudflare WARP 注册响应缺少设备 ID 或 Token！${PLAIN}"
+        return 1
+    fi
+
+    if ! openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "${tmp_dir}/priv.pem" >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}❌ 本地生成 ECDSA P-256 密钥失败！${PLAIN}"
+        return 1
+    fi
+    local priv_b64 pub_b64 patch_body http2
+    priv_b64=$(openssl pkey -in "${tmp_dir}/priv.pem" -outform DER 2>/dev/null | base64 | tr -d '\r\n' || true)
+    pub_b64=$(openssl pkey -in "${tmp_dir}/priv.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\r\n' || true)
+    if [ -z "$priv_b64" ] || [ -z "$pub_b64" ]; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}❌ 导出 P-256 DER 密钥失败！${PLAIN}"
+        return 1
+    fi
+
+    patch_body=$(jq -cn --arg key "$pub_b64" '{key:$key, key_type:"secp256r1", tunnel_type:"masque"}')
+    http2=$(curl -sS --connect-timeout 15 --max-time 25 --retry 2 \
+        -o "${tmp_dir}/reg2.json" -w '%{http_code}' \
+        -X PATCH "https://api.cloudflareclient.com/v0a4471/reg/${dev_id}" \
+        -H "User-Agent: WARP for Android" \
+        -H "CF-Client-Version: a-6.35-4471" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "Authorization: Bearer ${dev_token}" \
+        -d "$patch_body" 2>/dev/null || echo "000")
+    if [ "$http2" != "200" ]; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}❌ Cloudflare WARP 第二步绑定 MASQUE 密钥失败 (HTTP ${http2})！${PLAIN}"
+        return 1
+    fi
+
+    local v4 v6 ep_v4_raw ep_v6_raw ep_v4 ep_v6 pub_srv
+    v4=$(jq -r '.config.interface.addresses.v4 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    v6=$(jq -r '.config.interface.addresses.v6 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    ep_v4_raw=$(jq -r '.config.peers[0].endpoint.v4 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    ep_v6_raw=$(jq -r '.config.peers[0].endpoint.v6 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    pub_srv=$(jq -r '.config.peers[0].public_key // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    rm -rf "$tmp_dir"
+
+    [ -z "$v4" ] && v4="172.16.0.2"
+    ep_v4=$(echo "$ep_v4_raw" | sed -E 's/:[0-9]+$//' | tr -d ' \r\n')
+    ep_v6=$(echo "$ep_v6_raw" | sed -E 's/^\[//; s/\](:[0-9]+)?$//' | tr -d ' \r\n')
+    [ -z "$ep_v4" ] && ep_v4="162.159.198.2"
+    [ -z "$ep_v6" ] && ep_v6="2606:4700:103::2"
+
+    if [ -z "$pub_srv" ] || [[ "$v6" != *:* ]]; then
+        echo -e "${RED}❌ Cloudflare MASQUE 注册返回字段不完整！${PLAIN}"
+        return 1
+    fi
+
+    mkdir -p /etc/xray
+    local tmp_cache
+    tmp_cache=$(mktemp /etc/xray/.warp-masque.XXXXXX.json)
+    jq -n \
+        --arg device_id "$dev_id" \
+        --arg private_key "$priv_b64" \
+        --arg public_key "$pub_srv" \
+        --arg v4 "$v4" \
+        --arg v6 "$v6" \
+        --arg ep_v4 "$ep_v4" \
+        --arg ep_v6 "$ep_v6" \
+        --arg alpn "$alpn" \
+        '{device_id:$device_id, private_key:$private_key, public_key:$public_key, v4:$v4, v6:$v6, endpoint_v4:$ep_v4, endpoint_v6:$ep_v6, port:443, alpn:$alpn}' \
+        > "$tmp_cache"
+    chmod 600 "$tmp_cache"
+    mv -f "$tmp_cache" "$WARP_MASQUE_CACHE"
+
+    MASQUE_DEVICE_ID="$dev_id"
+    MASQUE_PRIVATE_KEY="$priv_b64"
+    MASQUE_PUBLIC_KEY="$pub_srv"
+    MASQUE_V4="$v4"
+    MASQUE_V6="$v6"
+    MASQUE_EP_V4="$ep_v4"
+    MASQUE_EP_V6="$ep_v6"
+    MASQUE_PORT="443"
+    MASQUE_ALPN="$alpn"
+    return 0
+}
+
+warp_masque_build_outbound_json() {
+    local alpn="${1:-${MASQUE_ALPN:-h3}}"
+    local ep="${MASQUE_EP_V4:-162.159.198.2}"
+    local port="${MASQUE_PORT:-443}"
+    if ! warp_has_ipv4 && warp_has_ipv6 && [ -n "${MASQUE_EP_V6:-}" ]; then
+        ep="$MASQUE_EP_V6"
+    fi
+    jq -cn \
+        --arg ep "$ep" \
+        --argjson port "$port" \
+        --arg alpn "$alpn" \
+        --arg priv "$MASQUE_PRIVATE_KEY" \
+        --arg pub "$MASQUE_PUBLIC_KEY" \
+        --arg v4 "${MASQUE_V4}/32" \
+        --arg v6 "${MASQUE_V6}/128" \
+        '{
+            tag: "warp-masque",
+            protocol: "masque",
+            settings: {
+                address: $ep,
+                port: $port
+            },
+            streamSettings: {
+                network: "masque",
+                security: "tls",
+                tlsSettings: {
+                    serverName: "consumer-masque.cloudflareclient.com",
+                    alpn: [$alpn]
+                },
+                masqueSettings: {
+                    warp: {
+                        privateKey: $priv,
+                        publicKey: $pub,
+                        address: [$v4, $v6]
+                    }
+                }
+            }
+        }'
+}
+
+warp_sync_xray_service_unit() {
+    local target_mode="$1"
+    local unit="/etc/systemd/system/xray.service"
+    is_systemd && [ -f "$unit" ] || return 0
+
+    local tmp_u
+    tmp_u=$(mktemp)
+    if [ "$target_mode" = "masque" ]; then
+        awk '
+            /^After=/ {
+                gsub(/[[:space:]]*warp-svc\.service/, "")
+                gsub(/[[:space:]]+$/, "")
+                print
+                next
+            }
+            /^Wants=warp-svc\.service[[:space:]]*$/ { next }
+            { print }
+        ' "$unit" > "$tmp_u"
+    else
+        awk '
+            BEGIN { has_wants=0 }
+            /^After=/ {
+                if ($0 !~ /warp-svc\.service/) {
+                    $0 = $0 " warp-svc.service"
+                }
+                print
+                next
+            }
+            /^Wants=.*warp-svc\.service/ { has_wants=1; print; next }
+            /^\[Service\]/ {
+                if (!has_wants) {
+                    print "Wants=warp-svc.service"
+                    print ""
+                    has_wants=1
+                }
+                print
+                next
+            }
+            { print }
+        ' "$unit" > "$tmp_u"
+    fi
+    if ! cmp -s "$unit" "$tmp_u"; then
+        chmod 644 "$tmp_u"
+        mv -f "$tmp_u" "$unit"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    else
+        rm -f "$tmp_u"
+    fi
+}
+
+warp_pick_free_local_port() {
+    local exclude="${1:-0}" p listen=""
+    if command -v ss >/dev/null 2>&1; then
+        listen=$(ss -tln 2>/dev/null || true)
+    elif command -v netstat >/dev/null 2>&1; then
+        listen=$(netstat -tln 2>/dev/null || true)
+    fi
+    for p in $(seq 41101 41250); do
+        [ "$p" = "$exclude" ] && continue
+        if ! printf '%s\n' "$listen" | grep -qE ":${p}[[:space:]]"; then
+            echo "$p"
+            return 0
+        fi
+    done
+    echo "41199"
+}
+
+warp_apply_config_jq() {
+    local jq_filter="$1"
+    shift
+    local tmp_dir tmp_cfg err_out=""
+    tmp_dir=$(mktemp -d)
+    tmp_cfg="${tmp_dir}/config.json"
+    if ! jq "$@" "$jq_filter" "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}❌ 生成 Xray JSON 配置失败！${PLAIN}"
+        return 1
+    fi
+    if ! err_out=$(XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" 2>&1); then
+        rm -rf "$tmp_dir"
+        if echo "$err_out" | grep -qiE 'unknown protocol|masque'; then
+            echo -e "${YELLOW}⚠️ 当前 Xray 内核不支持原生 MASQUE（需 Xray 26.10.21+），请先执行 xm update-core 升级内核：${PLAIN}"
+        else
+            echo -e "${RED}❌ Xray 配置校验失败，已回滚原配置：${PLAIN}"
+        fi
+        echo "$err_out"
+        return 1
+    fi
+    chmod 600 "$tmp_cfg"
+    mv -f "$tmp_cfg" "$CONFIG"
+    rm -rf "$tmp_dir"
+    restart_xray_only
+}
+
+warp_masque_show_status() {
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
+    local mq_json tag alpn ep port addrs dev_id="" x_stat="未运行"
+    mq_json=$(jq -c '.outbounds[]? | select(.protocol == "masque")' "$CONFIG" 2>/dev/null | head -n1 || true)
+    if [ -z "$mq_json" ]; then
+        echo -e "${YELLOW}ℹ️ 当前 Xray 未配置原生 MASQUE 出站。${PLAIN}"
+        return 1
+    fi
+    tag=$(echo "$mq_json" | jq -r '.tag // "warp-masque"')
+    alpn=$(echo "$mq_json" | jq -r '.streamSettings.tlsSettings.alpn[0] // "h3"')
+    ep=$(echo "$mq_json" | jq -r '.settings.address // "未知"')
+    port=$(echo "$mq_json" | jq -r '.settings.port // 443')
+    addrs=$(echo "$mq_json" | jq -r '(.streamSettings.masqueSettings.warp.address // []) | join(", ")')
+    [ -f "$WARP_MASQUE_CACHE" ] && dev_id=$(jq -r '.device_id // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+
+    if is_systemd; then
+        local act
+        act=$(systemctl is-active xray 2>/dev/null || true)
+        [ "$act" = "active" ] && x_stat="${GREEN}运行中 (active)${PLAIN}" || x_stat="${RED}未运行 (${act:-inactive})${PLAIN}"
+    else
+        is_proc_alive xray && x_stat="${GREEN}运行中 (PID: $(first_live_pid xray))${PLAIN}" || x_stat="${RED}未运行${PLAIN}"
+    fi
+
+    local proto_label="H3 (QUIC/UDP)"
+    [ "$alpn" = "h2" ] && proto_label="H2 (HTTP/2 TCP)"
+
+    echo -e "${BLUE}==================================================${PLAIN}"
+    echo -e "${GREEN}      Cloudflare WARP (Xray 原生 MASQUE 模式)     ${PLAIN}"
+    echo -e "${BLUE}==================================================${PLAIN}"
+    echo -e "  Xray 状态  : ${x_stat} (无需 warp-svc 守护进程)"
+    echo -e "  出站标识   : ${CYAN}${tag}${PLAIN}"
+    echo -e "  传输协议   : ${CYAN}${proto_label}${PLAIN}"
+    echo -e "  MASQUE 端点: ${CYAN}${ep}:${port}${PLAIN}"
+    echo -e "  内网双栈IP : ${CYAN}${addrs:-未知}${PLAIN}"
+    [ -n "$dev_id" ] && echo -e "  注册设备ID : ${CYAN}${dev_id}${PLAIN}"
+    echo -e "  分流规则   : ${GREEN}AI -> warp-ipv6-out (ForceIPv6) | 按需 -> warp-ipv4-out${PLAIN}"
+    if is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; then
+        echo -e "  官方客户端 : ${YELLOW}warp-svc 仍在后台运行 (可执行 xm warp mode masque --stop-svc 释放内存)${PLAIN}"
+    fi
+    echo -e "${BLUE}==================================================${PLAIN}"
+}
+
+warp_masque_test() {
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
+    local mq_json mq_tag dns_json p4 p6
+    mq_json=$(jq -c '.outbounds[]? | select(.protocol == "masque")' "$CONFIG" 2>/dev/null | head -n1 || true)
+    if [ -z "$mq_json" ]; then
+        echo -e "${RED}❌ 当前配置未启用原生 MASQUE 出站！${PLAIN}"
+        return 1
+    fi
+    mq_tag=$(echo "$mq_json" | jq -r '.tag // "warp-masque"')
+    dns_json=$(jq -c '.dns // {servers:["https+local://1.1.1.1/dns-query","https+local://8.8.8.8/dns-query","localhost"],queryStrategy:"UseIP"}' "$CONFIG" 2>/dev/null)
+    p4=$(warp_pick_free_local_port 0)
+    p6=$(warp_pick_free_local_port "$p4")
+
+    echo -e "${CYAN}>>> 正在启动临时沙箱 Xray 实例测试原生 MASQUE 双栈出口 (测试结束自动销毁)...${PLAIN}"
+    (
+        set +e
+        tmp_dir=$(mktemp -d /tmp/xm-masque-test.XXXXXX)
+        tmp_cfg="${tmp_dir}/config.json"
+        tmp_log="${tmp_dir}/xray.log"
+        tmp_pid=""
+        _masque_test_cleanup() {
+            if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
+                kill "$tmp_pid" 2>/dev/null || true
+                wait "$tmp_pid" 2>/dev/null || true
+            fi
+            rm -rf "$tmp_dir"
+        }
+        trap _masque_test_cleanup EXIT
+
+        jq -cn \
+            --argjson dns "$dns_json" \
+            --argjson mq "$mq_json" \
+            --arg mq_tag "$mq_tag" \
+            --argjson p4 "$p4" \
+            --argjson p6 "$p6" \
+            '{
+                log: {loglevel: "warning"},
+                dns: $dns,
+                inbounds: [
+                    {tag:"test-in-v4", listen:"127.0.0.1", port:$p4, protocol:"socks", settings:{udp:true}},
+                    {tag:"test-in-v6", listen:"127.0.0.1", port:$p6, protocol:"socks", settings:{udp:true}}
+                ],
+                outbounds: [
+                    $mq,
+                    {tag:"test-v4", protocol:"freedom", streamSettings:{sockopt:{domainStrategy:"ForceIPv4", dialerProxy:$mq_tag}}},
+                    {tag:"test-v6", protocol:"freedom", streamSettings:{sockopt:{domainStrategy:"ForceIPv6", dialerProxy:$mq_tag}}}
+                ],
+                routing: {
+                    domainStrategy: "AsIs",
+                    rules: [
+                        {type:"field", inboundTag:["test-in-v4"], outboundTag:"test-v4"},
+                        {type:"field", inboundTag:["test-in-v6"], outboundTag:"test-v6"}
+                    ]
+                }
+            }' > "$tmp_cfg"
+
+        if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+            echo -e "${RED}❌ 临时沙箱配置校验失败！${PLAIN}"
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" || true
+            exit 1
+        fi
+
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
+        tmp_pid=$!
+
+        local ready=0 _i
+        for _i in $(seq 1 20); do
+            if ! kill -0 "$tmp_pid" 2>/dev/null; then
+                break
+            fi
+            if (command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${p4}[[:space:]]") || \
+               (command -v netstat >/dev/null 2>&1 && netstat -tln 2>/dev/null | grep -qE ":${p4}[[:space:]]"); then
+                ready=1
+                break
+            fi
+            sleep 0.15
+        done
+
+        if [ "$ready" -ne 1 ] && ! kill -0 "$tmp_pid" 2>/dev/null; then
+            echo -e "${RED}❌ 临时沙箱进程启动失败，日志如下：${PLAIN}"
+            tail -n 20 "$tmp_log" 2>/dev/null || true
+            exit 1
+        fi
+
+        local fail=0 v4_out="" v6_out=""
+        echo "--- IPv4 检测 (ForceIPv4 via MASQUE) ---"
+        if v4_out=$(curl -fsS --connect-timeout 8 --max-time 15 -x "socks5h://127.0.0.1:${p4}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|loc|warp)=') && [ -n "$v4_out" ]; then
+            echo "$v4_out"
+        else
+            echo "IPv4 检测超时或未通"
+            fail=1
+        fi
+
+        echo "--- IPv6 检测 (ForceIPv6 via MASQUE - AI 分流核心通道) ---"
+        if v6_out=$(curl -fsS --connect-timeout 8 --max-time 15 -x "socks5h://127.0.0.1:${p6}" https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | grep -E '^(ip|loc|warp)=') && [ -n "$v6_out" ]; then
+            echo "$v6_out"
+        else
+            echo "IPv6 检测超时或未通"
+            fail=1
+        fi
+
+        if [ "$fail" -ne 0 ] && [ -s "$tmp_log" ]; then
+            echo -e "${YELLOW}--- 沙箱日志末尾 ---${PLAIN}"
+            tail -n 20 "$tmp_log" || true
+        fi
+        exit "$fail"
+    )
+}
+
+warp_masque_set_proto() {
+    local target="${1:-}"
+    if [ -z "$target" ]; then
+        local cur
+        cur=$(warp_masque_alpn)
+        echo -e "当前 MASQUE 传输协议: ${CYAN}${cur^^}${PLAIN}"
+        echo -e "  ${GREEN}1.${PLAIN} h3 (HTTP/3 QUIC/UDP，默认与官方一致)"
+        echo -e "  ${GREEN}2.${PLAIN} h2 (HTTP/2 TCP，UDP 受限或小 MTU 网络推荐)"
+        local c=""
+        read_tty -p "请选择目标协议 [1-2，输入 0 取消]: " c || return 0
+        c=$(echo "$c" | tr -d ' \t\r\n')
+        case "$c" in
+            1|h3|H3) target="h3" ;;
+            2|h2|H2) target="h2" ;;
+            0|"") return 0 ;;
+            *) echo -e "${RED}❌ 无效选项！${PLAIN}"; return 1 ;;
+        esac
+    else
+        target=$(echo "$target" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+    fi
+
+    case "$target" in
+        h3|http3) target="h3" ;;
+        h2|http2) target="h2" ;;
+        *)
+            echo -e "${RED}❌ 无效协议: ${target}（仅支持 h3 或 h2）${PLAIN}"
+            return 1
+            ;;
+    esac
+
+    [ -f "$CONFIG" ] && jq -e '.outbounds[]? | select(.protocol == "masque")' "$CONFIG" >/dev/null 2>&1 || {
+        echo -e "${RED}❌ 当前未处于 Xray 原生 MASQUE 模式！${PLAIN}"
+        return 1
+    }
+
+    if warp_apply_config_jq '
+        .outbounds |= map(if .protocol == "masque" then .streamSettings.tlsSettings.alpn = [$alpn] else . end)
+    ' --arg alpn "$target"; then
+        if [ -f "$WARP_MASQUE_CACHE" ]; then
+            local tmp_c
+            tmp_c=$(mktemp /etc/xray/.warp-masque.XXXXXX.json)
+            if jq --arg alpn "$target" '.alpn = $alpn' "$WARP_MASQUE_CACHE" > "$tmp_c" 2>/dev/null; then
+                chmod 600 "$tmp_c"
+                mv -f "$tmp_c" "$WARP_MASQUE_CACHE"
+            else
+                rm -f "$tmp_c"
+            fi
+        fi
+        echo -e "${GREEN}✅ MASQUE 传输协议已切换为: ${target^^}${PLAIN}"
+    fi
+}
+
+warp_masque_set_endpoint() {
+    local raw="${1:-}"
+    [ -f "$CONFIG" ] && jq -e '.outbounds[]? | select(.protocol == "masque")' "$CONFIG" >/dev/null 2>&1 || {
+        echo -e "${RED}❌ 当前未处于 Xray 原生 MASQUE 模式！${PLAIN}"
+        return 1
+    }
+
+    local cur_addr cur_port
+    cur_addr=$(jq -r '.outbounds[]? | select(.protocol == "masque") | .settings.address // "162.159.198.2"' "$CONFIG" | head -n1)
+    cur_port=$(jq -r '.outbounds[]? | select(.protocol == "masque") | .settings.port // 443' "$CONFIG" | head -n1)
+
+    if [ -z "$raw" ]; then
+        echo -e "当前端点 : ${CYAN}${cur_addr}:${cur_port}${PLAIN}"
+        echo -e "官方常用端点: ${YELLOW}162.159.198.2${PLAIN} | ${YELLOW}162.159.198.10${PLAIN} | ${YELLOW}2606:4700:103::2${PLAIN}"
+        echo -e "官方常用端口: ${YELLOW}443 / 500 / 1701 / 4500 / 4443 / 8443 / 8095${PLAIN}"
+        read_tty -p "请输入新端点 (格式: IP 或 IP:端口 或 [IPv6]:端口，留空取消): " raw || return 0
+    fi
+    raw=$(echo "$raw" | tr -d ' \t\r\n"'\''')
+    [ -z "$raw" ] && return 0
+
+    local new_addr="" new_port=""
+    if [[ "$raw" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+        new_addr="${BASH_REMATCH[1]}"
+        new_port="${BASH_REMATCH[2]}"
+    elif [[ "$raw" =~ ^\[([0-9a-fA-F:]+)\]$ ]]; then
+        new_addr="${BASH_REMATCH[1]}"
+    elif [[ "$raw" =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):([0-9]+)$ ]]; then
+        new_addr="${BASH_REMATCH[1]}"
+        new_port="${BASH_REMATCH[2]}"
+    elif [[ "$raw" =~ ^[0-9a-fA-F:]*:[0-9a-fA-F:]*$ ]]; then
+        new_addr="$raw"
+    elif [[ "$raw" =~ ^([^:]+):([0-9]+)$ ]]; then
+        new_addr="${BASH_REMATCH[1]}"
+        new_port="${BASH_REMATCH[2]}"
+    else
+        new_addr="$raw"
+    fi
+
+    [ -z "$new_port" ] && new_port="$cur_port"
+    if [[ ! "$new_port" =~ ^[0-9]+$ ]] || [ "$new_port" -lt 1 ] || [ "$new_port" -gt 65535 ]; then
+        echo -e "${RED}❌ 端口号无效: ${new_port}${PLAIN}"
+        return 1
+    fi
+
+    if warp_apply_config_jq '
+        .outbounds |= map(if .protocol == "masque" then .settings.address = $addr | .settings.port = $port else . end)
+    ' --arg addr "$new_addr" --argjson port "$new_port"; then
+        if [ -f "$WARP_MASQUE_CACHE" ]; then
+            local tmp_c
+            tmp_c=$(mktemp /etc/xray/.warp-masque.XXXXXX.json)
+            if jq --arg addr "$new_addr" --argjson port "$new_port" '
+                .port = $port | if ($addr | test(":")) then .endpoint_v6 = $addr else .endpoint_v4 = $addr end
+            ' "$WARP_MASQUE_CACHE" > "$tmp_c" 2>/dev/null; then
+                chmod 600 "$tmp_c"
+                mv -f "$tmp_c" "$WARP_MASQUE_CACHE"
+            else
+                rm -f "$tmp_c"
+            fi
+        fi
+        echo -e "${GREEN}✅ MASQUE 端点已更新为: ${new_addr}:${new_port}${PLAIN}"
+    fi
+}
+
+warp_masque_reregister() {
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
+    local cur_alpn
+    cur_alpn=$(warp_masque_alpn)
+    echo -e "${CYAN}>>> 正在本地重新生成 ECDSA P-256 密钥并向 Cloudflare 注册新 MASQUE 设备...${PLAIN}"
+    warp_masque_register "$cur_alpn" 1 || return 1
+
+    if warp_apply_config_jq '
+        .outbounds |= map(
+            if .protocol == "masque" then
+                .streamSettings.masqueSettings.warp = {
+                    privateKey: $priv,
+                    publicKey: $pub,
+                    address: [$v4, $v6]
+                }
+            else . end
+        )
+    ' --arg priv "$MASQUE_PRIVATE_KEY" --arg pub "$MASQUE_PUBLIC_KEY" --arg v4 "${MASQUE_V4}/32" --arg v6 "${MASQUE_V6}/128"; then
+        echo -e "${GREEN}✅ MASQUE 凭据已重新注册并热更新生效！${PLAIN}"
+        warp_masque_show_status
+    fi
+}
+
+warp_switch_to_masque() {
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先完成 Xray 安装！${PLAIN}"; return 1; }
+    command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 jq，无法切换配置！${PLAIN}"; return 1; }
+
+    local req_alpn="" stop_svc_flag="" arg
+    for arg in "$@"; do
+        case "$arg" in
+            h3|H3|--h3) req_alpn="h3" ;;
+            h2|H2|--h2) req_alpn="h2" ;;
+            --stop-svc) stop_svc_flag="yes" ;;
+            --keep-svc) stop_svc_flag="no" ;;
+            *)
+                echo -e "${RED}❌ 未知参数: ${arg}${PLAIN}"
+                return 1
+                ;;
+        esac
+    done
+
+    local cur_mode
+    cur_mode=$(warp_detect_mode)
+    if [ "$cur_mode" != "masque" ]; then
+        echo -e "${CYAN}>>> 正在准备 Cloudflare WARP MASQUE 凭据...${PLAIN}"
+        warp_masque_register "${req_alpn:-h3}" 0 || return 1
+        local mq_obj
+        mq_obj=$(warp_masque_build_outbound_json "$MASQUE_ALPN")
+
+        local tmp_dir tmp_cfg err_out=""
+        tmp_dir=$(mktemp -d)
+        tmp_cfg="${tmp_dir}/config.json"
+        if ! jq --argjson mq "$mq_obj" '
+            .outbounds |= (
+                ([.[] | select(.tag != "socks-warp" and .tag != "warp-out" and .protocol != "wireguard" and .protocol != "masque" and .tag != "warp-ipv6-out" and .tag != "warp-ipv4-out")]) as $rest
+                | ($rest | map(select(.tag != "block"))) as $head
+                | ($rest | map(select(.tag == "block"))) as $tail
+                | (
+                    [$head[] | select(.tag == "direct")]
+                    + [
+                        {"tag": "warp-ipv6-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": "warp-masque"}}},
+                        {"tag": "warp-ipv4-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "warp-masque"}}},
+                        $mq
+                      ]
+                    + [$head[] | select(.tag != "direct")]
+                    + $tail
+                  )
+            )
+            | .routing.rules |= map(if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+        ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
+            rm -rf "$tmp_dir"
+            echo -e "${RED}❌ 生成 MASQUE 切换配置失败！${PLAIN}"
+            return 1
+        fi
+
+        if ! err_out=$(XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" 2>&1); then
+            rm -rf "$tmp_dir"
+            if echo "$err_out" | grep -qiE 'unknown protocol|masque'; then
+                echo -e "${YELLOW}⚠️ 当前 Xray 内核不支持原生 MASQUE（需 Xray 26.10.21+），请先执行 xm update-core 升级内核：${PLAIN}"
+            else
+                echo -e "${RED}❌ 新配置校验失败，已保留原配置：${PLAIN}"
+            fi
+            echo "$err_out"
+            return 1
+        fi
+
+        chmod 600 "$tmp_cfg"
+        mv -f "$tmp_cfg" "$CONFIG"
+        rm -rf "$tmp_dir"
+
+        if [ -f "$TUNNEL_CONF" ] && grep -q '^WARP_ENABLED=' "$TUNNEL_CONF" 2>/dev/null; then
+            sed -i -E 's/^WARP_ENABLED=.*/WARP_ENABLED="1"/' "$TUNNEL_CONF" 2>/dev/null || true
+        fi
+
+        warp_sync_xray_service_unit masque
+        restart_xray_only
+        echo -e "${GREEN}✅ 已切换为 Xray 原生 MASQUE (${MASQUE_ALPN^^}) 模式（现有入站与分流规则保持不变）！${PLAIN}"
+    else
+        echo -e "${GREEN}ℹ️ 当前已处于 Xray 原生 MASQUE 模式。${PLAIN}"
+        if [ -n "$req_alpn" ] && [ "$req_alpn" != "$(warp_masque_alpn)" ]; then
+            warp_masque_set_proto "$req_alpn" || return 1
+        fi
+        warp_sync_xray_service_unit masque
+    fi
+
+    if is_systemd && { systemctl is-active --quiet warp-svc 2>/dev/null || systemctl is-enabled --quiet warp-svc 2>/dev/null || systemctl is-enabled --quiet warp-proxy-autoconnect 2>/dev/null; }; then
+        local do_stop=""
+        if [ "$stop_svc_flag" = "yes" ]; then
+            do_stop="y"
+        elif [ "$stop_svc_flag" = "no" ]; then
+            do_stop="n"
+        else
+            read_tty -p "检测到官方 warp-svc 仍在运行/开机自启，是否立即停止并禁用以释放约 100 MB 内存？[Y/n]: " do_stop || do_stop="y"
+            [ -z "$do_stop" ] && do_stop="y"
+        fi
+        if [[ "$do_stop" == "y" || "$do_stop" == "Y" ]]; then
+            command -v warp-cli >/dev/null 2>&1 && warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+            systemctl stop warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
+            systemctl disable warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
+            echo -e "${GREEN}✅ 已停止并禁用 warp-svc 与 warp-proxy-autoconnect（已保留软件包，随时可用 xm warp mode socks 切回）。${PLAIN}"
+        else
+            echo -e "${CYAN}ℹ️ 已保留 warp-svc 在后台运行。${PLAIN}"
+        fi
+    fi
+
+    warp_masque_show_status
+}
+
+warp_switch_to_socks() {
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG！${PLAIN}"; return 1; }
+    command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 jq，无法切换配置！${PLAIN}"; return 1; }
+
+    if ! is_systemd; then
+        echo -e "${RED}❌ 当前处于非 Systemd 环境，无法运行官方 warp-svc 守护进程；请继续使用 Xray 原生 MASQUE。${PLAIN}"
+        return 1
+    fi
+    local cli
+    cli=$(command -v warp-cli || true)
+    if [ -z "$cli" ]; then
+        local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
+        echo -e "${RED}❌ 当前系统未安装官方 Cloudflare WARP 客户端 (warp-cli)！${PLAIN}"
+        echo -e "${YELLOW}💡 请先执行以下命令安装官方客户端后再切换：${PLAIN}"
+        echo -e "   ${CYAN}bash <(curl -fsSL ${repo_url}/install.sh) warp${PLAIN}"
+        return 1
+    fi
+
+    local cur_mode
+    cur_mode=$(warp_detect_mode)
+    if [ "$cur_mode" = "socks" ]; then
+        echo -e "${GREEN}ℹ️ 当前已处于官方 WARP SOCKS5 模式。${PLAIN}"
+        return 0
+    fi
+
+    echo -e "${CYAN}>>> 正在启动并恢复官方 WARP SOCKS5 (warp-svc)...${PLAIN}"
+    warp_sync_xray_service_unit socks
+    systemctl enable warp-svc.service >/dev/null 2>&1 || true
+    systemctl start warp-svc.service || {
+        echo -e "${RED}❌ 启动 warp-svc 服务失败！${PLAIN}"
+        return 1
+    }
+
+    local _i ready=0
+    for _i in $(seq 1 15); do
+        if "$cli" --accept-tos status >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    [ "$ready" -eq 1 ] || echo -e "${YELLOW}⚠️ warp-svc 响应较慢，继续尝试连接...${PLAIN}"
+
+    if ! "$cli" --accept-tos registration show >/dev/null 2>&1; then
+        echo -e "${CYAN}>>> 未检测到官方 WARP 注册信息，正在自动注册...${PLAIN}"
+        "$cli" --accept-tos registration new || {
+            echo -e "${RED}❌ 官方 WARP 注册失败！${PLAIN}"
+            return 1
+        }
+    fi
+    local port
+    port=$(warp_detect_socks_port "" "$cli")
+    "$cli" --accept-tos mode proxy >/dev/null 2>&1 || true
+    "$cli" --accept-tos proxy port "$port" >/dev/null 2>&1 || true
+    if ! "$cli" --accept-tos status 2>/dev/null | grep -qi "Connected"; then
+        "$cli" --accept-tos connect >/dev/null 2>&1 || true
+        for _i in $(seq 1 8); do
+            "$cli" --accept-tos status 2>/dev/null | grep -qi "Connected" && break
+            sleep 1
+        done
+    fi
+    [ -f /etc/systemd/system/warp-proxy-autoconnect.service ] && systemctl enable --now warp-proxy-autoconnect.service >/dev/null 2>&1 || true
+
+    if warp_apply_config_jq '
+        .outbounds |= (
+            ([.[] | select(.tag != "socks-warp" and .tag != "warp-out" and .protocol != "wireguard" and .protocol != "masque" and .tag != "warp-ipv6-out" and .tag != "warp-ipv4-out")]) as $rest
+            | ($rest | map(select(.tag != "block"))) as $head
+            | ($rest | map(select(.tag == "block"))) as $tail
+            | (
+                [$head[] | select(.tag == "direct")]
+                + [
+                    {"tag": "warp-ipv6-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": "socks-warp"}}},
+                    {"tag": "warp-ipv4-out", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "socks-warp"}}},
+                    {"tag": "socks-warp", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": $p}]}}
+                  ]
+                + [$head[] | select(.tag != "direct")]
+                + $tail
+              )
+        )
+        | .routing.rules |= map(if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+    ' --argjson p "$port"; then
+        echo -e "${GREEN}✅ 已切换回官方 WARP SOCKS5 (127.0.0.1:${port}) 模式！${PLAIN}"
+        "$cli" --accept-tos status || true
+    fi
+}
+
+warp_manage_mode() {
+    local sub="${1:-}"
+    [ $# -gt 0 ] && shift
+    local cur_mode
+    cur_mode=$(warp_detect_mode)
+    case "$sub" in
+        "")
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "当前 WARP 出站模式: ${CYAN}${cur_mode}${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} Xray 原生 MASQUE 出站 (默认 H3，免装/可停用 warp-svc 省 ~100 MB 内存)"
+            echo -e "  ${GREEN}2.${PLAIN} Cloudflare 官方 WARP SOCKS5 (warp-svc 守护进程，高吞吐)"
+            echo -e "  ${YELLOW}0.${PLAIN} 取消"
+            local mc=""
+            read_tty -p "请选择目标模式 [0-2]: " mc || return 0
+            mc=$(echo "$mc" | tr -d ' \t\r\n')
+            case "$mc" in
+                1) warp_switch_to_masque ;;
+                2) warp_switch_to_socks ;;
+                0|"") return 0 ;;
+                *) echo -e "${RED}❌ 无效选项！${PLAIN}"; return 1 ;;
+            esac
+            ;;
+        masque|native|xray)
+            warp_switch_to_masque "$@"
+            ;;
+        socks|official|svc|warp-svc)
+            warp_switch_to_socks
+            ;;
+        status|show)
+            echo -e "当前 WARP 模式: ${CYAN}${cur_mode}${PLAIN}"
+            ;;
+        *)
+            echo "用法: xm warp mode [masque [h3|h2] [--stop-svc|--keep-svc] | socks]"
+            return 1
+            ;;
+    esac
 }
 
 warp_detect_socks_port() {
@@ -3518,7 +4411,45 @@ warp_show_container_wireguard() {
         echo -e "  Endpoint : ${CYAN}$(jq -r '.outbounds[]? | select(.protocol=="wireguard" or .tag=="warp-ipv6-out") | .settings.peers[0].endpoint // "未知"' "$CONFIG" 2>/dev/null | head -n 1)${PLAIN}"
     fi
     echo -e "  分流规则 : ${GREEN}geosite:openai, geosite:google-deepmind -> warp-ipv6-out${PLAIN}"
+    echo -e "  升级提示 : 可执行 ${CYAN}xm warp mode masque${PLAIN} 一键切换为 Xray 原生 MASQUE (H3/H2)。"
     echo -e "${BLUE}==================================================${PLAIN}"
+}
+
+warp_masque_menu() {
+    while true; do
+        local cur_alpn cur_ep
+        cur_alpn=$(warp_masque_alpn | tr '[:lower:]' '[:upper:]')
+        cur_ep=$(jq -r '.outbounds[]? | select(.protocol == "masque") | "\(.settings.address):\(.settings.port)"' "$CONFIG" 2>/dev/null | head -n1 || echo "未知")
+        echo -e "${BLUE}==================================================${PLAIN}"
+        echo -e "${GREEN}      Cloudflare WARP (Xray 原生 MASQUE 管理)     ${PLAIN}"
+        echo -e "      协议: ${CYAN}${cur_alpn}${PLAIN} | 端点: ${CYAN}${cur_ep}${PLAIN}"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        echo -e " ${GREEN}1.${PLAIN} 查看 MASQUE 详细状态 (status)"
+        echo -e " ${GREEN}2.${PLAIN} 临时沙箱测试 IPv4 & IPv6 双栈出口 (test)"
+        echo -e " ${GREEN}3.${PLAIN} 切换传输协议 H3 (QUIC) / H2 (TCP) (proto)"
+        echo -e " ${GREEN}4.${PLAIN} 修改 MASQUE 端点 IP / 端口 (endpoint)"
+        echo -e " ${GREEN}5.${PLAIN} 重新注册 P-256 MASQUE 凭据 (register)"
+        echo -e " ${YELLOW}6.${PLAIN} 切换回官方 WARP SOCKS5 (warp-svc) (mode socks)"
+        echo -e " ${YELLOW}0.${PLAIN} 返回"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        local mc
+        read_tty -p "请输入选项 [0-6]: " mc || return 0
+        case "$mc" in
+            1) warp_masque_show_status ;;
+            2) warp_masque_test ;;
+            3) warp_masque_set_proto ;;
+            4) warp_masque_set_endpoint ;;
+            5) warp_masque_reregister ;;
+            6)
+                warp_switch_to_socks
+                [ "$(warp_detect_mode)" = "socks" ] && return 0
+                ;;
+            0) return 0 ;;
+            *) echo -e "${RED}输入无效！${PLAIN}" ;;
+        esac
+        echo ""
+        read_tty -p "按回车键继续..." _mpause || break
+    done
 }
 
 warp_menu() {
@@ -3539,10 +4470,11 @@ warp_menu() {
         echo -e " ${GREEN}9.${PLAIN} 查看 warp-svc 实时/最近日志 (logs)"
         echo -e " ${GREEN}10.${PLAIN} 无 GUI 精简升级官方 cloudflare-warp (update)"
         echo -e " ${YELLOW}11.${PLAIN} 重新注册 WARP 客户端 (register)"
+        echo -e " ${CYAN}12.${PLAIN} 切换为 Xray 原生 MASQUE 模式 (免客户端/省约 100 MB 内存)"
         echo -e " ${YELLOW}0.${PLAIN} 返回"
         echo -e "${BLUE}==================================================${PLAIN}"
         local wc
-        read_tty -p "请输入选项 [0-11]: " wc || return 0
+        read_tty -p "请输入选项 [0-12]: " wc || return 0
         case "$wc" in
             1) manage_warp status ;;
             2) manage_warp test ;;
@@ -3564,6 +4496,10 @@ warp_menu() {
             9) manage_warp logs 50 ;;
             10) manage_warp update ;;
             11) manage_warp register ;;
+            12)
+                warp_switch_to_masque
+                [ "$(warp_detect_mode)" = "masque" ] && return 0
+                ;;
             0) return 0 ;;
             *) echo -e "${RED}输入无效！${PLAIN}" ;;
         esac
@@ -3574,16 +4510,81 @@ warp_menu() {
 
 manage_warp() {
     local sub="${1:-}"
-    local cli
+    local cli mode
     cli=$(command -v warp-cli || true)
     load_tunnel_meta
+    mode=$(warp_detect_mode)
 
-    if [ -z "$cli" ] || { [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; }; then
-        if [ "$TUNNEL_MODE" = "1" ] || [ -f /etc/xray/warp-tunnel.json ]; then
+    if [ "$sub" = "mode" ]; then
+        shift
+        warp_manage_mode "$@"
+        return $?
+    fi
+    if [ "$sub" = "help" ] || [ "$sub" = "-h" ] || [ "$sub" = "--help" ]; then
+        warp_print_help
+        return 0
+    fi
+
+    # ---------------- Xray 原生 MASQUE 模式 ----------------
+    if [ "$mode" = "masque" ]; then
+        if [ -z "$sub" ]; then
+            warp_masque_menu
+            return $?
+        fi
+        case "$sub" in
+            status|info|show) warp_masque_show_status ;;
+            test) warp_masque_test ;;
+            proto|alpn|transport) shift; warp_masque_set_proto "${1:-}" ;;
+            endpoint|ep) shift; warp_masque_set_endpoint "${1:-}" ;;
+            register) warp_masque_reregister ;;
+            restart) restart_xray_only ;;
+            logs)
+                echo -e "${CYAN}ℹ️ 原生 MASQUE 运行于 Xray 内部；以下为 Xray 最近日志：${PLAIN}"
+                if is_systemd; then
+                    journalctl -u xray -n "${2:-50}" --no-pager 2>/dev/null || true
+                else
+                    tail -n "${2:-50}" /var/log/xray.log 2>/dev/null || true
+                fi
+                ;;
+            start|stop|connect|disconnect|port|autostart|update|unregister)
+                echo -e "${YELLOW}ℹ️ 当前为 Xray 原生 MASQUE 模式（无独立 warp-svc 守护进程）。${PLAIN}"
+                echo -e "   可使用 ${CYAN}xm warp proto|endpoint|register|test${PLAIN}，或执行 ${CYAN}xm warp mode socks${PLAIN} 切回官方客户端。"
+                return 1
+                ;;
+            *)
+                warp_print_help
+                return 1
+                ;;
+        esac
+        return $?
+    fi
+
+    # ---------------- WireGuard 兜底 / 未安装官方客户端 ----------------
+    if [ "$mode" = "wireguard" ] || [ -z "$cli" ]; then
+        if [ "$mode" = "wireguard" ] || [ "$TUNNEL_MODE" = "1" ] || [ -f /etc/xray/warp-tunnel.json ]; then
             warp_show_container_wireguard
+            if [ -z "$sub" ]; then
+                echo ""
+                local upg=""
+                read_tty -p "是否一键切换为 Xray 原生 MASQUE 出站 (支持 H3/H2)? [y/N]: " upg || return 0
+                [[ "$upg" == "y" || "$upg" == "Y" ]] && warp_switch_to_masque
+            fi
             return 0
         fi
-        echo -e "${RED}❌ 未检测到 warp-cli 客户端，请先安装 WARP (bash install.sh warp)！${PLAIN}"
+        if [ -z "$sub" ]; then
+            echo -e "${YELLOW}ℹ️ 当前未检测到 warp-cli 或运行中的 WARP 出站。${PLAIN}"
+            if [ -f "$CONFIG" ]; then
+                local en=""
+                read_tty -p "是否立即启用 Xray 原生 MASQUE 出站 (免装官方客户端)? [Y/n]: " en || return 0
+                [ -z "$en" ] && en="y"
+                if [[ "$en" == "y" || "$en" == "Y" ]]; then
+                    warp_switch_to_masque
+                    return $?
+                fi
+            fi
+            return 0
+        fi
+        echo -e "${RED}❌ 未检测到 warp-cli 客户端，可执行 xm warp mode masque 启用 Xray 原生 MASQUE，或运行 bash install.sh warp 安装官方客户端！${PLAIN}"
         return 1
     fi
 
@@ -3593,7 +4594,6 @@ manage_warp() {
     fi
 
     case "$sub" in
-        help|-h|--help) warp_print_help ;;
         register)
             local cur_port
             cur_port=$(warp_detect_socks_port "" "$cli")
@@ -4543,15 +5543,22 @@ menu() {
         echo -e " ${GREEN}12.${PLAIN} 开启/检查系统 BBR 加速 (bbr)"
         echo -e " ${GREEN}13.${PLAIN} 切换 Xray 日志级别 (loglevel)"
         echo -e " ${GREEN}14.${PLAIN} SSL 证书申请/查看/续期 (cert)"
-        if [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; then
-            echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
-        elif command -v warp-cli >/dev/null 2>&1; then
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp)"
-        elif [ -f /etc/xray/warp-tunnel.json ]; then
-            echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
-        else
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp) ${YELLOW}[未安装]${PLAIN}"
-        fi
+        case "$(warp_detect_mode)" in
+            masque)
+                local _mq_a
+                _mq_a=$(warp_masque_alpn | tr '[:lower:]' '[:upper:]')
+                echo -e " ${GREEN}15.${PLAIN} 管理 WARP 出站 (warp) ${GREEN}[Xray 原生 MASQUE ${_mq_a}]${PLAIN}"
+                ;;
+            socks)
+                echo -e " ${GREEN}15.${PLAIN} 管理 WARP 出站 (warp) ${CYAN}[官方 SOCKS5]${PLAIN}"
+                ;;
+            wireguard)
+                echo -e " ${GREEN}15.${PLAIN} 管理 WARP 出站 (warp) ${YELLOW}[内置 WireGuard]${PLAIN}"
+                ;;
+            *)
+                echo -e " ${GREEN}15.${PLAIN} 管理 WARP 出站 (warp) ${YELLOW}[未配置]${PLAIN}"
+                ;;
+        esac
         echo -e " ${GREEN}16.${PLAIN} 更新 xm 管理脚本到最新版 (update-script)"
         echo -e " ${GREEN}17.${PLAIN} SSH 端口修改与仅密钥登录加固 (ssh)"
         echo -e " ${GREEN}18.${PLAIN} 管理分流路由与 WARP IPv4 出口 (route)"

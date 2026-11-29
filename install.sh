@@ -13,7 +13,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
         echo ">>> 检测到当前为非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
         _ELEVATE_ENV=()
-        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID; do
+        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID WARP_BACKEND; do
             if [ "${!_v+set}" = "set" ]; then
                 _ELEVATE_ENV+=("${_v}=${!_v}")
             fi
@@ -138,25 +138,59 @@ install_all() {
 
     preflight_xray_cert
 
+    local warp_backend=""
+    warp_backend=$(echo "${WARP_BACKEND:-}" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+    if [ -z "$warp_backend" ]; then
+        echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
+        echo -e "请选择 WARP 出口接入方式："
+        echo -e "  ${GREEN}1.${PLAIN} Cloudflare 官方 WARP 客户端 (warp-svc SOCKS5) [默认，吞吐最高]"
+        echo -e "  ${GREEN}2.${PLAIN} Xray 原生 MASQUE 出站 (免装官方客户端，省 ~100 MB 内存，支持 H3/H2 切换)"
+        if ! command -v apt-get >/dev/null 2>&1; then
+            echo -e "  ${YELLOW}💡 检测到非 Debian/Ubuntu 系统，建议选 2 (Xray 原生 MASQUE)。${PLAIN}"
+        fi
+        local wb_choice=""
+        read_tty -p "请输入选项 [1-2，默认 1]: " wb_choice || wb_choice="1"
+        wb_choice=$(echo "$wb_choice" | tr -d ' \t\r\n')
+        case "$wb_choice" in
+            2|masque|MASQUE) warp_backend="masque" ;;
+            *) warp_backend="socks" ;;
+        esac
+    elif [ "$warp_backend" = "masque" ]; then
+        warp_backend="masque"
+    else
+        warp_backend="socks"
+    fi
+    export WARP_BACKEND="$warp_backend"
+
     echo -e "\n${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}>>> 步骤一：开启/检查系统 TCP BBR 加速...${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     enable_bbr
 
     echo -e "\n${BLUE}==================================================${PLAIN}"
-    echo -e "${GREEN}>>> 步骤二：部署 Cloudflare 官方 WARP SOCKS5 (40000)...${PLAIN}"
-    echo -e "${BLUE}==================================================${PLAIN}"
-    install_warp_only
+    if [ "$warp_backend" = "masque" ]; then
+        echo -e "${GREEN}>>> 步骤二：已选择 Xray 原生 MASQUE 出站（免装官方 warp-svc）...${PLAIN}"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        log_info "ℹ️ 跳过安装官方 cloudflare-warp，稍后将在部署 Xray 时自动注册本地 P-256 MASQUE 凭据。"
+    else
+        echo -e "${GREEN}>>> 步骤二：部署 Cloudflare 官方 WARP SOCKS5 (40000)...${PLAIN}"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        install_warp_only
+    fi
 
     echo -e "\n${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}>>> 步骤三：部署 Xray VLESS-XHTTP 与 IPv6 分流网关...${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     install_xray_only
 
+    local warp_mode_label="官方 WARP SOCKS5 (127.0.0.1:40000)"
+    [ "$warp_backend" = "masque" ] && warp_mode_label="Xray 原生 MASQUE (H3, 免官方客户端)"
+
     echo -e "\n${GREEN}==================================================${PLAIN}"
     echo -e "${GREEN}🎉 全套系统已成功就绪！${PLAIN}"
     echo -e "  - BBR 加速状态 : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知')"
-    echo -e "  - WARP 管理命令: ${CYAN}xm warp${PLAIN} (测试: xm warp test | 仍兼容 warp 命令)"
+    echo -e "  - WARP 接入模式: ${CYAN}${warp_mode_label}${PLAIN}"
+    echo -e "  - WARP 管理命令: ${CYAN}xm warp${PLAIN} (测试: xm warp test | 模式切换: xm warp mode)"
     echo -e "  - 综合管理控制台: ${CYAN}xm${PLAIN} (节点: xm info | 升级脚本: xm update-script)"
     echo -e "${GREEN}==================================================${PLAIN}"
 }

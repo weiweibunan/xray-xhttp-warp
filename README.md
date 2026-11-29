@@ -1,8 +1,8 @@
 # xray-xhttp-warp
 
-> **全官方原生架构**：Cloudflare 官方 WARP（SOCKS5 MASQUE 模式 / 轻量 WireGuard 模式） + Xray 官方最新内核（VLESS-XHTTP 双栈） + 严格 IPv6 分流（`ForceIPv6` 拯救 ChatGPT / Gemini 脏 IP） + 生产级 Systemd 守护与双 CLI 管理命令。
+> **全官方原生架构**：Cloudflare WARP（默认官方 `warp-svc` SOCKS5，支持切换 **Xray 原生 MASQUE 出站**） + Xray 官方最新内核（VLESS-XHTTP 双栈 + 原生 Hysteria2） + 严格 IPv6 分流（`ForceIPv6` 拯救 ChatGPT / Gemini 脏 IP） + 生产级 Systemd 守护与 `xm` 统一 CLI 管理。
 > 
-> 🌟 **容器 / NAT 穿透模式**：全面适配 Docker、PRoot、LXC、NAT VPS 等**无 Systemd、无公网入站端口**环境，基于 Cloudflare 官方 Tunnel 隧道实现纯内网回源，仅部署极速优选节点，免证书、免开公网端口！
+> 🌟 **容器 / NAT 穿透模式**：全面适配 Docker、PRoot、LXC、NAT VPS 等**无 Systemd、无公网入站端口**环境，基于 Cloudflare 官方 Tunnel 隧道实现纯内网回源，优先使用 **Xray 原生 WARP MASQUE（H3/H2，失败自动回退 WireGuard）**，免证书、免开公网端口！
 
 ---
 
@@ -50,8 +50,9 @@ flowchart TD
     SocksOut --> WarpSvc
     WarpSvc -->|Cloudflare IPv6 出口| TargetAI
 ```
+> 💡 若在安装时选择或执行 `xm warp mode masque`，上述 `socks outbound -> warp-svc` 会自动替换为 **Xray 内置 `masque` 出站（H3/H2，直连 `162.159.198.2`）**，免运行 `warp-svc` 守护进程，节省约 100 MB 内存。
 
-### 2. 容器 / NAT 穿透模式拓扑 (Cloudflare Tunnel + WireGuard WARP 分流)
+### 2. 容器 / NAT 穿透模式拓扑 (Cloudflare Tunnel + 原生 MASQUE 分流)
 ```mermaid
 flowchart TD
     Client(["客户端 (v2rayN / Clash.Meta / Karing)"]) -->|CF 优选 IP:443| CFEdge["Cloudflare Anycast 边缘 (自动 TLS)"]
@@ -61,16 +62,16 @@ flowchart TD
     Inbound --> Router{"Xray 路由分流 (AsIs)"}
     Router -->|私网/回环 IP| OutBlock["blackhole (拦截 geoip:private)"]
     Router -->|常规流量| OutDirect["freedom (容器直连出站)"] --> TargetDirect["国际互联网络"]
-    Router -->|geosite:openai\ngeosite:google-deepmind| OutWarp["WireGuard (noKernelTun + ForceIPv6)"] --> TargetAI["Cloudflare WARP IPv6 出口 (OpenAI / Gemini 解锁)"]
+    Router -->|geosite:openai\ngeosite:google-deepmind| OutWarp["Xray 原生 MASQUE / WireGuard 兜底 (ForceIPv6)"] --> TargetAI["Cloudflare WARP IPv6 出口 (OpenAI / Gemini 解锁)"]
 ```
 
 ---
 
 ## 项目亮点
 
-1. **纯官方组件与无 GUI 白名单精简部署**：
-   - 原生模式 100% 使用 Cloudflare 官方 `cloudflare-warp` 与官方 `XTLS/Xray-core`；安装与升级 WARP 时按**核心依赖白名单**过滤，自动剥离桌面托盘 (`warp-taskbar`) 与所有非必需 GUI 图形依赖，并在安装后校验守护进程动态库 (`ldd`) 完整性，避免污染无头服务器并保持 `apt` 依赖健康。
-   - 隧道模式在 Debian/Ubuntu Systemd 环境优先使用官方无 GUI `cloudflare-warp` 获取凭据；在精简容器/无 D-Bus 环境下自动改用 `xray wg` + Cloudflare 官方注册接口获取真实独立凭据。
+1. **纯官方组件、无 GUI 白名单精简与原生 MASQUE 双后端**：
+   - **标准 VPS 模式**默认部署 Cloudflare 官方无 GUI `cloudflare-warp` (`warp-svc` SOCKS5 40000)，安装时按**核心依赖白名单**过滤剥离桌面托盘 (`warp-taskbar`) 与 GUI 图形依赖，并在安装后校验动态库 (`ldd`) 完整性；同时可选启用 **Xray 原生 `masque` 出站**（本地两步注册 ECDSA P-256 密钥，免装 `warp-svc`，省约 100 MB 内存），支持通过 `xm warp mode masque|socks` 随时无损切换。
+   - **容器/NAT 模式**优先使用 Xray 原生 WARP MASQUE（H3/H2）直连出站（Xray 内部用户态完成注册与连接）；若环境不支持或注册受限则自动回退 `warp-cli` / `xray wg` WireGuard 兜底。
 2. **多模式智能适配与集成证书申请**：
    - **原生 VPS 模式**：双栈监听 (443/8443)，具备 CDN 优选、TCP 直连与 H3/QUIC 三种节点；并**可选附加开启 Cloudflare Tunnel 隧道入栈**（新增第 4 个隧道优选节点，`cloudflared -> 127.0.0.1` 免证书内网回源，支持随时通过 `xm tunnel` 动态开关）。**内置集成官方 `acmesh-official/acme.sh`**：支持 80 端口域名证书、Cloudflare/DNSPod/阿里云 DNS API（单域名与泛域名，无需开 80 端口、可全程保留 CF 小黄云）、以及 IP 短期证书，并配置自动续期重载 Xray；安装时若检测到 `/etc/xray/cert/` 已有证书，可自主选择**使用已有证书（默认）**或**重新申请新证书**，卸载时默认保留证书与 `acme.sh` 续期配置（可选一并卸载）。
    - **容器/NAT 穿透模式**：专为无开放端口、无 Systemd 的容器/轻量沙箱（如 Altare、Docker、PRoot）量身定制，通过 `EnvironmentFile` 安全传递 Tunnel Token，免证书、免开公网端口。
@@ -103,7 +104,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
   ```bash
   bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/install.sh) all
   ```
-  > 安装过程会询问是否额外开启 **Cloudflare Tunnel 附加隧道**（默认否 `[y/N]`，也可用 `xm tunnel` 随时开启/关闭）。支持通过环境变量指定已有证书：`CERT_PATH=/path/to/fullchain.pem KEY_PATH=/path/to/privkey.pem`。
+  > 安装时会交互式提示选择 WARP 接入方式（默认官方 `warp-svc` SOCKS5，可选 Xray 原生 MASQUE；支持 `WARP_BACKEND=masque` 免装客户端），以及是否额外开启 **Cloudflare Tunnel 附加隧道**（默认否 `[y/N]`，也可用 `xm tunnel` 随时开启/关闭）。支持环境变量指定已有证书：`CERT_PATH=/path/to/fullchain.pem KEY_PATH=/path/to/privkey.pem`。
 
 ---
 
@@ -140,14 +141,17 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `xm warp` | 打开交互式 WARP 管理菜单（兼容命令 `warp` 打印 CLI 用法） |
-| `xm warp status` | 查看当前连接状态与接入点（兼容 `warp status`） |
-| `xm warp test [端口]` | 测试本地 SOCKS5 代理的 IPv4 与 IPv6 双栈 WARP 出口状态（兼容 `warp test`） |
-| `xm warp restart` | 重启官方 WARP 隧道连接（兼容 `warp restart`） |
-| `xm warp port <端口>` | 修改 WARP SOCKS5 监听端口并同步更新 `/etc/xray/config.json` |
-| `xm warp register` | 重新向 Cloudflare 注册客户端 |
-| `xm warp logs [行数]` | 查看 WARP 官方后台日志 |
-| `xm warp update` | 以无 GUI 白名单精简方式升级官方 `cloudflare-warp` 客户端包（兼容 `warp update`） |
+| `xm warp` | 按当前后端自动打开交互式菜单（官方 `warp-svc` 或 **Xray 原生 MASQUE**） |
+| `xm warp mode [masque\|socks]` | 一键切换 WARP 后端（支持从官方 `warp-svc` 无损切换至 Xray 原生 MASQUE 省内存，或切回） |
+| `xm warp status` | 查看当前连接状态与端点/节点信息（兼容 `warp status`） |
+| `xm warp test [端口]` | 测试 IPv4 & IPv6 双栈出口（**MASQUE 模式自动启动临时沙箱实例测试并在退出后清理**） |
+| `xm warp proto [h3\|h2]` | （原生 MASQUE）切换传输协议：**H3 (QUIC/UDP)** 或 **H2 (HTTP/2 TCP)** |
+| `xm warp endpoint [地址]` | （原生 MASQUE）修改端点 IP 或 `IP:端口`（如 `162.159.198.2:443`） |
+| `xm warp register` | 重新向 Cloudflare 注册设备（MASQUE 模式自动本地生成新 P-256 密钥并热更新） |
+| `xm warp restart` | 重启官方 WARP 隧道（MASQUE 模式重载 Xray） |
+| `xm warp port <端口>` | （官方客户端）修改 WARP SOCKS5 监听端口并同步更新 `/etc/xray/config.json` |
+| `xm warp logs [行数]` | 查看 WARP / Xray 后台日志 |
+| `xm warp update` | （官方客户端）以无 GUI 白名单精简方式升级 `cloudflare-warp` 软件包 |
 
 ---
 

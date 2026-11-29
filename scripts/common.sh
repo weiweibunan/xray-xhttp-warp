@@ -16,6 +16,7 @@ XRAY_ASSET_DIR="/usr/local/share/xray"
 XRAY_CONFIG="/etc/xray/config.json"
 TUNNEL_CONF="/etc/xray/tunnel.conf"
 TUNNEL_ENV="/etc/xray/tunnel.env"
+WARP_MASQUE_CACHE="/etc/xray/warp-masque.json"
 
 log_info() { echo -e "${CYAN}$*${PLAIN}"; }
 log_ok()   { echo -e "${GREEN}$*${PLAIN}"; }
@@ -955,4 +956,202 @@ install_cloudflare_warp_headless() {
         log_info "💡 已将 cloudflare-warp 替换为无 GUI 精简版；如需清理此前遗留的图形包可执行: apt-get autoremove -y"
     fi
     return 0
+}
+
+is_valid_warp_masque_cache() {
+    local f="${1:-$WARP_MASQUE_CACHE}"
+    [ -f "$f" ] || return 1
+    command -v jq >/dev/null 2>&1 || return 1
+    local priv pub v4 v6 ep4 ep6
+    priv=$(jq -r '.private_key // empty' "$f" 2>/dev/null || true)
+    pub=$(jq -r '.public_key // empty' "$f" 2>/dev/null || true)
+    v4=$(jq -r '.v4 // empty' "$f" 2>/dev/null || true)
+    v6=$(jq -r '.v6 // empty' "$f" 2>/dev/null || true)
+    ep4=$(jq -r '.endpoint_v4 // empty' "$f" 2>/dev/null || true)
+    ep6=$(jq -r '.endpoint_v6 // empty' "$f" 2>/dev/null || true)
+    [ -n "$priv" ] && [ -n "$pub" ] && [ -n "$v4" ] && [[ "$v6" == *:* ]] && { [ -n "$ep4" ] || [ -n "$ep6" ]; }
+}
+
+# 基于 Cloudflare 官方注册接口进行本地 P-256 密钥注册并切换至 MASQUE 协议：
+# Step 1: POST /v0a4471/reg 获取设备 id 与临时 token
+# Step 2: PATCH /v0a4471/reg/{id} 绑定本地 ECDSA P-256 (secp256r1) 公钥并启用 masque
+register_warp_masque_credentials() {
+    local req_alpn="${1:-}"
+    local force_new="${2:-0}"
+    local alpn=""
+
+    if [ "$force_new" != "1" ] && is_valid_warp_masque_cache "$WARP_MASQUE_CACHE"; then
+        MASQUE_DEVICE_ID=$(jq -r '.device_id // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_PRIVATE_KEY=$(jq -r '.private_key // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_PUBLIC_KEY=$(jq -r '.public_key // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_V4=$(jq -r '.v4 // "172.16.0.2"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "172.16.0.2")
+        MASQUE_V6=$(jq -r '.v6 // empty' "$WARP_MASQUE_CACHE" 2>/dev/null || true)
+        MASQUE_EP_V4=$(jq -r '.endpoint_v4 // "162.159.198.2"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "162.159.198.2")
+        MASQUE_EP_V6=$(jq -r '.endpoint_v6 // "2606:4700:103::2"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "2606:4700:103::2")
+        MASQUE_PORT=$(jq -r '.port // 443' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "443")
+        local cached_alpn
+        cached_alpn=$(jq -r '.alpn // "h3"' "$WARP_MASQUE_CACHE" 2>/dev/null || echo "h3")
+        MASQUE_ALPN="${req_alpn:-${cached_alpn:-h3}}"
+        export MASQUE_DEVICE_ID MASQUE_PRIVATE_KEY MASQUE_PUBLIC_KEY MASQUE_V4 MASQUE_V6 MASQUE_EP_V4 MASQUE_EP_V6 MASQUE_PORT MASQUE_ALPN
+        return 0
+    fi
+
+    alpn="${req_alpn:-h3}"
+    local miss="" cmd
+    for cmd in openssl curl jq; do
+        command -v "$cmd" >/dev/null 2>&1 || miss="${miss} ${cmd}"
+    done
+    if [ -n "$miss" ]; then
+        log_err "❌ 注册 WARP MASQUE 缺少必需工具:${miss}"
+        return 1
+    fi
+
+    local tmp_dir rand_wg serial ts reg1_body http1 dev_id dev_token
+    tmp_dir=$(mktemp -d)
+    rand_wg=$(head -c 32 /dev/urandom | base64 | tr -d '\r\n')
+    serial=$(openssl rand -hex 8)
+    ts=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+    reg1_body=$(jq -cn \
+        --arg key "$rand_wg" \
+        --arg tos "$ts" \
+        --arg serial "$serial" \
+        '{key:$key, install_id:"", fcm_token:"", tos:$tos, model:"PC", serial_number:$serial, os_version:"", key_type:"curve25519", tunnel_type:"wireguard", locale:"en_US"}')
+
+    http1=$(curl -sS --connect-timeout 15 --max-time 25 --retry 2 \
+        -o "${tmp_dir}/reg1.json" -w '%{http_code}' \
+        -X POST "https://api.cloudflareclient.com/v0a4471/reg" \
+        -H "User-Agent: WARP for Android" \
+        -H "CF-Client-Version: a-6.35-4471" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -d "$reg1_body" 2>/dev/null || echo "000")
+    if [ "$http1" != "200" ]; then
+        rm -rf "$tmp_dir"
+        log_warn "⚠️ Cloudflare WARP 第一步注册失败 (HTTP ${http1})。"
+        return 1
+    fi
+
+    dev_id=$(jq -r '.id // empty' "${tmp_dir}/reg1.json" 2>/dev/null || true)
+    dev_token=$(jq -r '.token // empty' "${tmp_dir}/reg1.json" 2>/dev/null || true)
+    if [ -z "$dev_id" ] || [ -z "$dev_token" ]; then
+        rm -rf "$tmp_dir"
+        log_warn "⚠️ Cloudflare WARP 注册响应缺少设备 ID 或 Token。"
+        return 1
+    fi
+
+    if ! openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "${tmp_dir}/priv.pem" >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        log_warn "⚠️ 本地生成 ECDSA P-256 密钥失败！"
+        return 1
+    fi
+    local priv_b64 pub_b64 patch_body http2
+    priv_b64=$(openssl pkey -in "${tmp_dir}/priv.pem" -outform DER 2>/dev/null | base64 | tr -d '\r\n' || true)
+    pub_b64=$(openssl pkey -in "${tmp_dir}/priv.pem" -pubout -outform DER 2>/dev/null | base64 | tr -d '\r\n' || true)
+    if [ -z "$priv_b64" ] || [ -z "$pub_b64" ]; then
+        rm -rf "$tmp_dir"
+        log_warn "⚠️ 导出 P-256 DER 密钥失败！"
+        return 1
+    fi
+
+    patch_body=$(jq -cn --arg key "$pub_b64" '{key:$key, key_type:"secp256r1", tunnel_type:"masque"}')
+    http2=$(curl -sS --connect-timeout 15 --max-time 25 --retry 2 \
+        -o "${tmp_dir}/reg2.json" -w '%{http_code}' \
+        -X PATCH "https://api.cloudflareclient.com/v0a4471/reg/${dev_id}" \
+        -H "User-Agent: WARP for Android" \
+        -H "CF-Client-Version: a-6.35-4471" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "Authorization: Bearer ${dev_token}" \
+        -d "$patch_body" 2>/dev/null || echo "000")
+    if [ "$http2" != "200" ]; then
+        rm -rf "$tmp_dir"
+        log_warn "⚠️ Cloudflare WARP 第二步绑定 MASQUE 密钥失败 (HTTP ${http2})。"
+        return 1
+    fi
+
+    local v4 v6 ep_v4_raw ep_v6_raw ep_v4 ep_v6 pub_srv
+    v4=$(jq -r '.config.interface.addresses.v4 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    v6=$(jq -r '.config.interface.addresses.v6 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    ep_v4_raw=$(jq -r '.config.peers[0].endpoint.v4 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    ep_v6_raw=$(jq -r '.config.peers[0].endpoint.v6 // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    pub_srv=$(jq -r '.config.peers[0].public_key // empty' "${tmp_dir}/reg2.json" 2>/dev/null || true)
+    rm -rf "$tmp_dir"
+
+    [ -z "$v4" ] && v4="172.16.0.2"
+    ep_v4=$(echo "$ep_v4_raw" | sed -E 's/:[0-9]+$//' | tr -d ' \r\n')
+    ep_v6=$(echo "$ep_v6_raw" | sed -E 's/^\[//; s/\](:[0-9]+)?$//' | tr -d ' \r\n')
+    [ -z "$ep_v4" ] && ep_v4="162.159.198.2"
+    [ -z "$ep_v6" ] && ep_v6="2606:4700:103::2"
+
+    if [ -z "$pub_srv" ] || [[ "$v6" != *:* ]]; then
+        log_warn "⚠️ Cloudflare MASQUE 注册返回字段不完整。"
+        return 1
+    fi
+
+    mkdir -p /etc/xray
+    local tmp_cache
+    tmp_cache=$(mktemp /etc/xray/.warp-masque.XXXXXX.json)
+    jq -n \
+        --arg device_id "$dev_id" \
+        --arg private_key "$priv_b64" \
+        --arg public_key "$pub_srv" \
+        --arg v4 "$v4" \
+        --arg v6 "$v6" \
+        --arg ep_v4 "$ep_v4" \
+        --arg ep_v6 "$ep_v6" \
+        --arg alpn "$alpn" \
+        '{device_id:$device_id, private_key:$private_key, public_key:$public_key, v4:$v4, v6:$v6, endpoint_v4:$ep_v4, endpoint_v6:$ep_v6, port:443, alpn:$alpn}' \
+        > "$tmp_cache"
+    chmod 600 "$tmp_cache"
+    mv -f "$tmp_cache" "$WARP_MASQUE_CACHE"
+
+    MASQUE_DEVICE_ID="$dev_id"
+    MASQUE_PRIVATE_KEY="$priv_b64"
+    MASQUE_PUBLIC_KEY="$pub_srv"
+    MASQUE_V4="$v4"
+    MASQUE_V6="$v6"
+    MASQUE_EP_V4="$ep_v4"
+    MASQUE_EP_V6="$ep_v6"
+    MASQUE_PORT="443"
+    MASQUE_ALPN="$alpn"
+    export MASQUE_DEVICE_ID MASQUE_PRIVATE_KEY MASQUE_PUBLIC_KEY MASQUE_V4 MASQUE_V6 MASQUE_EP_V4 MASQUE_EP_V6 MASQUE_PORT MASQUE_ALPN
+    return 0
+}
+
+build_warp_masque_outbound_json() {
+    local alpn="${1:-${MASQUE_ALPN:-h3}}"
+    local ep="${MASQUE_EP_V4:-162.159.198.2}"
+    local port="${MASQUE_PORT:-443}"
+    if ! has_ipv4 && has_ipv6 && [ -n "${MASQUE_EP_V6:-}" ]; then
+        ep="$MASQUE_EP_V6"
+    fi
+    jq -cn \
+        --arg ep "$ep" \
+        --argjson port "$port" \
+        --arg alpn "$alpn" \
+        --arg priv "$MASQUE_PRIVATE_KEY" \
+        --arg pub "$MASQUE_PUBLIC_KEY" \
+        --arg v4 "${MASQUE_V4}/32" \
+        --arg v6 "${MASQUE_V6}/128" \
+        '{
+            tag: "warp-masque",
+            protocol: "masque",
+            settings: {
+                address: $ep,
+                port: $port
+            },
+            streamSettings: {
+                network: "masque",
+                security: "tls",
+                tlsSettings: {
+                    serverName: "consumer-masque.cloudflareclient.com",
+                    alpn: [$alpn]
+                },
+                masqueSettings: {
+                    warp: {
+                        privateKey: $priv,
+                        publicKey: $pub,
+                        address: [$v4, $v6]
+                    }
+                }
+            }
+        }'
 }

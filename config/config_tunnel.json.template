@@ -57,7 +57,7 @@
       "streamSettings": {
         "sockopt": {
           "domainStrategy": "ForceIPv6",
-          "dialerProxy": "warp-out"
+          "dialerProxy": "warp-masque"
         }
       }
     },
@@ -67,28 +67,36 @@
       "streamSettings": {
         "sockopt": {
           "domainStrategy": "ForceIPv4",
-          "dialerProxy": "warp-out"
+          "dialerProxy": "warp-masque"
         }
       }
     },
     {
-      "tag": "warp-out",
-      "protocol": "wireguard",
+      "tag": "warp-masque",
+      "protocol": "masque",
       "settings": {
-        "noKernelTun": true,
-        "secretKey": "YOUR_WARP_SECRET_KEY_HERE",
-        "address": [
-          "172.16.0.2/32",
-          "2606:4700:110:xxxx:xxxx:xxxx:xxxx:xxxx/128"
-        ],
-        "peers": [
-          {
-            "publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
-            "endpoint": "162.159.192.1:2408",
-            "keepAlive": 25
+        "address": "162.159.198.2",
+        "port": 443
+      },
+      "streamSettings": {
+        "network": "masque",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "consumer-masque.cloudflareclient.com",
+          "alpn": [
+            "h3"
+          ]
+        },
+        "masqueSettings": {
+          "warp": {
+            "privateKey": "YOUR_P256_PRIVATE_KEY_BASE64",
+            "publicKey": "YOUR_MASQUE_ENDPOINT_PUBLIC_KEY_PEM",
+            "address": [
+              "172.16.0.2/32",
+              "2606:4700:110:xxxx:xxxx:xxxx:xxxx:xxxx/128"
+            ]
           }
-        ],
-        "mtu": 1280
+        }
       }
     },
     {
