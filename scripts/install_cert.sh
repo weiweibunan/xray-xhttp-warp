@@ -118,7 +118,20 @@ resolve_domain_ips() {
     fi
 }
 
+STOPPED_WEB_SVCS=()
+
+restore_stopped_web_svcs() {
+    local svc
+    for svc in "${STOPPED_WEB_SVCS[@]}"; do
+        if is_systemd && systemctl start "$svc" >/dev/null 2>&1; then
+            log_info ">>> 已恢复临时停止的 Web 服务: ${svc}"
+        fi
+    done
+    STOPPED_WEB_SVCS=()
+}
+
 prepare_port_80() {
+    STOPPED_WEB_SVCS=()
     local conflict
     if conflict=$(check_port_conflict tcp 80); then
         log_warn "⚠️ 检测到 80/tcp 端口当前被占用："
@@ -132,7 +145,9 @@ prepare_port_80() {
         local svc
         for svc in nginx caddy apache2 httpd lighttpd; do
             if is_systemd && systemctl is-active --quiet "$svc" 2>/dev/null; then
-                systemctl stop "$svc" 2>/dev/null || true
+                if systemctl stop "$svc" 2>/dev/null; then
+                    STOPPED_WEB_SVCS+=("$svc")
+                fi
             fi
         done
         if conflict=$(check_port_conflict tcp 80); then
@@ -143,6 +158,7 @@ prepare_port_80() {
             fi
             sleep 1
             if conflict=$(check_port_conflict tcp 80); then
+                restore_stopped_web_svcs
                 log_err "❌ 仍无法释放 80 端口，请手动停止相关进程后再试。"
                 return 1
             fi
@@ -170,7 +186,7 @@ install_issued_cert() {
     "$ACME_SH" --install-cert -d "$main_domain" --ecc \
         --fullchain-file "$CERT_FILE" \
         --key-file "$KEY_FILE" \
-        --reloadcmd "systemctl restart xray >/dev/null 2>&1 || true"
+        --reloadcmd "/usr/local/bin/xm restart >/dev/null 2>&1 || systemctl restart xray >/dev/null 2>&1 || true"
 
     chmod 644 "$CERT_FILE"
     chmod 600 "$KEY_FILE"
@@ -224,18 +240,22 @@ issue_standalone_domain() {
     log_info ">>> 本机公网 IPv4: ${VPS_V4:-无} | IPv6: ${VPS_V6:-无}"
     log_info ">>> 域名解析 IPv4: ${DOM_V4:-无} | IPv6: ${DOM_V6:-无}"
 
-    local listen_v6=false
+    local listen_v6=false v4_match=false v6_match=false
     if [ -n "$VPS_V4" ] && [ "$DOM_V4" = "$VPS_V4" ]; then
         log_ok "✅ 域名 IPv4 解析与本机一致。"
-    elif [ -n "$VPS_V6" ] && [ "$DOM_V6" = "$VPS_V6" ]; then
+        v4_match=true
+    fi
+    if [ -n "$VPS_V6" ] && [ "$DOM_V6" = "$VPS_V6" ]; then
         log_ok "✅ 域名 IPv6 解析与本机一致（将启用 IPv6 监听）。"
+        v6_match=true
         listen_v6=true
-    else
+    fi
+    if [ "$v4_match" != "true" ] && [ "$v6_match" != "true" ]; then
         log_warn "⚠️ 域名当前解析 IP 与本机公网 IP 不一致（若开启了 Cloudflare 小黄云代理，请先改为仅 DNS/灰云）。"
         local cont
         read_tty -p "是否仍要强制尝试签发？(y/n): " cont
         [[ "$cont" == "y" || "$cont" == "Y" ]] || return 1
-        [ -z "$VPS_V4" ] && [ -n "$VPS_V6" ] && listen_v6=true
+        [ -n "$VPS_V6" ] && listen_v6=true
     fi
 
     prepare_port_80 || return 1
@@ -243,7 +263,10 @@ issue_standalone_domain() {
     local extra_flags=""
     [ "$listen_v6" = "true" ] && extra_flags="--listen-v6"
 
-    if ! run_acme_issue "$domain" -d "$domain" --standalone -k ec-256 --server letsencrypt $extra_flags; then
+    local issue_rc=0
+    run_acme_issue "$domain" -d "$domain" --standalone -k ec-256 --server letsencrypt $extra_flags || issue_rc=$?
+    restore_stopped_web_svcs
+    if [ "$issue_rc" -ne 0 ]; then
         log_err "❌ 域名证书签发失败！请检查：1) 80 端口公网入站防火墙是否放行；2) 域名解析是否关闭 CDN 小黄云并指向本机。"
         return 1
     fi
@@ -278,11 +301,17 @@ issue_dns_api() {
             if [ "$cf_auth" = "1" ]; then
                 read_tty -p "请输入 Cloudflare API Token (CF_Token): " CF_Token
                 read_tty -p "请输入 Cloudflare Account ID (CF_Account_ID，可回车跳过若使用 Zone Token): " CF_Account_ID
+                CF_Token=$(echo "${CF_Token:-}" | tr -d ' \t\r\n')
+                CF_Account_ID=$(echo "${CF_Account_ID:-}" | tr -d ' \t\r\n')
+                [ -z "$CF_Token" ] && { log_err "❌ Cloudflare API Token 不能为空！"; return 1; }
                 export CF_Token
                 [ -n "$CF_Account_ID" ] && export CF_Account_ID
             else
                 read_tty -p "请输入 Cloudflare 登录邮箱 (CF_Email): " CF_Email
                 read_tty -p "请输入 Cloudflare Global API Key (CF_Key): " CF_Key
+                CF_Email=$(echo "${CF_Email:-}" | tr -d ' \t\r\n')
+                CF_Key=$(echo "${CF_Key:-}" | tr -d ' \t\r\n')
+                { [ -z "$CF_Email" ] || [ -z "$CF_Key" ]; } && { log_err "❌ CF_Email 与 CF_Key 均不能为空！"; return 1; }
                 export CF_Email CF_Key
             fi
             ;;
@@ -290,12 +319,18 @@ issue_dns_api() {
             dns_type="dns_dp"
             read_tty -p "请输入 DNSPod DP_Id: " DP_Id
             read_tty -p "请输入 DNSPod DP_Key: " DP_Key
+            DP_Id=$(echo "${DP_Id:-}" | tr -d ' \t\r\n')
+            DP_Key=$(echo "${DP_Key:-}" | tr -d ' \t\r\n')
+            { [ -z "$DP_Id" ] || [ -z "$DP_Key" ]; } && { log_err "❌ DNSPod DP_Id 与 DP_Key 均不能为空！"; return 1; }
             export DP_Id DP_Key
             ;;
         3)
             dns_type="dns_ali"
             read_tty -p "请输入 Aliyun Ali_Key: " Ali_Key
             read_tty -p "请输入 Aliyun Ali_Secret: " Ali_Secret
+            Ali_Key=$(echo "${Ali_Key:-}" | tr -d ' \t\r\n')
+            Ali_Secret=$(echo "${Ali_Secret:-}" | tr -d ' \t\r\n')
+            { [ -z "$Ali_Key" ] || [ -z "$Ali_Secret" ]; } && { log_err "❌ Aliyun Ali_Key 与 Ali_Secret 均不能为空！"; return 1; }
             export Ali_Key Ali_Secret
             ;;
         *)
@@ -319,6 +354,18 @@ issue_dns_api() {
     fi
 }
 
+is_valid_ip_addr() {
+    local ip="$1" o
+    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        local IFS='.'
+        for o in $ip; do
+            [ "$o" -ge 0 ] && [ "$o" -le 255 ] || return 1
+        done
+        return 0
+    fi
+    [[ "$ip" == *:* ]] && [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] && [[ "$ip" != *:::* ]] && [ "${#ip}" -ge 2 ]
+}
+
 issue_standalone_ip() {
     ensure_acme_installed
     get_vps_ips
@@ -331,13 +378,20 @@ issue_standalone_ip() {
     target_ip=$(echo "$target_ip" | tr -d ' \r\n')
     [ -z "$target_ip" ] && target_ip="$default_ip"
     [ -z "$target_ip" ] && { log_err "❌ 未能检测到本机公网 IP！"; return 1; }
+    if ! is_valid_ip_addr "$target_ip"; then
+        log_err "❌ IP 地址格式无效: ${target_ip}"
+        return 1
+    fi
 
     prepare_port_80 || return 1
 
     local extra_flags=""
     [[ "$target_ip" == *:* ]] && extra_flags="--listen-v6"
 
-    if ! run_acme_issue "$target_ip" -d "$target_ip" --standalone -k ec-256 --server letsencrypt --cert-profile shortlived $extra_flags; then
+    local issue_rc=0
+    run_acme_issue "$target_ip" -d "$target_ip" --standalone -k ec-256 --server letsencrypt --cert-profile shortlived $extra_flags || issue_rc=$?
+    restore_stopped_web_svcs
+    if [ "$issue_rc" -ne 0 ]; then
         log_err "❌ IP 证书签发失败，请确认 80 端口公网可达且未触发速率限制。"
         return 1
     fi

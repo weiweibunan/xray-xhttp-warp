@@ -41,7 +41,7 @@ if ! command -v apt-get >/dev/null 2>&1; then
 fi
 
 log_ok ">>> [WARP 1/5] 安装必要基础依赖..."
-install_pkg curl gpg ca-certificates
+install_pkg curl gnupg ca-certificates
 
 log_ok ">>> [WARP 2/5] 添加 Cloudflare 官方软件源 GPG Key..."
 setup_cloudflare_warp_repo
@@ -91,8 +91,7 @@ Requires=warp-svc.service
 
 [Service]
 Type=oneshot
-ExecStartPre=/bin/sleep 3
-ExecStart=${WARP_CLI} --accept-tos connect
+ExecStart=/bin/bash -c 'for _i in {1..15}; do ${WARP_CLI} --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec ${WARP_CLI} --accept-tos connect'
 ExecStop=${WARP_CLI} --accept-tos disconnect
 RemainAfterExit=yes
 

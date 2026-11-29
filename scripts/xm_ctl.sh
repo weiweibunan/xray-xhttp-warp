@@ -43,7 +43,7 @@ if [ "$_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1 && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ] && [[ "${BASH_SOURCE[0]}" != /dev/fd/* ]] && [[ "${BASH_SOURCE[0]}" != /proc/*/fd/* ]]; then
         echo ">>> 检测到当前为非 root 用户 ($(id -un))，正在通过 sudo 自动提权..." >&2
         _ELEVATE_ENV=()
-        for _v in REPO_URL CERT_PATH KEY_PATH CF_TOKEN CF_DOMAIN LOCAL_PORT; do
+        for _v in REPO_URL CERT_PATH KEY_PATH; do
             [ "${!_v+set}" = "set" ] && _ELEVATE_ENV+=("${_v}=${!_v}")
         done
         _SELF_ABS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -394,11 +394,24 @@ start_xray() {
     load_tunnel_meta
     if is_systemd; then
         systemctl reset-failed xray >/dev/null 2>&1 || true
-        systemctl start xray
+        if ! systemctl start xray; then
+            echo -e "${RED}❌ Xray 服务启动失败！${PLAIN}"
+            journalctl -u xray -n 10 --no-pager 2>/dev/null || true
+            return 1
+        fi
+        sleep 1
+        if ! systemctl is-active --quiet xray; then
+            echo -e "${RED}❌ Xray 服务未能保持运行状态，最近日志：${PLAIN}"
+            journalctl -u xray -n 10 --no-pager 2>/dev/null || true
+            return 1
+        fi
         if is_tunnel_active; then
             ensure_tunnel_env_file
             systemctl reset-failed cloudflared >/dev/null 2>&1 || true
-            systemctl start cloudflared
+            if ! systemctl start cloudflared || ! { sleep 1; systemctl is-active --quiet cloudflared; }; then
+                echo -e "${YELLOW}⚠️ Xray 已启动，但 cloudflared 隧道启动异常，最近日志：${PLAIN}"
+                journalctl -u cloudflared -n 10 --no-pager 2>/dev/null || true
+            fi
         fi
     else
         if ! is_proc_alive xray; then
@@ -406,6 +419,16 @@ start_xray() {
         fi
         if is_tunnel_active && ! is_proc_alive cloudflared; then
             start_cloudflared_container
+        fi
+        sleep 1
+        if ! is_proc_alive xray; then
+            echo -e "${RED}❌ Xray 进程启动失败，最近日志：${PLAIN}"
+            tail -n 10 /var/log/xray.log 2>/dev/null || true
+            return 1
+        fi
+        if is_tunnel_active && ! is_proc_alive cloudflared; then
+            echo -e "${YELLOW}⚠️ Xray 已启动，但 cloudflared 进程未运行，最近日志：${PLAIN}"
+            tail -n 10 /var/log/cloudflared.log 2>/dev/null || true
         fi
     fi
     echo -e "${GREEN}✅ 服务已启动！${PLAIN}"
@@ -423,6 +446,32 @@ stop_xray() {
     echo -e "${YELLOW}⏸️ 服务已停止！${PLAIN}"
 }
 
+restart_xray_only() {
+    if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG" >/dev/null 2>&1; then
+        echo -e "${RED}❌ 配置语法测试失败，请勿重启，请先检查配置！${PLAIN}"
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
+        return 1
+    fi
+    if is_systemd; then
+        systemctl reset-failed xray >/dev/null 2>&1 || true
+        if ! systemctl restart xray || ! { sleep 1; systemctl is-active --quiet xray; }; then
+            echo -e "${RED}❌ Xray 服务重启失败，最近日志：${PLAIN}"
+            journalctl -u xray -n 10 --no-pager 2>/dev/null || true
+            return 1
+        fi
+    else
+        stop_proc_graceful xray
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" >/var/log/xray.log 2>&1 &
+        sleep 1
+        if ! is_proc_alive xray; then
+            echo -e "${RED}❌ Xray 进程重启失败，最近日志：${PLAIN}"
+            tail -n 10 /var/log/xray.log 2>/dev/null || true
+            return 1
+        fi
+    fi
+    echo -e "${GREEN}✅ Xray 服务已成功重载！${PLAIN}"
+}
+
 restart_xray() {
     if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG" >/dev/null 2>&1; then
         echo -e "${RED}❌ 配置语法测试失败，请勿重启，请先检查配置！${PLAIN}"
@@ -432,17 +481,34 @@ restart_xray() {
     load_tunnel_meta
     if is_systemd; then
         systemctl reset-failed xray >/dev/null 2>&1 || true
-        systemctl restart xray
+        if ! systemctl restart xray || ! { sleep 1; systemctl is-active --quiet xray; }; then
+            echo -e "${RED}❌ Xray 服务重启失败，最近日志：${PLAIN}"
+            journalctl -u xray -n 10 --no-pager 2>/dev/null || true
+            return 1
+        fi
         if is_tunnel_active; then
             ensure_tunnel_env_file
             systemctl reset-failed cloudflared >/dev/null 2>&1 || true
-            systemctl restart cloudflared 2>/dev/null || true
+            if ! systemctl restart cloudflared || ! { sleep 1; systemctl is-active --quiet cloudflared; }; then
+                echo -e "${YELLOW}⚠️ Xray 已重启，但 cloudflared 隧道重启异常，最近日志：${PLAIN}"
+                journalctl -u cloudflared -n 10 --no-pager 2>/dev/null || true
+            fi
         fi
     else
         stop_proc_graceful xray
         stop_proc_graceful cloudflared
         XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" >/var/log/xray.log 2>&1 &
         is_tunnel_active && start_cloudflared_container
+        sleep 1
+        if ! is_proc_alive xray; then
+            echo -e "${RED}❌ Xray 进程重启失败，最近日志：${PLAIN}"
+            tail -n 10 /var/log/xray.log 2>/dev/null || true
+            return 1
+        fi
+        if is_tunnel_active && ! is_proc_alive cloudflared; then
+            echo -e "${YELLOW}⚠️ Xray 已重启，但 cloudflared 进程未运行，最近日志：${PLAIN}"
+            tail -n 10 /var/log/cloudflared.log 2>/dev/null || true
+        fi
     fi
     echo -e "${GREEN}✅ 服务已成功重启！${PLAIN}"
 }
@@ -528,7 +594,7 @@ set_loglevel() {
         sed -E "s/\"loglevel\"[[:space:]]*:[[:space:]]*\"[^\"]+\"/\"loglevel\": \"${target}\"/" "$CONFIG" > "$tmp_cfg"
     fi
     if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-        chmod 644 "$tmp_cfg"
+        chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
         restart_xray
@@ -546,7 +612,7 @@ generate_random_uuid() {
     elif command -v uuidgen >/dev/null 2>&1; then
         uuidgen | tr '[:upper:]' '[:lower:]'
     else
-        tr -dc 'a-f0-9' < /dev/urandom | head -c 32 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'
+        LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 32 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'
     fi
 }
 
@@ -637,7 +703,7 @@ reset_uuid() {
             echo -e "${RED}❌ 新配置校验失败，已回滚！${PLAIN}"
             return 1
         fi
-        chmod 644 "$tmp_cfg"
+        chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
         restart_xray
@@ -959,7 +1025,7 @@ manage_native_tunnel() {
                 echo -e "${RED}❌ 新配置语法测试失败，已取消更改！${PLAIN}"
                 return 1
             fi
-            chmod 644 "$tmp_cfg"
+            chmod 600 "$tmp_cfg"
             mv -f "$tmp_cfg" "$CONFIG"
             rm -rf "$tmp_dir"
 
@@ -1002,7 +1068,7 @@ manage_native_tunnel() {
                 tmp_cfg="${tmp_dir}/config.json"
                 jq '.inbounds = ((.inbounds // []) | map(select(.tag != "xhttp-tunnel-in")))' "$CONFIG" > "$tmp_cfg"
                 if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-                    chmod 644 "$tmp_cfg"
+                    chmod 600 "$tmp_cfg"
                     mv -f "$tmp_cfg" "$CONFIG"
                 else
                     echo -e "${RED}❌ 移除隧道入站后配置校验失败，已保留原配置！${PLAIN}"
@@ -1034,7 +1100,7 @@ hy2_uri_encode() {
 }
 
 hy2_random_secret() {
-    dd if=/dev/urandom bs=1024 count=1 2>/dev/null | tr -dc 'A-Za-z0-9' | cut -c1-16
+    LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16
 }
 
 hy2_check_udp_port_conflict() {
@@ -1082,7 +1148,6 @@ hy2_cert_is_trusted_domain() {
     [ -f "$cert_file" ] || return 1
     [ -n "$sni" ] || return 1
     [[ "$sni" == \*.* ]] && return 1
-    [[ "$sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || "$sni" == *:* ]] && return 1
     issuer=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//' || true)
     subj=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//' || true)
     [ -n "$issuer" ] && [ "$issuer" = "$subj" ] && return 1
@@ -1141,7 +1206,15 @@ hy2_ensure_cert() {
         return 1
     fi
     mkdir -p /etc/xray/cert
+    local san_ext=""
+    if [[ "$ip" == *:* ]] || [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        san_ext="subjectAltName=IP:${ip}"
+    else
+        san_ext="subjectAltName=DNS:${ip}"
+    fi
     if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -nodes \
+        -subj "/CN=${ip}" -addext "$san_ext" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1 || \
+       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -nodes \
         -subj "/CN=${ip}" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1; then
         chmod 600 /etc/xray/cert/hy2_self.key
         chmod 644 /etc/xray/cert/hy2_self.crt
@@ -1216,7 +1289,7 @@ hy2_show_status() {
         echo -e "${BLUE}==================================================${PLAIN}"
         return 0
     fi
-    local port auth obfs_pw cert_file brutal_up brutal_down share_uri
+    local port auth obfs_pw cert_file brutal_up brutal_down share_uri pin_sha256="" sni_chk=""
     port=$(echo "$hy2_json" | jq -r '.port // "未知"')
     auth=$(echo "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // .streamSettings.hysteriaSettings.auth // "未知"')
     obfs_pw=$(echo "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | head -n1)
@@ -1224,6 +1297,17 @@ hy2_show_status() {
     brutal_up=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty')
     brutal_down=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty')
     share_uri=$(hy2_build_share_uri || true)
+    if [ -f "$cert_file" ] && command -v openssl >/dev/null 2>&1; then
+        sni_chk=$(extract_sni_from_cert "$cert_file")
+        if ! hy2_cert_is_trusted_domain "$cert_file" "$sni_chk"; then
+            local tmp_der
+            tmp_der=$(mktemp)
+            if openssl x509 -in "$cert_file" -outform der -out "$tmp_der" 2>/dev/null; then
+                pin_sha256=$(compute_sha256 "$tmp_der")
+            fi
+            rm -f "$tmp_der"
+        fi
+    fi
 
     echo -e "  节点状态   : ${GREEN}已开启 (Xray 原生 Hysteria2)${PLAIN}"
     echo -e "  UDP 端口   : ${CYAN}${port}/udp${PLAIN}"
@@ -1239,6 +1323,9 @@ hy2_show_status() {
         echo -e "  拥塞控制   : ${CYAN}默认自适应${PLAIN}"
     fi
     echo -e "  TLS 证书   : ${CYAN}${cert_file}${PLAIN}"
+    if [ -n "$pin_sha256" ]; then
+        echo -e "  自签指纹   : ${CYAN}${pin_sha256}${PLAIN} ${YELLOW}(Xray 26.11+ 客户端请填 pinnedPeerCertSha256)${PLAIN}"
+    fi
     [ -n "$share_uri" ] && echo -e "  分享链接   : ${YELLOW}${share_uri}${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
 }
@@ -1279,7 +1366,7 @@ hy2_enable() {
     h3_port=$(get_inbound_field "xhttp-h3-in" "port")
     xc_port=$(get_inbound_field "xhttp-cdn-443-in" "port")
     xt_port=$(get_inbound_field "xhttp-tunnel-in" "port")
-    socks_port=$(get_inbound_field "socks-warp" "port")
+    socks_port=$(jq -r '(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
     ip=$(fetch_public_ip)
 
     if [ -n "$cur_port" ]; then
@@ -1491,7 +1578,7 @@ hy2_enable() {
         fi
     fi
 
-    chmod 644 "$tmp_cfg"
+    chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
 
@@ -1531,7 +1618,7 @@ hy2_disable() {
         echo -e "${RED}❌ 移除 Hysteria2 后配置校验失败，已保留原配置！${PLAIN}"
         return 1
     fi
-    chmod 644 "$tmp_cfg"
+    chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
     rm -f /etc/xray/cert/hy2_self.crt /etc/xray/cert/hy2_self.key
@@ -1595,6 +1682,9 @@ upgrade_core() {
 
     cur_ver=$("$XRAY_BIN" version 2>/dev/null | head -n1 | awk '{print $2}' || echo "")
     latest_tag=$(curl -fsSL --connect-timeout 10 "https://api.github.com/repos/XTLS/Xray-core/releases/latest" 2>/dev/null | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | cut -d'"' -f4 || echo "")
+    if [ -z "$latest_tag" ]; then
+        latest_tag=$(curl -fsSI -o /dev/null -w '%{url_effective}' -L --connect-timeout 10 "https://github.com/XTLS/Xray-core/releases/latest" 2>/dev/null | sed -nE 's#.*/tag/(v?[0-9][^/?#]+).*#\1#p' || echo "")
+    fi
     if [ -n "$cur_ver" ] && [ -n "$latest_tag" ] && [ "v${cur_ver#v}" = "v${latest_tag#v}" ]; then
         echo -e "${GREEN}✅ 当前已是最新版 Xray (${cur_ver})，无需重复升级！${PLAIN}"
         return 0
@@ -1627,6 +1717,16 @@ upgrade_core() {
         return 1
     fi
 
+    chmod 755 "${tmp_dir}/xray"
+    if [ -f "$CONFIG" ]; then
+        if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "${tmp_dir}/xray" run -test -c "$CONFIG" >/dev/null 2>&1; then
+            echo -e "${RED}❌ 新版 Xray 与当前配置 ($CONFIG) 不兼容，已放弃升级以保留现网可用！${PLAIN}"
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "${tmp_dir}/xray" run -test -c "$CONFIG" || true
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+    fi
+
     install -m 755 "${tmp_dir}/xray" "$XRAY_BIN"
     rm -rf "$tmp_dir"
     restart_xray
@@ -1638,12 +1738,12 @@ upgrade_geo() {
     echo -e "${CYAN}>>> 正在安全检查并升级 geosite.dat 与 geoip.dat 规则库...${PLAIN}"
     echo -e "  规则来源 : ${CYAN}${GEO_REPO_URL}${PLAIN}"
     mkdir -p "$XRAY_ASSET_DIR"
-    local file tmp_dir tmp_file sum_file expected cur_sha actual size
+    local stage_dir file tmp_file sum_file expected cur_sha actual size
     local updated=0
+    stage_dir=$(mktemp -d)
     for file in geosite.dat geoip.dat; do
-        tmp_dir=$(mktemp -d)
-        tmp_file="${tmp_dir}/${file}"
-        sum_file="${tmp_dir}/${file}.sha256sum"
+        tmp_file="${stage_dir}/${file}"
+        sum_file="${stage_dir}/${file}.sha256sum"
         expected=""
         local gh_url="${GEO_REPO_URL}/releases/latest/download/${file}"
         local cdn_url="https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/${file}"
@@ -1656,7 +1756,7 @@ upgrade_geo() {
         if [ -s "${XRAY_ASSET_DIR}/${file}" ] && [ -n "$expected" ]; then
             cur_sha=$(compute_sha256 "${XRAY_ASSET_DIR}/${file}")
             if [ -n "$cur_sha" ] && [ "$cur_sha" = "$expected" ]; then
-                rm -rf "$tmp_dir"
+                cp -f "${XRAY_ASSET_DIR}/${file}" "$tmp_file"
                 echo -e "${GREEN}✅ ${file} 已是最新版本 (SHA256 一致)，跳过下载。${PLAIN}"
                 continue
             fi
@@ -1664,7 +1764,7 @@ upgrade_geo() {
 
         if ! curl -fsSL --connect-timeout 15 --retry 3 "$gh_url" -o "$tmp_file" && \
            ! curl -fsSL --connect-timeout 15 --retry 3 "$cdn_url" -o "$tmp_file"; then
-            rm -rf "$tmp_dir"
+            rm -rf "$stage_dir"
             echo -e "${RED}❌ 下载 ${file} 失败，已保留原有规则库！${PLAIN}"
             return 1
         fi
@@ -1672,30 +1772,43 @@ upgrade_geo() {
         if [ -n "$expected" ]; then
             actual=$(compute_sha256 "$tmp_file")
             if [ -n "$actual" ] && [ "$actual" != "$expected" ]; then
-                rm -rf "$tmp_dir"
+                rm -rf "$stage_dir"
                 echo -e "${RED}❌ ${file} SHA256 校验失败，已放弃覆盖！${PLAIN}"
                 return 1
             fi
         else
             size=$(wc -c < "$tmp_file" 2>/dev/null || echo 0)
             if [ "$size" -lt 500000 ]; then
-                rm -rf "$tmp_dir"
+                rm -rf "$stage_dir"
                 echo -e "${RED}❌ ${file} 文件过小 (${size} bytes)，已放弃覆盖！${PLAIN}"
                 return 1
             fi
         fi
 
-        mv -f "$tmp_file" "${XRAY_ASSET_DIR}/${file}"
-        chmod 644 "${XRAY_ASSET_DIR}/${file}"
-        rm -f "/usr/local/bin/${file}" "/etc/xray/${file}"
-        rm -rf "$tmp_dir"
         updated=1
     done
 
     if [ "$updated" -eq 1 ]; then
-        [ -f "$CONFIG" ] && restart_xray
+        if [ -f "$CONFIG" ] && [ -x "$XRAY_BIN" ]; then
+            if ! XRAY_LOCATION_ASSET="$stage_dir" "$XRAY_BIN" run -test -c "$CONFIG" >/dev/null 2>&1; then
+                echo -e "${RED}❌ 新规则库与当前配置 ($CONFIG) 校验不兼容，已放弃覆盖！${PLAIN}"
+                XRAY_LOCATION_ASSET="$stage_dir" "$XRAY_BIN" run -test -c "$CONFIG" || true
+                rm -rf "$stage_dir"
+                return 1
+            fi
+        fi
+        for file in geosite.dat geoip.dat; do
+            if [ -s "${stage_dir}/${file}" ]; then
+                mv -f "${stage_dir}/${file}" "${XRAY_ASSET_DIR}/${file}"
+                chmod 644 "${XRAY_ASSET_DIR}/${file}"
+            fi
+            rm -f "/usr/local/bin/${file}" "/etc/xray/${file}"
+        done
+        rm -rf "$stage_dir"
+        [ -f "$CONFIG" ] && restart_xray_only
         echo -e "${GREEN}✅ 规则库更新成功！geosite: $(ls -lh "${XRAY_ASSET_DIR}/geosite.dat" 2>/dev/null | awk '{print $5}') | geoip: $(ls -lh "${XRAY_ASSET_DIR}/geoip.dat" 2>/dev/null | awk '{print $5}')${PLAIN}"
     else
+        rm -rf "$stage_dir"
         echo -e "${GREEN}✅ geosite.dat 与 geoip.dat 均已是最新版本，无需重启 Xray！${PLAIN}"
     fi
 }
@@ -1787,22 +1900,34 @@ route_is_valid_ipv6_cidr() {
     return 0
 }
 
-route_is_valid_ports() {
-    local spec="$1" seg a b
+route_normalize_ports() {
+    local spec="$1" seg a b out="" seen="," item
     [ -n "$spec" ] || return 1
     local IFS=','
     for seg in $spec; do
-        if [[ "$seg" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
-            a="${BASH_REMATCH[1]}"
-            b="${BASH_REMATCH[2]}"
+        if [[ "$seg" =~ ^0*([0-9]+)-0*([0-9]+)$ ]]; then
+            a=$((10#${BASH_REMATCH[1]}))
+            b=$((10#${BASH_REMATCH[2]}))
             [ "$a" -ge 1 ] && [ "$a" -le 65535 ] && [ "$b" -ge 1 ] && [ "$b" -le 65535 ] && [ "$a" -le "$b" ] || return 1
-        elif [[ "$seg" =~ ^[0-9]{1,5}$ ]]; then
-            [ "$seg" -ge 1 ] && [ "$seg" -le 65535 ] || return 1
+            [ "$a" -eq "$b" ] && item="$a" || item="${a}-${b}"
+        elif [[ "$seg" =~ ^0*([0-9]+)$ ]]; then
+            a=$((10#${BASH_REMATCH[1]}))
+            [ "$a" -ge 1 ] && [ "$a" -le 65535 ] || return 1
+            item="$a"
         else
             return 1
         fi
+        if [[ "$seen" != *",${item},"* ]]; then
+            seen="${seen}${item},"
+            out="${out:+${out},}${item}"
+        fi
     done
-    return 0
+    [ -n "$out" ] || return 1
+    echo "$out"
+}
+
+route_is_valid_ports() {
+    route_normalize_ports "$1" >/dev/null
 }
 
 route_classify_token() {
@@ -1842,14 +1967,12 @@ route_classify_token() {
             return 1
             ;;
         port:*)
-            val="${lowered#port:}"
-            route_is_valid_ports "$val" || return 1
+            val=$(route_normalize_ports "${lowered#port:}") || return 1
             echo "port|${val}"
             return 0
             ;;
         srcport:*|sourceport:*)
-            val="${lowered#*:}"
-            route_is_valid_ports "$val" || return 1
+            val=$(route_normalize_ports "${lowered#*:}") || return 1
             echo "sourcePort|${val}"
             return 0
             ;;
@@ -1895,14 +2018,14 @@ route_classify_token() {
 }
 
 route_normalize_domain() {
-    local item prefix host suffix
+    local item lowered prefix host suffix
     item=$(echo "${1:-}" | tr -d ' \t\r\n')
     [ -z "$item" ] && return 1
-    case "$item" in
+    lowered=$(echo "$item" | tr '[:upper:]' '[:lower:]')
+    case "$lowered" in
         domain:*|full:*)
-            prefix="${item%%:*}"
-            host="${item#*:}"
-            host=$(echo "$host" | tr '[:upper:]' '[:lower:]')
+            prefix="${lowered%%:*}"
+            host="${lowered#*:}"
             host="${host#.}"
             if [[ "$host" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9]{2,})$ ]]; then
                 echo "${prefix}:${host}"
@@ -1910,20 +2033,27 @@ route_normalize_domain() {
             fi
             return 1
             ;;
-        geosite:*|keyword:*|regexp:*)
+        geosite:*|keyword:*)
+            prefix="${lowered%%:*}"
+            suffix="${lowered#*:}"
+            [ -n "$suffix" ] || return 1
+            echo "${prefix}:${suffix}"
+            return 0
+            ;;
+        regexp:*)
             suffix="${item#*:}"
             [ -n "$suffix" ] || return 1
-            echo "$item"
+            echo "regexp:${suffix}"
             return 0
             ;;
         *)
+            item="$lowered"
             item="${item#http://}"
             item="${item#https://}"
             item="${item%%/*}"
             item="${item%%\?*}"
             item="${item%%#*}"
             item="${item%%:*}"
-            item=$(echo "$item" | tr '[:upper:]' '[:lower:]')
             item="${item#.}"
             if [[ "$item" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9]{2,})$ ]]; then
                 echo "domain:${item}"
@@ -1957,7 +2087,7 @@ route_apply_jq() {
         echo -e "${RED}❌ Xray 配置校验失败，已自动回滚未做任何更改！${PLAIN}"
         return 1
     fi
-    chmod 644 "$tmp_cfg"
+    chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
     restart_xray
@@ -2030,9 +2160,17 @@ JQ
 
 route_ensure_warp_v4() {
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    if ! command -v jq >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前系统缺少 jq，无法补全 WARP 出站！${PLAIN}"
+        return 1
+    fi
     if jq -e '.outbounds[]? | select(.tag == "warp-ipv4-out")' "$CONFIG" >/dev/null 2>&1; then
         echo -e "${GREEN}✅ 当前配置已包含 warp-ipv4-out 出站。${PLAIN}"
         return 0
+    fi
+    if ! jq -e '.outbounds[]? | select(.tag == "socks-warp" or .protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前配置未包含 socks-warp 或 WireGuard WARP 出站，无法自动补全 warp-ipv4-out！${PLAIN}"
+        return 1
     fi
     local jq_prog
     jq_prog="$(route_jq_prelude) ensure_warp_ipv4"
@@ -2155,8 +2293,8 @@ route_build_spec_json() {
         arr_json=$(printf '%s\n' "${arr_inbound[@]}" | jq -R . | jq -s 'reduce .[] as $x ([]; if index($x) then . else . + [$x] end)')
         spec=$(jq -cn --argjson s "$spec" --argjson v "$arr_json" '$s + {inboundTag:$v}')
     fi
-    [ -n "$s_port" ] && spec=$(jq -cn --argjson s "$spec" --arg v "$s_port" '$s + {port:$v}')
-    [ -n "$s_srcport" ] && spec=$(jq -cn --argjson s "$spec" --arg v "$s_srcport" '$s + {sourcePort:$v}')
+    [ -n "$s_port" ] && s_port=$(route_normalize_ports "$s_port") && spec=$(jq -cn --argjson s "$spec" --arg v "$s_port" '$s + {port:$v}')
+    [ -n "$s_srcport" ] && s_srcport=$(route_normalize_ports "$s_srcport") && spec=$(jq -cn --argjson s "$spec" --arg v "$s_srcport" '$s + {sourcePort:$v}')
     [ -n "$s_network" ] && spec=$(jq -cn --argjson s "$spec" --arg v "$s_network" '$s + {network:$v}')
 
     [ "$spec" = "{}" ] && return 1
@@ -2298,6 +2436,12 @@ route_add() {
         fi
 
         if spec_json=$(route_build_spec_json "${tokens[@]}"); then
+            if echo "$spec_json" | jq -e '(keys | length) > 1 and (has("network") or has("port") or has("sourcePort") or has("protocol"))' >/dev/null 2>&1; then
+                echo -e "${RED}❌ xm route add 会将不同类型的条件拆分成多条【或 (OR)】独立规则（例如单独阻断全部 udp 或全部 443 端口），存在误封风险！${PLAIN}" >&2
+                echo -e "${YELLOW}💡 若要设置【同时满足 (AND)】的组合规则，请改用: xm route combo ${target} ${tokens[*]}${PLAIN}" >&2
+                [ "$cli_mode" -eq 1 ] && return 1
+                continue
+            fi
             break
         fi
         [ "$cli_mode" -eq 1 ] && return 1
@@ -2373,6 +2517,17 @@ JQ
 
     if route_apply_jq "$jq_prog" --arg tag "$target" --argjson spec "$spec_json" --arg new_strategy "$ROUTE_NEW_STRATEGY"; then
         echo -e "${GREEN}✅ 已将规则加入 [${target}] (${spec_json}) 并重载 Xray！${PLAIN}"
+        if echo "$spec_json" | jq -e '(.domain | length // 0) > 0' >/dev/null 2>&1; then
+            local earlier_geo_idx
+            earlier_geo_idx=$(jq -r --arg tag "$target" '
+                (.routing.rules // []) | to_entries
+                | map(select(.value.outboundTag != $tag and ((.value.domain // []) | any(startswith("geosite:")))))
+                | .[0].key // empty
+            ' "$CONFIG" 2>/dev/null || true)
+            if [ -n "$earlier_geo_idx" ]; then
+                echo -e "${CYAN}💡 提示: 规则 [$((earlier_geo_idx + 1))] 包含 geosite 宽泛匹配；若当前域名与其重叠且需优先命中 [${target}]，可执行 xm route move <新序号> $((earlier_geo_idx + 1))。${PLAIN}"
+            fi
+        fi
     fi
 }
 
@@ -2422,6 +2577,12 @@ route_combo() {
         fi
 
         if spec_json=$(route_build_spec_json "${tokens[@]}"); then
+            if echo "$spec_json" | jq -e '(keys | length) > 1 and (has("network") or has("port") or has("sourcePort") or has("protocol"))' >/dev/null 2>&1; then
+                echo -e "${RED}❌ xm route add 会将不同类型的条件拆分成多条【或 (OR)】独立规则（例如单独阻断全部 udp 或全部 443 端口），存在误封风险！${PLAIN}" >&2
+                echo -e "${YELLOW}💡 若要设置【同时满足 (AND)】的组合规则，请改用: xm route combo ${target} ${tokens[*]}${PLAIN}" >&2
+                [ "$cli_mode" -eq 1 ] && return 1
+                continue
+            fi
             break
         fi
         [ "$cli_mode" -eq 1 ] && return 1
@@ -2645,6 +2806,12 @@ route_del() {
               | .outboundTag as $out
               | if (.[$f] | type == "array") then
                   .[$f] |= map(select(. as $v | (any($specs[]; (.tag == "" or .tag == $out) and .field == $f and .val == $v) | not)))
+                elif ($f == "port" or $f == "sourcePort") then
+                  ((.[$f] | tostring) | split(",")) as $segs
+                  | ($segs | map(select(. as $s | (any($specs[]; (.tag == "" or .tag == $out) and .field == $f and ((.val | split(",")) | index($s) != null)) | not)))) as $kept
+                  | if ($kept | length) == 0 then empty
+                    else .[$f] = ($kept | join(","))
+                    end
                 elif any($specs[]; (.tag == "" or .tag == $out) and .field == $f and (.val == ($r[$f] | tostring))) then
                   empty
                 else . end
@@ -2674,6 +2841,53 @@ route_del() {
     fi
 }
 
+route_move() {
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    if ! command -v jq >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前系统缺少 jq，无法调整规则顺序！${PLAIN}"
+        return 1
+    fi
+    local total
+    total=$(jq '(.routing.rules // []) | length' "$CONFIG" 2>/dev/null || echo 0)
+    if [ "$total" -lt 2 ]; then
+        echo -e "${YELLOW}ℹ️ 当前规则不足两条，无需调整顺序。${PLAIN}"
+        return 0
+    fi
+
+    local from_idx="${1:-}" to_idx="${2:-}"
+    if [ -z "$from_idx" ] || [ -z "$to_idx" ]; then
+        route_list
+        echo ""
+        read_tty -p "请输入要移动的规则原序号 [1-${total}，回车取消]: " from_idx || return 0
+        from_idx=$(echo "$from_idx" | tr -d ' \t\r\n')
+        [ -z "$from_idx" ] || [ "$from_idx" = "0" ] && return 0
+        read_tty -p "请输入目标位置序号 [1-${total}]: " to_idx || return 0
+        to_idx=$(echo "$to_idx" | tr -d ' \t\r\n')
+    fi
+
+    if [[ ! "$from_idx" =~ ^[1-9][0-9]*$ ]] || [[ ! "$to_idx" =~ ^[1-9][0-9]*$ ]] || [ "$from_idx" -gt "$total" ] || [ "$to_idx" -gt "$total" ]; then
+        echo -e "${RED}❌ 序号无效，请输入 1-${total} 之间的整数！${PLAIN}"
+        return 1
+    fi
+    if [ "$from_idx" -eq "$to_idx" ]; then
+        echo -e "${YELLOW}ℹ️ 原序号与目标序号相同，无需移动。${PLAIN}"
+        return 0
+    fi
+
+    local f0=$((from_idx - 1)) t0=$((to_idx - 1))
+    local jq_prog='
+        .routing.rules |= (
+            .[$f] as $item
+            | (.[0:$f] + .[$f+1:]) as $rest
+            | ($rest[0:$t] + [$item] + $rest[$t:])
+        )
+    '
+    if route_apply_jq "$jq_prog" --argjson f "$f0" --argjson t "$t0"; then
+        echo -e "${GREEN}✅ 已将规则 [${from_idx}] 移动至 [${to_idx}] 并重载 Xray！${PLAIN}"
+        route_list
+    fi
+}
+
 manage_routes() {
     local action="${1:-}"
     [ $# -gt 0 ] && shift
@@ -2692,6 +2906,9 @@ manage_routes() {
             ;;
         del|rm|remove|delete)
             route_del "$@"
+            ;;
+        move|mv|order)
+            route_move "$@"
             ;;
         strategy|dns)
             route_set_strategy "${1:-}"
@@ -2716,9 +2933,10 @@ manage_routes() {
                 else
                     echo -e "  ${GREEN}8.${PLAIN} 为旧配置自动补全 warp-ipv4-out 出站 ${YELLOW}[待补全]${PLAIN}"
                 fi
+                echo -e "  ${GREEN}9.${PLAIN} 调整分流规则优先级顺序 (move)"
                 echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
                 local choice=""
-                read_tty -p "请选择 [0-8]: " choice || return 0
+                read_tty -p "请选择 [0-9]: " choice || return 0
                 choice=$(echo "$choice" | tr -d ' \t\r\n')
                 case "$choice" in
                     1) route_add "v4" || true ;;
@@ -2729,6 +2947,7 @@ manage_routes() {
                     6) route_del || true ;;
                     7) route_set_strategy || true ;;
                     8) route_ensure_warp_v4 || true ;;
+                    9) route_move || true ;;
                     0|"") return 0 ;;
                     *) echo -e "${RED}无效选项，请重新输入！${PLAIN}" ;;
                 esac
@@ -2741,6 +2960,7 @@ manage_routes() {
             echo "  xm route add <v4|v6|direct|block> <规则...>       添加独立条件 (如: paytr.com 1.2.3.4 geoip:cn port:443)"
             echo "  xm route combo <v4|v6|direct|block> <条件...>     添加组合条件 AND 规则 (如: block net:udp port:443)"
             echo "  xm route del [出口] <规则...|rule:序号>           移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
+            echo "  xm route move <原序号> <目标序号>                 调整规则匹配优先级顺序"
             echo "  xm route strategy <AsIs|IPIfNonMatch|IPOnDemand>  切换 routing.domainStrategy"
             return 1
             ;;
@@ -3022,7 +3242,7 @@ manage_geo() {
     fi
     case "$sub" in
         update|now) upgrade_geo ;;
-        cron|schedule|timer) set_geo_schedule_cli "${2:-}" "${3:-}" "${4:-}" ;;
+        cron|schedule|timer) shift; set_geo_schedule_cli "$@" ;;
         status) geo_status_view ;;
         off|disable) disable_geo_schedule ;;
         *) echo "用法: xm geo [update|cron|status|off]"; return 1 ;;
@@ -3085,11 +3305,12 @@ cleanup_autostart_hooks() {
 }
 
 uninstall_xray() {
-    local auto_yes=0 purge_cert=0 _arg confirm=""
+    local auto_yes=0 purge_cert=0 keep_warp=0 _arg confirm=""
     for _arg in "$@"; do
         case "$_arg" in
             --yes|-y) auto_yes=1 ;;
             --purge-cert) purge_cert=1 ;;
+            --keep-warp) keep_warp=1 ;;
         esac
     done
 
@@ -3120,8 +3341,47 @@ uninstall_xray() {
     rm -f /usr/local/bin/xray /usr/local/bin/cloudflared \
           /usr/local/bin/xm /usr/bin/xm /usr/local/bin/xinfo \
           /var/log/xray.log /var/log/cloudflared.log "$GEO_LOG"
-    [ -L /usr/local/bin/warp ] && [ ! -e /usr/local/bin/warp ] && rm -f /usr/local/bin/warp
-    [ -L /usr/bin/warp ] && [ ! -e /usr/bin/warp ] && rm -f /usr/bin/warp
+    [ -L /usr/local/bin/warp ] && rm -f /usr/local/bin/warp
+    [ -L /usr/bin/warp ] && rm -f /usr/bin/warp
+
+    if [ "$keep_warp" -ne 1 ]; then
+        local has_warp=0
+        if command -v warp-cli >/dev/null 2>&1 || [ -f /etc/systemd/system/warp-proxy-autoconnect.service ] || [ -d /var/lib/cloudflare-warp ]; then
+            has_warp=1
+        elif command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${db:Status-Status}' cloudflare-warp 2>/dev/null | grep -q '^installed$'; then
+            has_warp=1
+        fi
+        if [ "$has_warp" -eq 1 ]; then
+            local purge_warp=1
+            if [ "$auto_yes" -ne 1 ]; then
+                local rm_warp=""
+                read_tty -p "检测到 Cloudflare 官方 WARP 客户端 (warp-svc)，是否一并卸载清理？[Y/n]: " rm_warp || rm_warp="n"
+                [[ "$rm_warp" == "n" || "$rm_warp" == "N" ]] && purge_warp=0
+            fi
+            if [ "$purge_warp" -eq 1 ]; then
+                if command -v warp-cli >/dev/null 2>&1; then
+                    warp-cli --accept-tos disconnect 2>/dev/null || true
+                    warp-cli --accept-tos registration delete 2>/dev/null || true
+                fi
+                if is_systemd; then
+                    systemctl stop warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
+                    systemctl disable warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
+                fi
+                pkill -x warp-svc 2>/dev/null || true
+                if command -v apt-get >/dev/null 2>&1; then
+                    command -v apt-mark >/dev/null 2>&1 && apt-mark unhold cloudflare-warp >/dev/null 2>&1 || true
+                    DEBIAN_FRONTEND=noninteractive apt-get purge -y cloudflare-warp 2>/dev/null || true
+                    DEBIAN_FRONTEND=noninteractive apt-get autoremove -y 2>/dev/null || true
+                fi
+                rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
+                      /etc/apt/sources.list.d/cloudflare-client.list \
+                      /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+                rm -rf /var/lib/cloudflare-warp
+                is_systemd && systemctl daemon-reload 2>/dev/null || true
+                echo -e "${YELLOW}🗑️ 已一并卸载清理 Cloudflare WARP 服务与凭据。${PLAIN}"
+            fi
+        fi
+    fi
 
     if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ]; then
         if [ "$auto_yes" -ne 1 ]; then
@@ -3172,7 +3432,7 @@ warp_detect_socks_port() {
     fi
     local port=""
     if [ -n "$cli" ]; then
-        port=$("$cli" --accept-tos settings 2>/dev/null | grep -iE 'proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+        port=$("$cli" --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
     fi
     if [ -z "$port" ] && [ -f "$CONFIG" ]; then
         port=$(grep -A6 '"socks-warp"' "$CONFIG" 2>/dev/null | grep -oE '"port"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n1 || true)
@@ -3193,7 +3453,7 @@ warp_sync_xray_socks_port() {
         .outbounds |= map(if .tag == "socks-warp" and (.settings.servers | length) > 0 then .settings.servers[0].port = $p else . end)
     ' "$CONFIG" > "$tmp_cfg"
     if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-        chmod 644 "$tmp_cfg"
+        chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
         restart_xray
@@ -3214,9 +3474,15 @@ warp_upgrade_pkg() {
     local script_dir tmp_common="" rc=0
     script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
     if [ -f "${script_dir}/common.sh" ]; then
-        . "${script_dir}/common.sh"
+        (
+            . "${script_dir}/common.sh"
+            setup_cloudflare_warp_repo && install_cloudflare_warp_headless
+        ) || rc=$?
     elif [ -f "${script_dir}/scripts/common.sh" ]; then
-        . "${script_dir}/scripts/common.sh"
+        (
+            . "${script_dir}/scripts/common.sh"
+            setup_cloudflare_warp_repo && install_cloudflare_warp_headless
+        ) || rc=$?
     else
         tmp_common=$(mktemp /tmp/xm-warp-common.XXXXXX.sh)
         if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/common.sh" -o "$tmp_common"; then
@@ -3224,10 +3490,12 @@ warp_upgrade_pkg() {
             echo -e "${RED}❌ 下载公共函数库 scripts/common.sh 失败！${PLAIN}"
             return 1
         fi
-        . "$tmp_common"
+        (
+            . "$tmp_common"
+            setup_cloudflare_warp_repo && install_cloudflare_warp_headless
+        ) || rc=$?
+        rm -f "$tmp_common"
     fi
-    setup_cloudflare_warp_repo && install_cloudflare_warp_headless || rc=$?
-    [ -n "$tmp_common" ] && rm -f "$tmp_common"
     [ "$rc" -eq 0 ] || return "$rc"
 
     systemctl restart warp-svc 2>/dev/null || true
@@ -3308,9 +3576,9 @@ manage_warp() {
     local sub="${1:-}"
     local cli
     cli=$(command -v warp-cli || true)
+    load_tunnel_meta
 
-    if [ -z "$cli" ]; then
-        load_tunnel_meta
+    if [ -z "$cli" ] || { [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; }; then
         if [ "$TUNNEL_MODE" = "1" ] || [ -f /etc/xray/warp-tunnel.json ]; then
             warp_show_container_wireguard
             return 0
@@ -3361,6 +3629,13 @@ manage_warp() {
         start|connect) "$cli" --accept-tos connect ;;
         stop|disconnect) "$cli" --accept-tos disconnect ;;
         restart)
+            if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+                systemctl start warp-svc 2>/dev/null || true
+                for _i in $(seq 1 10); do
+                    "$cli" --accept-tos status >/dev/null 2>&1 && break
+                    sleep 1
+                done
+            fi
             "$cli" --accept-tos disconnect || true
             sleep 1
             "$cli" --accept-tos connect
@@ -3373,7 +3648,20 @@ manage_warp() {
                 echo "用法: xm warp port <1-65535> (例如: xm warp port 40000)"
                 return 1
             fi
-            "$cli" --accept-tos proxy port "$target_port"
+            local conflict=""
+            if command -v ss >/dev/null 2>&1; then
+                conflict=$(ss -tlnp 2>/dev/null | grep -E ":${target_port}[[:space:]]" || true)
+            elif command -v netstat >/dev/null 2>&1; then
+                conflict=$(netstat -tlnp 2>/dev/null | grep -E ":${target_port}[[:space:]]" || true)
+            fi
+            if [ -n "$conflict" ] && ! echo "$conflict" | grep -qE '"warp-svc"|[0-9]+/warp-svc'; then
+                echo -e "${RED}❌ TCP 端口 ${target_port} 已被其他进程占用: ${conflict}${PLAIN}"
+                return 1
+            fi
+            if ! "$cli" --accept-tos proxy port "$target_port"; then
+                echo -e "${RED}❌ 设置 WARP SOCKS5 端口为 ${target_port} 失败！${PLAIN}"
+                return 1
+            fi
             warp_sync_xray_socks_port "$target_port"
             ;;
         test)
@@ -3403,7 +3691,15 @@ manage_warp() {
             ;;
         logs)
             if command -v journalctl >/dev/null 2>&1 && is_systemd; then
-                journalctl -u warp-svc -n "${2:-100}" --no-pager
+                local log_arg="${2:-100}"
+                if [ "$log_arg" = "-f" ] || [ "$log_arg" = "follow" ]; then
+                    journalctl -u warp-svc -f -n 50
+                elif [[ "$log_arg" =~ ^[1-9][0-9]*$ ]]; then
+                    journalctl -u warp-svc -n "$log_arg" --no-pager
+                else
+                    echo "用法: xm warp logs [行数|-f]"
+                    return 1
+                fi
             else
                 echo -e "${RED}❌ 当前环境未运行 Systemd，无法查看 journalctl 日志。${PLAIN}"
                 return 1
@@ -3437,9 +3733,9 @@ update_xm_script() {
         return 1
     fi
 
-    chmod 755 "$tmp_xm"
     mkdir -p /usr/local/bin
-    mv -f "$tmp_xm" /usr/local/bin/xm
+    install -m 755 "$tmp_xm" /usr/local/bin/xm
+    rm -f "$tmp_xm"
     ln -sf /usr/local/bin/xm /usr/bin/xm 2>/dev/null || true
     ln -sf /usr/local/bin/xm /usr/local/bin/warp 2>/dev/null || true
     ln -sf /usr/local/bin/xm /usr/bin/warp 2>/dev/null || true
@@ -3494,10 +3790,10 @@ cert_apply_to_config() {
             )
         ' "$CONFIG" > "$tmp_cfg"
         if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-            chmod 644 "$tmp_cfg"
+            chmod 600 "$tmp_cfg"
             mv -f "$tmp_cfg" "$CONFIG"
             rm -rf "$tmp_dir"
-            restart_xray
+            restart_xray_only
             show_info
             return 0
         fi
@@ -3572,48 +3868,50 @@ open_firewall_port_xm() {
         if ufw allow "${port}/${proto}" >/dev/null 2>&1; then
             opened+=("ufw")
         fi
-    fi
-    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         if firewall-cmd --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
             opened+=("firewalld")
         fi
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        if iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-            if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
-                local line_num
-                line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
-                if [ -n "$line_num" ]; then
-                    iptables -I INPUT "$line_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                else
-                    iptables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+    else
+        if command -v iptables >/dev/null 2>&1; then
+            if iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+                if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+                    local line_num
+                    line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="0.0.0.0/0" && $5=="0.0.0.0/0" {print $1; exit}')
+                    [ -z "$line_num" ] && line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
+                    if [ -n "$line_num" ]; then
+                        iptables -I INPUT "$line_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    else
+                        iptables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    fi
+                    if command -v netfilter-persistent >/dev/null 2>&1; then
+                        netfilter-persistent save >/dev/null 2>&1 || true
+                    elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then
+                        iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+                    fi
                 fi
-                if command -v netfilter-persistent >/dev/null 2>&1; then
-                    netfilter-persistent save >/dev/null 2>&1 || true
-                elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then
-                    iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
-                fi
+                opened+=("iptables")
             fi
-            opened+=("iptables")
         fi
-    fi
-    if command -v ip6tables >/dev/null 2>&1; then
-        if ip6tables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-            if ! ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
-                local line6_num
-                line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
-                if [ -n "$line6_num" ]; then
-                    ip6tables -I INPUT "$line6_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                else
-                    ip6tables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+        if command -v ip6tables >/dev/null 2>&1; then
+            if ip6tables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+                if ! ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+                    local line6_num
+                    line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="::/0" && $5=="::/0" {print $1; exit}')
+                    [ -z "$line6_num" ] && line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
+                    if [ -n "$line6_num" ]; then
+                        ip6tables -I INPUT "$line6_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    else
+                        ip6tables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    fi
+                    if command -v netfilter-persistent >/dev/null 2>&1; then
+                        netfilter-persistent save >/dev/null 2>&1 || true
+                    elif [ -d /etc/iptables ] && command -v ip6tables-save >/dev/null 2>&1; then
+                        ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+                    fi
                 fi
-                if command -v netfilter-persistent >/dev/null 2>&1; then
-                    netfilter-persistent save >/dev/null 2>&1 || true
-                elif [ -d /etc/iptables ] && command -v ip6tables-save >/dev/null 2>&1; then
-                    ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
-                fi
+                opened+=("ip6tables")
             fi
-            opened+=("ip6tables")
         fi
     fi
     if [ "${#opened[@]}" -gt 0 ]; then
@@ -3713,6 +4011,11 @@ ssh_live_listen_ports() {
     if command -v ss >/dev/null 2>&1; then
         all_listen=$(ss -tlnp 2>/dev/null || true)
         ports=$(printf '%s\n' "$all_listen" | awk '/"sshd"|"sshd-session"/ {print $4}' | sed -E 's/.*:([0-9]+)$/\1/' | grep -E '^[0-9]+$' || true)
+    elif command -v netstat >/dev/null 2>&1; then
+        all_listen=$(netstat -tlnp 2>/dev/null || true)
+        ports=$(printf '%s\n' "$all_listen" | awk '/sshd/ {print $4}' | sed -E 's/.*:([0-9]+)$/\1/' | grep -E '^[0-9]+$' || true)
+    fi
+    if [ -n "$all_listen" ]; then
         if ssh_is_socket_activated; then
             sock_ports=$(systemctl show ssh.socket -p Listen --value 2>/dev/null | grep -oE ':[0-9]+' | tr -d ':' || true)
             for p in $sock_ports; do
@@ -3996,6 +4299,8 @@ EOF
             /# END \[xm-ssh\]/ { in_blk=0; next }
             in_blk { next }
             /^[[:space:]]*#/{ print; next }
+            tolower($1) == "match" { in_match=1; print; next }
+            in_match { print; next }
             tolower($1) ~ /^(port|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods|permitrootlogin)$/ {
                 print "# [xm-ssh replaced] " $0
                 next
@@ -4071,7 +4376,8 @@ EOF
         # 6. 校验新端口已真实处于 LISTEN 状态，否则立即回滚
         local port_ready=0 _i
         for _i in 1 2 3 4 5; do
-            if ss -tln 2>/dev/null | grep -qE ":${new_port}[[:space:]]"; then
+            if { command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${new_port}[[:space:]]"; } || \
+               { command -v netstat >/dev/null 2>&1 && netstat -tln 2>/dev/null | grep -qE ":${new_port}[[:space:]]"; }; then
                 port_ready=1
                 break
             fi
@@ -4237,9 +4543,11 @@ menu() {
         echo -e " ${GREEN}12.${PLAIN} 开启/检查系统 BBR 加速 (bbr)"
         echo -e " ${GREEN}13.${PLAIN} 切换 Xray 日志级别 (loglevel)"
         echo -e " ${GREEN}14.${PLAIN} SSL 证书申请/查看/续期 (cert)"
-        if command -v warp-cli >/dev/null 2>&1; then
+        if [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; then
+            echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
+        elif command -v warp-cli >/dev/null 2>&1; then
             echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp)"
-        elif [ "$TUNNEL_MODE" = "1" ] || [ -f /etc/xray/warp-tunnel.json ]; then
+        elif [ -f /etc/xray/warp-tunnel.json ]; then
             echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
         else
             echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp) ${YELLOW}[未安装]${PLAIN}"
@@ -4317,8 +4625,8 @@ case "${1:-}" in
     update-core) upgrade_core ;;
     update-geo) upgrade_geo ;;
     update-script|self-update|upgrade-script) update_xm_script 0 ;;
-    geo) manage_geo "${2:-}" "${3:-}" "${4:-}" ;;
-    geo-cron) set_geo_schedule_cli "${2:-}" "${3:-}" "${4:-}" ;;
+    geo) shift; manage_geo "$@" ;;
+    geo-cron) shift; set_geo_schedule_cli "$@" ;;
     test) test_config ;;
     bbr) enable_bbr ;;
     ssh|ssh-port) shift; manage_ssh "$@" ;;

@@ -13,7 +13,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
         echo ">>> 检测到当前为非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
         _ELEVATE_ENV=()
-        for _v in REPO_URL CERT_PATH KEY_PATH ENABLE_CF_TUNNEL CF_TOKEN CF_DOMAIN LOCAL_PORT CUSTOM_UUID; do
+        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID; do
             if [ "${!_v+set}" = "set" ]; then
                 _ELEVATE_ENV+=("${_v}=${!_v}")
             fi
@@ -42,23 +42,6 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     fi
 fi
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-
-if [ -f "${SCRIPT_DIR}/scripts/common.sh" ]; then
-    . "${SCRIPT_DIR}/scripts/common.sh"
-else
-    _COMMON_TMP=$(mktemp /tmp/xray-common.XXXXXX.sh)
-    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/scripts/common.sh" -o "$_COMMON_TMP"; then
-        rm -f "$_COMMON_TMP"
-        echo "❌ 下载公共函数库 scripts/common.sh 失败！"
-        exit 1
-    fi
-    . "$_COMMON_TMP"
-    rm -f "$_COMMON_TMP"
-fi
-
-require_root
-
 TMP_STAGE_DIR=""
 cleanup_stage() {
     if [ -n "$TMP_STAGE_DIR" ] && [ -d "$TMP_STAGE_DIR" ]; then
@@ -68,54 +51,81 @@ cleanup_stage() {
 }
 trap cleanup_stage EXIT
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+if [ -f "${SCRIPT_DIR}/scripts/common.sh" ]; then
+    . "${SCRIPT_DIR}/scripts/common.sh"
+else
+    TMP_STAGE_DIR=$(mktemp -d /tmp/xray-stage.XXXXXX)
+    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/scripts/common.sh" -o "${TMP_STAGE_DIR}/common.sh"; then
+        echo "❌ 下载公共函数库 scripts/common.sh 失败！"
+        exit 1
+    fi
+    . "${TMP_STAGE_DIR}/common.sh"
+fi
+
+require_root
+
+SUBSCRIPT_PATH=""
 get_subscript() {
     local name="$1"
     if [ -f "${SCRIPT_DIR}/scripts/${name}" ]; then
-        echo "${SCRIPT_DIR}/scripts/${name}"
-    else
-        [ -z "$TMP_STAGE_DIR" ] && TMP_STAGE_DIR=$(mktemp -d)
-        local dest="${TMP_STAGE_DIR}/${name}"
+        SUBSCRIPT_PATH="${SCRIPT_DIR}/scripts/${name}"
+        return 0
+    fi
+    [ -z "$TMP_STAGE_DIR" ] && TMP_STAGE_DIR=$(mktemp -d /tmp/xray-stage.XXXXXX)
+    local dest="${TMP_STAGE_DIR}/${name}"
+    if [ ! -f "$dest" ]; then
         if ! fetch_to_file "$dest" "${REPO_URL}/scripts/${name}"; then
             log_err "❌ 下载子脚本 scripts/${name} 失败！"
             return 1
         fi
         chmod +x "$dest"
-        echo "$dest"
     fi
+    SUBSCRIPT_PATH="$dest"
 }
 
 ensure_ctl() {
-    install_unified_xm_ctl "$SCRIPT_DIR" || true
+    if [ -f "${SCRIPT_DIR}/scripts/xm_ctl.sh" ]; then
+        install_unified_xm_ctl "$SCRIPT_DIR" || true
+    else
+        [ -z "$TMP_STAGE_DIR" ] && TMP_STAGE_DIR=$(mktemp -d /tmp/xray-stage.XXXXXX)
+        if [ ! -f "${TMP_STAGE_DIR}/xm_ctl.sh" ]; then
+            fetch_to_file "${TMP_STAGE_DIR}/xm_ctl.sh" "${REPO_URL}/scripts/xm_ctl.sh" || true
+        fi
+        install_unified_xm_ctl "$TMP_STAGE_DIR" || true
+    fi
 }
 
 preflight_xray_cert() {
-    resolve_or_issue_xray_cert "$SCRIPT_DIR"
+    if [ -f "${SCRIPT_DIR}/scripts/install_cert.sh" ]; then
+        resolve_or_issue_xray_cert "$SCRIPT_DIR"
+    else
+        get_subscript "install_cert.sh"
+        resolve_or_issue_xray_cert "$TMP_STAGE_DIR"
+    fi
 }
 
 install_cert_only() {
-    local script
-    script=$(get_subscript "install_cert.sh")
-    bash "$script" "$@"
+    get_subscript "install_cert.sh"
+    bash "$SUBSCRIPT_PATH" "$@"
 }
 
 install_warp_only() {
-    local script
-    script=$(get_subscript "install_warp.sh")
-    bash "$script"
+    get_subscript "install_warp.sh"
+    bash "$SUBSCRIPT_PATH"
     ensure_ctl
 }
 
 install_xray_only() {
-    local script
-    script=$(get_subscript "install_xray.sh")
-    bash "$script"
+    get_subscript "install_xray.sh"
+    bash "$SUBSCRIPT_PATH"
     ensure_ctl
 }
 
 install_tunnel_only() {
-    local script
-    script=$(get_subscript "install_tunnel.sh")
-    bash "$script"
+    get_subscript "install_tunnel.sh"
+    bash "$SUBSCRIPT_PATH"
     ensure_ctl
 }
 
@@ -170,7 +180,7 @@ uninstall_all() {
 
     log_warn ">>> 正在卸载全套服务..."
     if [ -x /usr/local/bin/xm ]; then
-        /usr/local/bin/xm uninstall --yes || true
+        /usr/local/bin/xm uninstall --yes --keep-warp || true
     fi
 
     if command -v warp-cli >/dev/null 2>&1; then

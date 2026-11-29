@@ -348,7 +348,7 @@ generate_uuid() {
     elif command -v uuidgen >/dev/null 2>&1; then
         uuidgen | tr '[:upper:]' '[:lower:]'
     else
-        tr -dc 'a-f0-9' < /dev/urandom | head -c 32 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'
+        LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom | head -c 32 | sed -E 's/(.{8})(.{4})(.{4})(.{4})(.{12})/\1-\2-\3-\4-\5/'
     fi
 }
 
@@ -473,43 +473,45 @@ open_firewall_port() {
     local port="$2"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
-    fi
-    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
-    if command -v iptables >/dev/null 2>&1; then
-        if iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-            if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
-                local line_num
-                line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
-                if [ -n "$line_num" ]; then
-                    iptables -I INPUT "$line_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                else
-                    iptables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                fi
-                if command -v netfilter-persistent >/dev/null 2>&1; then
-                    netfilter-persistent save >/dev/null 2>&1 || true
-                elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then
-                    iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    else
+        if command -v iptables >/dev/null 2>&1; then
+            if iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+                if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+                    local line_num
+                    line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="0.0.0.0/0" && $5=="0.0.0.0/0" {print $1; exit}')
+                    [ -z "$line_num" ] && line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
+                    if [ -n "$line_num" ]; then
+                        iptables -I INPUT "$line_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    else
+                        iptables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    fi
+                    if command -v netfilter-persistent >/dev/null 2>&1; then
+                        netfilter-persistent save >/dev/null 2>&1 || true
+                    elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then
+                        iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+                    fi
                 fi
             fi
         fi
-    fi
-    if command -v ip6tables >/dev/null 2>&1; then
-        if ip6tables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-            if ! ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
-                local line6_num
-                line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
-                if [ -n "$line6_num" ]; then
-                    ip6tables -I INPUT "$line6_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                else
-                    ip6tables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                fi
-                if command -v netfilter-persistent >/dev/null 2>&1; then
-                    netfilter-persistent save >/dev/null 2>&1 || true
-                elif [ -d /etc/iptables ] && command -v ip6tables-save >/dev/null 2>&1; then
-                    ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+        if command -v ip6tables >/dev/null 2>&1; then
+            if ip6tables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+                if ! ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
+                    local line6_num
+                    line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="::/0" && $5=="::/0" {print $1; exit}')
+                    [ -z "$line6_num" ] && line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
+                    if [ -n "$line6_num" ]; then
+                        ip6tables -I INPUT "$line6_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    else
+                        ip6tables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                    fi
+                    if command -v netfilter-persistent >/dev/null 2>&1; then
+                        netfilter-persistent save >/dev/null 2>&1 || true
+                    elif [ -d /etc/iptables ] && command -v ip6tables-save >/dev/null 2>&1; then
+                        ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+                    fi
                 fi
             fi
         fi
@@ -525,7 +527,7 @@ atomic_write_xray_config() {
         return 1
     fi
     mkdir -p "$(dirname "$target_cfg")"
-    chmod 644 "$tmp_cfg"
+    chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$target_cfg"
 }
 

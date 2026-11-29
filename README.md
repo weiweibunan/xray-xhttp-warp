@@ -103,7 +103,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
   ```bash
   bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/install.sh) all
   ```
-  > 安装过程会询问是否额外开启 **Cloudflare Tunnel 附加隧道**（默认否 `[y/N]`，也可用 `xm tunnel` 随时开启/关闭）。支持通过环境变量指定已有证书：`CERT_PATH=/path/to/fullchain.pem KEY_PATH=/path/to/privkey.pem`；非交互式开启隧道可设置 `ENABLE_CF_TUNNEL=1 CF_TOKEN=... CF_DOMAIN=...`。
+  > 安装过程会询问是否额外开启 **Cloudflare Tunnel 附加隧道**（默认否 `[y/N]`，也可用 `xm tunnel` 随时开启/关闭）。支持通过环境变量指定已有证书：`CERT_PATH=/path/to/fullchain.pem KEY_PATH=/path/to/privkey.pem`。
 
 ---
 
@@ -128,7 +128,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm cert` | 证书管理（`xm cert status` 查看、`xm cert issue` 申请/更换并应用、`xm cert renew` 强制续期） |
 | `xm bbr` | 一键开启/检查系统 TCP BBR 拥塞控制加速 |
 | `xm ssh [端口]` | 修改 SSH 端口（默认 `38291`）、放行本机防火墙并开启仅密钥登录（无公钥时支持自动生成 Ed25519 密钥对或粘贴公钥） |
-| `xm route` | 管理 Xray 多模式分流与 `warp-ipv4-out` 出口（支持域名/URL/IP/CIDR/GeoIP/GeoSite/端口/协议/组合规则及解析策略） |
+| `xm route` | 管理 Xray 多模式分流与 `warp-ipv4-out` 出口（支持域名/URL/IP/CIDR/GeoIP/GeoSite/端口/协议/组合规则、优先级调整 `move` 及解析策略） |
 | `xm update-core` | 比对版本并校验 SHA256 升级 Xray 官方最新核心 |
 | `xm update-geo` | 从 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 校验 SHA256 增量升级 `geosite.dat` / `geoip.dat` |
 | `xm geo-cron` | 设置/查看/关闭规则库定时自动更新（`daily` / `weekly` / `days <N>` / `off`） |
@@ -169,6 +169,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 ```text
 xray-xhttp-warp/
+├── LICENSE                            # MIT 开源许可证
 ├── README.md                          # 项目说明文档
 ├── install.sh                         # 主安装向导脚本
 ├── scripts/
@@ -177,7 +178,6 @@ xray-xhttp-warp/
 │   ├── install_tunnel.sh              # 容器/NAT穿透模式自动化安装脚本
 │   ├── install_warp.sh                # Cloudflare 官方 WARP SOCKS5 自动化安装脚本
 │   ├── install_xray.sh                # Xray 原生双节点 + WARP IPv6/IPv4 双出口分流主装机脚本
-│   ├── warp_ctl.sh                    # warp 命令兼容入口包装脚本（转发至 xm warp）
 │   └── xm_ctl.sh                      # /usr/local/bin/xm 统一管理工具（单文件自包含，集成 warp）
 ├── systemd/
 │   ├── cloudflared.service            # Cloudflare Tunnel 官方服务配置（EnvironmentFile 模式）

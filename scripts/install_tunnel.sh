@@ -170,6 +170,7 @@ try_warp_official_cli() {
 
     if [ "$was_active" != "true" ]; then
         systemctl stop warp-svc 2>/dev/null || true
+        systemctl disable warp-svc 2>/dev/null || true
     fi
 
     [ "$wg_synced" = "true" ] || return 1
@@ -207,7 +208,7 @@ try_warp_official_api() {
         return 1
     fi
 
-    install_id=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 22)
+    install_id=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 22)
     tos=$(date -u +%Y-%m-%dT%H:%M:%S.000+00:00)
 
     local payload
@@ -252,7 +253,7 @@ try_warp_official_api() {
     fi
     WARP_RESERVED_JSON=$(decode_client_id_reserved "$cid")
 
-    if [ -n "$WARP_SECRET_KEY" ] && [[ "$WARP_IPV6" == *:* ]]; then
+    if is_valid_wg_key "$WARP_SECRET_KEY" && is_valid_wg_key "$WARP_PUBKEY" && [[ "$WARP_IPV6" == *:* ]]; then
         [ -z "$WARP_IPV4" ] && WARP_IPV4="172.16.0.2"
         save_cached_warp "$cid"
         return 0
@@ -315,7 +316,8 @@ if [ "$WARP_READY" = "true" ]; then
         \"peers\": [
           {
             \"publicKey\": \"${WARP_PUBKEY}\",
-            \"endpoint\": \"${WARP_ENDPOINT}\"
+            \"endpoint\": \"${WARP_ENDPOINT}\",
+            \"keepAlive\": 25
           }
         ],
         \"mtu\": 1280
@@ -346,6 +348,19 @@ TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
 trap 'rm -rf "$TMP_CFG_DIR"' EXIT
 
+DNS_SERVERS_JSON='"https+local://1.1.1.1/dns-query",
+      "https+local://8.8.8.8/dns-query",
+      "https+local://[2606:4700:4700::1111]/dns-query",
+      "https+local://[2001:4860:4860::8888]/dns-query",
+      "localhost"'
+if ! has_ipv4 && has_ipv6; then
+    DNS_SERVERS_JSON='"https+local://[2606:4700:4700::1111]/dns-query",
+      "https+local://[2001:4860:4860::8888]/dns-query",
+      "https+local://1.1.1.1/dns-query",
+      "https+local://8.8.8.8/dns-query",
+      "localhost"'
+fi
+
 cat > "$TMP_CFG" << JSON
 {
   "log": {
@@ -353,10 +368,7 @@ cat > "$TMP_CFG" << JSON
   },
   "dns": {
     "servers": [
-      "https+local://1.1.1.1/dns-query",
-      "https+local://8.8.8.8/dns-query",
-      "https+local://[2606:4700:4700::1111]/dns-query",
-      "localhost"
+      ${DNS_SERVERS_JSON}
     ],
     "queryStrategy": "UseIP"
   },

@@ -38,7 +38,17 @@ log_ok ">>> [XRAY 1/5] 安装必要系统依赖..."
 install_pkg curl unzip openssl jq ca-certificates
 ensure_net_tools
 
-SOCKS_PORT=40000
+SOCKS_PORT=""
+if command -v warp-cli >/dev/null 2>&1; then
+    SOCKS_PORT=$(warp-cli --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+fi
+if [ -z "$SOCKS_PORT" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+    SOCKS_PORT=$(jq -r '.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+fi
+[ -z "$SOCKS_PORT" ] && SOCKS_PORT=40000
+if ! command -v warp-cli >/dev/null 2>&1 || ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+    log_warn "⚠️ 未检测到运行中的 WARP SOCKS5 服务 (127.0.0.1:${SOCKS_PORT})，OpenAI/Gemini 分流需先运行 install.sh warp 安装并启动 WARP。"
+fi
 PORT_H3=8443
 PORT_XC=443
 
@@ -57,19 +67,13 @@ OPT_CF_TUNNEL=false
 PREV_CF_ENABLED=""
 [ -f "$TUNNEL_CONF" ] && PREV_CF_ENABLED=$(grep -E '^CF_TUNNEL_ENABLED=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
 
-if [ "${ENABLE_CF_TUNNEL:-}" = "1" ]; then
-    OPT_CF_TUNNEL=true
-elif [ "${ENABLE_CF_TUNNEL:-}" = "0" ]; then
-    OPT_CF_TUNNEL=false
+echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
+if [ "$PREV_CF_ENABLED" = "1" ]; then
+    read_tty -p "检测到此前已额外开启 Cloudflare Tunnel 隧道节点，是否继续保留/更新？[Y/n]: " cf_choice || cf_choice="y"
+    [[ "$cf_choice" != "n" && "$cf_choice" != "N" ]] && OPT_CF_TUNNEL=true
 else
-    echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
-    if [ "$PREV_CF_ENABLED" = "1" ]; then
-        read_tty -p "检测到此前已额外开启 Cloudflare Tunnel 隧道节点，是否继续保留/更新？[Y/n]: " cf_choice || cf_choice="y"
-        [[ "$cf_choice" != "n" && "$cf_choice" != "N" ]] && OPT_CF_TUNNEL=true
-    else
-        read_tty -p "是否在原有节点(CDN优选/TCP/H3)基础上，额外新增 Cloudflare Tunnel 隧道节点？(可选) [y/N]: " cf_choice || cf_choice="n"
-        [[ "$cf_choice" == "y" || "$cf_choice" == "Y" ]] && OPT_CF_TUNNEL=true
-    fi
+    read_tty -p "是否在原有节点(CDN优选/TCP/H3)基础上，额外新增 Cloudflare Tunnel 隧道节点？(可选) [y/N]: " cf_choice || cf_choice="n"
+    [[ "$cf_choice" == "y" || "$cf_choice" == "Y" ]] && OPT_CF_TUNNEL=true
 fi
 
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
