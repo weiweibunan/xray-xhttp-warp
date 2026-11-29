@@ -251,11 +251,11 @@ prompt_tunnel_params() {
         else
             read_tty -p "请输入 Cloudflare Tunnel Token (隧道密钥): " input_token || return 1
         fi
-        CF_TOKEN=$(echo "$input_token" | sed -E 's/.*(--token|service install)[ =]+//; s/^[ \t]*//; s/[ \t]*$//' | tr -d '\r\n"'\'' ')
+        CF_TOKEN=$(echo "$input_token" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
         if [ -z "$CF_TOKEN" ]; then
             log_err "❌ Token 不能为空，请从 Cloudflare Zero Trust 控制台复制！"
         elif [[ ! "$CF_TOKEN" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then
-            log_err "❌ Token 格式非法（包含空白或特殊符号），请重新检查！"
+            log_err "❌ Token 格式非法（请仅输入纯 Token，不要包含 cloudflared 命令、引号或空白字符），请重新检查！"
         else
             break
         fi
