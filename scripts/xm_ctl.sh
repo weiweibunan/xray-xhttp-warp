@@ -43,6 +43,10 @@ elif [ "${1:-}" = "warp" ]; then
         help|-h|--help) _NEEDS_ROOT=0 ;;
         status|info|test|logs) command -v warp-cli >/dev/null 2>&1 && _NEEDS_ROOT=0 ;;
     esac
+elif [ "${1:-}" = "trace" ] || [ "${1:-}" = "sniff" ] || [ "${1:-}" = "watch" ] || [ "${1:-}" = "online" ] || [ "${1:-}" = "clients" ] || [ "${1:-}" = "conn" ]; then
+    case "${2:-}" in
+        help|-h|--help) _NEEDS_ROOT=0 ;;
+    esac
 fi
 
 if [ "$_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
@@ -6156,6 +6160,721 @@ manage_ssh() {
     apply_ssh_hardening "$target_port"
 }
 
+_xm_pick_ram_dir() {
+    local d
+    for d in /dev/shm /run "${TMPDIR:-/tmp}"; do
+        if [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ]; then
+            printf '%s' "$d"
+            return 0
+        fi
+    done
+    printf '/tmp'
+}
+
+_xm_shred_file() {
+    local f
+    for f in "$@"; do
+        [ -n "$f" ] && [ -e "$f" ] || continue
+        if command -v shred >/dev/null 2>&1; then
+            shred -u -z -n 1 "$f" >/dev/null 2>&1 || rm -f "$f"
+        else
+            : > "$f" 2>/dev/null || true
+            rm -f "$f"
+        fi
+    done
+}
+
+_xm_cleanup_stale_trace_files() {
+    local d f
+    if pgrep -f 'tail -n 100 -f .*/\.xm-trace\.' >/dev/null 2>&1; then
+        return 0
+    fi
+    for d in /dev/shm /run "${TMPDIR:-/tmp}" /tmp; do
+        [ -d "$d" ] || continue
+        for f in "$d"/.xm-trace.*.log "$d"/.xm-trace-stats.*; do
+            [ -e "$f" ] && _xm_shred_file "$f"
+        done
+    done
+}
+
+trace_print_help() {
+    echo "用法: xm trace [选项] [过滤关键词]"
+    echo "  xm trace                    实时高亮透视全部分流命中（按 Ctrl+C 随时停止并焚毁临时缓冲）"
+    echo "  xm trace google             仅显示匹配关键词的记录（支持匹配域名 / 目标IP / 来源IP / 出站名）"
+    echo "  xm trace -d [关键词]        去重模式：同一 [目标域名 + 命中出口] 仅打印首次命中（抓 App 域名利器）"
+    echo "  xm trace -t <秒数> [关键词] 指定自动停止秒数（1-3600，默认最长 300 秒自动收尾防遗忘）"
+}
+
+trace_routes() {
+    local dedup=0 duration=300 filter_kw=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            help|-h|--help)
+                trace_print_help
+                return 0
+                ;;
+            -d|--dedup|--unique|-u)
+                dedup=1
+                shift
+                ;;
+            -t|--time|--duration)
+                if [ -z "${2:-}" ] || [[ ! "${2}" =~ ^[0-9]+$ ]] || [ "${2}" -lt 1 ] || [ "${2}" -gt 3600 ]; then
+                    echo -e "${RED}❌ -t/--time 参数需为 1-3600 之间的秒数！${PLAIN}"
+                    return 1
+                fi
+                duration="$2"
+                shift 2
+                ;;
+            *)
+                if [ -z "$filter_kw" ]; then
+                    filter_kw="$1"
+                else
+                    filter_kw="${filter_kw} $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先安装 Xray！${PLAIN}"
+        return 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前系统缺少 jq，无法启用无痕分流透视！${PLAIN}"
+        return 1
+    fi
+
+    _xm_cleanup_stale_trace_files
+
+    local orig_log_json orig_lvl cur_acc
+    orig_log_json=$(jq -c '.log // {"access":"none","loglevel":"error"}' "$CONFIG" 2>/dev/null || echo '{"access":"none","loglevel":"error"}')
+    cur_acc=$(printf '%s' "$orig_log_json" | jq -r '.access // ""' 2>/dev/null || true)
+    if [[ "$cur_acc" == *".xm-trace."* ]]; then
+        orig_log_json='{"access":"none","loglevel":"error"}'
+    fi
+    orig_lvl=$(printf '%s' "$orig_log_json" | jq -r '.loglevel // "error"' 2>/dev/null || echo "error")
+
+    local ram_dir trace_file stats_file tmp_dir tmp_cfg
+    ram_dir=$(_xm_pick_ram_dir)
+    trace_file=$(umask 077 && mktemp "${ram_dir}/.xm-trace.XXXXXX.log")
+    stats_file=$(umask 077 && mktemp "${ram_dir}/.xm-trace-stats.XXXXXX")
+    chmod 600 "$trace_file" "$stats_file"
+
+    tmp_dir=$(mktemp -d)
+    tmp_cfg="${tmp_dir}/config.json"
+    if ! jq --arg tf "$trace_file" '
+        .log.access = $tf
+        | .log.error = $tf
+        | .log.loglevel = "error"
+    ' "$CONFIG" > "$tmp_cfg"; then
+        rm -rf "$tmp_dir"
+        _xm_shred_file "$trace_file" "$stats_file"
+        echo -e "${RED}❌ 构建临时透视配置失败！${PLAIN}"
+        return 1
+    fi
+    if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        _xm_shred_file "$trace_file" "$stats_file"
+        echo -e "${RED}❌ Xray 校验临时透视配置失败，未做任何修改！${PLAIN}"
+        return 1
+    fi
+
+    # 启动独立死手看门狗：即便主进程遭遇 kill -9 强杀或 SSH 异常断网，2 秒内也会自动还原配置并焚毁内存日志
+    local owner_pid watchdog_pid=""
+    owner_pid=$(sh -c 'echo $PPID')
+    (
+        trap '' HUP INT TERM
+        max_ticks=$(( (duration + 20) / 2 + 1 ))
+        i=0
+        while [ "$i" -lt "$max_ticks" ]; do
+            sleep 2
+            if ! kill -0 "$owner_pid" 2>/dev/null; then
+                break
+            fi
+            i=$((i + 1))
+        done
+        if [ -f "$CONFIG" ] && jq -e --arg tf "$trace_file" '(.log.access // "") == $tf' "$CONFIG" >/dev/null 2>&1; then
+            wd_tmp=$(mktemp -d)
+            if jq --argjson lg "$orig_log_json" '.log = $lg' "$CONFIG" > "${wd_tmp}/config.json" 2>/dev/null && \
+               XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "${wd_tmp}/config.json" >/dev/null 2>&1; then
+                chmod 600 "${wd_tmp}/config.json"
+                mv -f "${wd_tmp}/config.json" "$CONFIG"
+                restart_xray_only >/dev/null 2>&1 || true
+            fi
+            rm -rf "$wd_tmp"
+        fi
+        _xm_shred_file "$trace_file" "$stats_file"
+    ) >/dev/null 2>&1 &
+    watchdog_pid=$!
+
+    trap '' INT
+    (
+        _cleaned=0
+        _cleanup_trace_inner() {
+            [ "$_cleaned" -eq 1 ] && return 0
+            _cleaned=1
+            [ -n "$watchdog_pid" ] && kill "$watchdog_pid" >/dev/null 2>&1 || true
+
+            local r_dir r_cfg
+            r_dir=$(mktemp -d)
+            r_cfg="${r_dir}/config.json"
+            if [ -f "$CONFIG" ] && jq --argjson lg "$orig_log_json" '.log = $lg' "$CONFIG" > "$r_cfg" 2>/dev/null && \
+               XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$r_cfg" >/dev/null 2>&1; then
+                chmod 600 "$r_cfg"
+                mv -f "$r_cfg" "$CONFIG"
+                restart_xray_only >/dev/null 2>&1 || true
+            fi
+            rm -rf "$r_dir"
+
+            echo ""
+            echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+            if [ -s "$stats_file" ]; then
+                awk -v G="$GREEN" -v C="$CYAN" -v B="$BLUE" -v Y="$YELLOW" -v R="$RED" -v P="$PLAIN" '
+                    { total++; cnt[$1]++ }
+                    END {
+                        printf "%s📊 本次捕获汇总 (共 %d 条记录):%s", C, total, P
+                        for (k in cnt) {
+                            col = C
+                            if (k == "direct") col = G
+                            else if (k == "warp-v6v4-out") col = B
+                            else if (k == "warp-ipv4-out") col = Y
+                            else if (k == "block" || k == "ERROR") col = R
+                            printf "  %s%s%s=%d", col, k, P, cnt[k]
+                        }
+                        printf "\n"
+                    }
+                ' "$stats_file"
+            else
+                echo -e "${YELLOW}ℹ️ 采样期间未捕获到匹配的代理连接请求。${PLAIN}"
+            fi
+            _xm_shred_file "$trace_file" "$stats_file"
+            echo -e "${GREEN}🔒 已自动还原日志配置 (loglevel=${orig_lvl}) 并彻底焚毁内存缓冲，磁盘与 journald 零记录残留！${PLAIN}"
+            echo -e "${BLUE}====================================================================${PLAIN}"
+        }
+        trap '_cleanup_trace_inner' EXIT
+        trap 'exit 0' INT TERM HUP QUIT
+
+        chmod 600 "$tmp_cfg"
+        mv -f "$tmp_cfg" "$CONFIG"
+        rm -rf "$tmp_dir"
+        restart_xray_only >/dev/null 2>&1
+
+        echo -e "${BLUE}====================================================================${PLAIN}"
+        echo -e "${GREEN}     🔍 Xray 阅后即焚分流透视镜 (纯内存管道 · 退出自动无痕销毁)     ${PLAIN}"
+        echo -e "${BLUE}====================================================================${PLAIN}"
+        echo -e "  内存缓冲路径 : ${CYAN}${trace_file}${PLAIN} (不写 journald / 硬盘)"
+        echo -e "  去重模式     : $([ "$dedup" -eq 1 ] && echo "${GREEN}开启 (同名目标仅显示首次命中)${PLAIN}" || echo "${YELLOW}关闭 (逐笔实时显示，可加 -d 去重)${PLAIN}")"
+        [ -n "$filter_kw" ] && echo -e "  过滤关键词   : ${YELLOW}${filter_kw}${PLAIN}"
+        echo -e "  最长持续时间 : ${CYAN}${duration} 秒${PLAIN} (按 ${GREEN}Ctrl+C${PLAIN} 随时结束并自动清理)"
+        echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+        printf "  %-8s  %-11s  %-22s  %s\n" "时间" "接入通道" "命中出口" "协议 / 目标地址 (来源IP)"
+        echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+
+        local awk_prog='
+        function norm_ip(s,    p) {
+            sub(/^(tcp|udp):/, "", s)
+            if (s ~ /^\[.*\]:[0-9]+$/) {
+                sub(/^\[/, "", s); sub(/\]:[0-9]+$/, "", s)
+            } else if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) {
+                sub(/:[0-9]+$/, "", s)
+            } else if (s ~ /^::ffff:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) {
+                sub(/^::ffff:/, "", s); sub(/:[0-9]+$/, "", s)
+            }
+            sub(/^::ffff:/, "", s)
+            return s
+        }
+        function map_in(t) {
+            if (t == "xhttp-cdn-443-in") return "443/XHTTP"
+            if (t == "xhttp-h3-in")      return "8443/H3"
+            if (t == "xhttp-tunnel-in")  return "CF-Tunnel"
+            if (t == "hysteria2-in")     return "Hy2/UDP"
+            return t
+        }
+        function fmt_out(t) {
+            if (t == "direct")        return G sprintf("%-22s", "direct (原生直连)") P
+            if (t == "warp-ipv6-out") return C sprintf("%-22s", "warp-ipv6 (纯IPv6)") P
+            if (t == "warp-v6v4-out") return B sprintf("%-22s", "warp-v6v4 (v6优先)") P
+            if (t == "warp-ipv4-out") return Y sprintf("%-22s", "warp-ipv4 (纯IPv4)") P
+            if (t == "block")         return R sprintf("%-22s", "block (黑洞拦截)") P
+            return C sprintf("%-22s", t) P
+        }
+        function strip_port(d,    h) {
+            h = d
+            if (h ~ /^\[.*\]:[0-9]+$/) { sub(/\]:[0-9]+$/, "]", h); return h }
+            sub(/:[0-9]+$/, "", h)
+            return h
+        }
+        {
+            sub(/\r$/, "", $0)
+            tm = $2
+            sub(/\.[0-9]+$/, "", tm)
+            if (tm !~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) tm = "--:--:--"
+
+            if (index($0, " [Error] ") > 0) {
+                msg = $0
+                sub(/^.*\[Error\][[:space:]]*(\[[0-9]+\][[:space:]]*)?/, "", msg)
+                if (kw != "" && index(tolower(msg), kw) == 0 && index("error", kw) == 0) next
+                if (dedup == 1 && seen_err[msg]++) next
+                print "ERROR" >> stats_f
+                close(stats_f)
+                printf "  %s%-8s  %-11s  %-22s  %s%s\n", R, tm, "CORE-ERR", "ERROR (解析/拨号失败)", msg, P
+                fflush()
+                next
+            }
+
+            if (match($0, /from [^ ]+ accepted [^ ]+ \[[^\]]+\]/)) {
+                seg = substr($0, RSTART, RLENGTH)
+                # 解析 from <src> accepted <dest> [<in> -> <out>]
+                sub(/^from /, "", seg)
+                sp = index(seg, " accepted ")
+                if (sp == 0) next
+                raw_src = substr(seg, 1, sp - 1)
+                rest = substr(seg, sp + 10)
+                br = index(rest, " [")
+                if (br == 0) next
+                raw_dst = substr(rest, 1, br - 1)
+                rt = substr(rest, br + 2)
+                sub(/\]$/, "", rt)
+
+                src_ip = norm_ip(raw_src)
+                proto = "tcp"
+                dst = raw_dst
+                if (dst ~ /^(tcp|udp):/) {
+                    proto = substr(dst, 1, 3)
+                    dst = substr(dst, 5)
+                }
+
+                in_tag = rt; out_tag = rt
+                if (index(rt, " -> ") > 0) {
+                    p2 = index(rt, " -> ")
+                    in_tag = substr(rt, 1, p2 - 1)
+                    out_tag = substr(rt, p2 + 4)
+                } else if (index(rt, " >> ") > 0) {
+                    p2 = index(rt, " >> ")
+                    in_tag = substr(rt, 1, p2 - 1)
+                    out_tag = substr(rt, p2 + 4)
+                }
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", in_tag)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", out_tag)
+
+                if (kw != "") {
+                    hay = tolower(src_ip " " proto " " dst " " in_tag " " out_tag)
+                    if (index(hay, kw) == 0) next
+                }
+
+                host_key = strip_port(dst)
+                if (dedup == 1 && seen[host_key "|" out_tag]++) next
+
+                print out_tag >> stats_f
+                close(stats_f)
+                printf "  %-8s  %s%-11s%s  %s  %s:%s %s(<- %s)%s\n", tm, Y, map_in(in_tag), P, fmt_out(out_tag), proto, dst, C, src_ip, P
+                fflush()
+            }
+        }'
+
+        local kw_lower
+        kw_lower=$(printf '%s' "$filter_kw" | tr '[:upper:]' '[:lower:]')
+        if command -v timeout >/dev/null 2>&1; then
+            timeout "$duration" tail -n 100 -f "$trace_file" 2>/dev/null | \
+                awk -v kw="$kw_lower" -v dedup="$dedup" -v stats_f="$stats_file" \
+                    -v G="$GREEN" -v C="$CYAN" -v B="$BLUE" -v Y="$YELLOW" -v R="$RED" -v P="$PLAIN" "$awk_prog" || true
+        else
+            tail -n 100 -f "$trace_file" 2>/dev/null | \
+                awk -v kw="$kw_lower" -v dedup="$dedup" -v stats_f="$stats_file" \
+                    -v G="$GREEN" -v C="$CYAN" -v B="$BLUE" -v Y="$YELLOW" -v R="$RED" -v P="$PLAIN" "$awk_prog" || true
+        fi
+    ) || true
+    trap - INT
+    [ -n "$watchdog_pid" ] && kill "$watchdog_pid" >/dev/null 2>&1 || true
+    return 0
+}
+
+online_print_help() {
+    echo "用法: xm online [选项]"
+    echo "  xm online             零延迟读取内核套接字与连接跟踪表，秒查在线客户端 IP 与各通道连接数（不读日志、不重启）"
+    echo "  xm online -r [秒数]   内存无痕采样真实客户端 IP（默认 5 秒，可穿透 Cloudflare CDN / Tunnel 提取真实 CF-Connecting-IP）"
+}
+
+online_sample_real_ips() {
+    local sample_sec="${1:-5}"
+    if [[ ! "$sample_sec" =~ ^[0-9]+$ ]] || [ "$sample_sec" -lt 1 ] || [ "$sample_sec" -gt 120 ]; then
+        echo -e "${RED}❌ 采样秒数需为 1-120 之间的整数！${PLAIN}"
+        return 1
+    fi
+    if [ ! -f "$CONFIG" ] || ! command -v jq >/dev/null 2>&1; then
+        echo -e "${RED}❌ 缺少配置文件 $CONFIG 或 jq！${PLAIN}"
+        return 1
+    fi
+
+    _xm_cleanup_stale_trace_files
+    local orig_log_json cur_acc ram_dir trace_file out_file tmp_dir tmp_cfg
+    orig_log_json=$(jq -c '.log // {"access":"none","loglevel":"error"}' "$CONFIG" 2>/dev/null || echo '{"access":"none","loglevel":"error"}')
+    cur_acc=$(printf '%s' "$orig_log_json" | jq -r '.access // ""' 2>/dev/null || true)
+    [[ "$cur_acc" == *".xm-trace."* ]] && orig_log_json='{"access":"none","loglevel":"error"}'
+
+    ram_dir=$(_xm_pick_ram_dir)
+    trace_file=$(umask 077 && mktemp "${ram_dir}/.xm-trace.XXXXXX.log")
+    out_file=$(umask 077 && mktemp "${ram_dir}/.xm-trace-stats.XXXXXX")
+    chmod 600 "$trace_file" "$out_file"
+
+    tmp_dir=$(mktemp -d)
+    tmp_cfg="${tmp_dir}/config.json"
+    if ! jq --arg tf "$trace_file" '.log.access = $tf | .log.error = "none" | .log.loglevel = "error"' "$CONFIG" > "$tmp_cfg" || \
+       ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        _xm_shred_file "$trace_file" "$out_file"
+        echo -e "${RED}❌ 构建临时采样配置失败！${PLAIN}"
+        return 1
+    fi
+
+    local owner_pid watchdog_pid=""
+    owner_pid=$(sh -c 'echo $PPID')
+    (
+        trap '' HUP INT TERM
+        max_ticks=$(( (sample_sec + 16) / 2 + 1 ))
+        i=0
+        while [ "$i" -lt "$max_ticks" ]; do
+            sleep 2
+            kill -0 "$owner_pid" 2>/dev/null || break
+            i=$((i + 1))
+        done
+        if [ -f "$CONFIG" ] && jq -e --arg tf "$trace_file" '(.log.access // "") == $tf' "$CONFIG" >/dev/null 2>&1; then
+            wd_tmp=$(mktemp -d)
+            if jq --argjson lg "$orig_log_json" '.log = $lg' "$CONFIG" > "${wd_tmp}/config.json" 2>/dev/null && \
+               XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "${wd_tmp}/config.json" >/dev/null 2>&1; then
+                chmod 600 "${wd_tmp}/config.json"
+                mv -f "${wd_tmp}/config.json" "$CONFIG"
+                restart_xray_only >/dev/null 2>&1 || true
+            fi
+            rm -rf "$wd_tmp"
+        fi
+        _xm_shred_file "$trace_file" "$out_file"
+    ) >/dev/null 2>&1 &
+    watchdog_pid=$!
+
+    trap '' INT
+    (
+        _cleaned=0
+        _cleanup_real() {
+            [ "$_cleaned" -eq 1 ] && return 0
+            _cleaned=1
+            [ -n "$watchdog_pid" ] && kill "$watchdog_pid" >/dev/null 2>&1 || true
+            local r_dir r_cfg
+            r_dir=$(mktemp -d)
+            r_cfg="${r_dir}/config.json"
+            if [ -f "$CONFIG" ] && jq --argjson lg "$orig_log_json" '.log = $lg' "$CONFIG" > "$r_cfg" 2>/dev/null && \
+               XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$r_cfg" >/dev/null 2>&1; then
+                chmod 600 "$r_cfg"
+                mv -f "$r_cfg" "$CONFIG"
+                restart_xray_only >/dev/null 2>&1 || true
+            fi
+            rm -rf "$r_dir"
+            _xm_shred_file "$trace_file" "$out_file"
+        }
+        trap '_cleanup_real' EXIT
+        trap 'exit 0' INT TERM HUP QUIT
+
+        chmod 600 "$tmp_cfg"
+        mv -f "$tmp_cfg" "$CONFIG"
+        rm -rf "$tmp_dir"
+        restart_xray_only >/dev/null 2>&1
+
+        echo -e "${CYAN}>>> 正在内存无痕采样 ${sample_sec} 秒活跃流量以穿透识别真实客户端 IP (按 Ctrl+C 可提前汇总)...${PLAIN}"
+        sleep "$sample_sec" || true
+
+        cp -f "$trace_file" "$out_file" 2>/dev/null || true
+        echo -e "${BLUE}====================================================================${PLAIN}"
+        echo -e "${GREEN}        👥 真实在线客户端 IP 穿透审计 (${sample_sec} 秒活跃采样)         ${PLAIN}"
+        echo -e "${BLUE}====================================================================${PLAIN}"
+        awk -v G="$GREEN" -v C="$CYAN" -v Y="$YELLOW" -v P="$PLAIN" '
+        function norm_ip(s) {
+            sub(/^(tcp|udp):/, "", s)
+            if (s ~ /^\[.*\]:[0-9]+$/) { sub(/^\[/, "", s); sub(/\]:[0-9]+$/, "", s) }
+            else if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) { sub(/:[0-9]+$/, "", s) }
+            else if (s ~ /^::ffff:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/) { sub(/^::ffff:/, "", s); sub(/:[0-9]+$/, "", s) }
+            sub(/^::ffff:/, "", s)
+            return s
+        }
+        function map_in(t) {
+            if (t == "xhttp-cdn-443-in") return "443/XHTTP"
+            if (t == "xhttp-h3-in")      return "8443/H3"
+            if (t == "xhttp-tunnel-in")  return "CF-Tunnel"
+            if (t == "hysteria2-in")     return "Hy2/UDP"
+            return t
+        }
+        match($0, /from [^ ]+ accepted [^ ]+ \[[^\]]+\]/) {
+            seg = substr($0, RSTART, RLENGTH)
+            sub(/^from /, "", seg)
+            sp = index(seg, " accepted ")
+            if (sp == 0) next
+            ip = norm_ip(substr(seg, 1, sp - 1))
+            rest = substr(seg, sp + 10)
+            br = index(rest, " [")
+            if (br == 0) next
+            rt = substr(rest, br + 2); sub(/\]$/, "", rt)
+            in_tag = rt
+            if (index(rt, " -> ") > 0) in_tag = substr(rt, 1, index(rt, " -> ") - 1)
+            else if (index(rt, " >> ") > 0) in_tag = substr(rt, 1, index(rt, " >> ") - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", in_tag)
+            ch = map_in(in_tag)
+            if (!(ip in ip_cnt)) ips[++n] = ip
+            ip_cnt[ip]++
+            if (index(ip_ch[ip], ch) == 0) ip_ch[ip] = (ip_ch[ip] == "" ? ch : ip_ch[ip] ", " ch)
+            total++
+        }
+        END {
+            if (n == 0) {
+                printf "  %s采样窗口内暂无活跃请求（客户端静默待机时无新请求发往服务端）。%s\n", Y, P
+            } else {
+                printf "  活跃独立客户端 IP 数: %s%d 台%s  |  采样期内新请求总数: %s%d 次%s\n", G, n, P, C, total, P
+                print "  ----------------------------------------------------------------"
+                printf "  %-4s  %-38s  %-16s  %s\n", "序号", "真实客户端 IP (含 CF-Connecting-IP)", "接入节点通道", "请求数"
+                for (i = 1; i <= n; i++) {
+                    for (j = i + 1; j <= n; j++) {
+                        if (ip_cnt[ips[j]] > ip_cnt[ips[i]]) {
+                            t = ips[i]; ips[i] = ips[j]; ips[j] = t
+                        }
+                    }
+                    k = ips[i]
+                    printf "  [%2d]  %s%-38s%s  %-16s  %d\n", i, C, k, P, ip_ch[k], ip_cnt[k]
+                }
+            }
+        }' "$out_file"
+        echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+        echo -e "${GREEN}🔒 已还原无日志模式并彻底焚毁内存采样数据（不留存任何访问域名）。${PLAIN}"
+        echo -e "${BLUE}====================================================================${PLAIN}"
+    ) || true
+    trap - INT
+    [ -n "$watchdog_pid" ] && kill "$watchdog_pid" >/dev/null 2>&1 || true
+    return 0
+}
+
+show_online() {
+    case "${1:-}" in
+        help|-h|--help)
+            online_print_help
+            return 0
+            ;;
+        -r|--real|real|live|--live)
+            online_sample_real_ips "${2:-5}"
+            return $?
+            ;;
+        "") ;;
+        *)
+            echo -e "${RED}❌ 未知参数: $1${PLAIN}"
+            online_print_help
+            return 1
+            ;;
+    esac
+
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先安装 Xray！${PLAIN}"
+        return 1
+    fi
+
+    load_tunnel_meta
+    local port_xc="" port_h3="" port_hy2="" port_xt=""
+    port_xc=$(get_inbound_field "xhttp-cdn-443-in" "port")
+    port_h3=$(get_inbound_field "xhttp-h3-in" "port")
+    port_hy2=$(get_inbound_field "hysteria2-in" "port")
+    port_xt=$(get_inbound_field "xhttp-tunnel-in" "port")
+    [ "$TUNNEL_MODE" = "1" ] && [ -z "$port_xt" ] && port_xt="${CF_LOCAL_PORT:-8080}"
+
+    local tcp_raw="" udp_ct_raw="" has_ct=0
+    if [ -n "${XM_ONLINE_MOCK_TCP_FILE:-}" ] && [ -f "${XM_ONLINE_MOCK_TCP_FILE}" ]; then
+        tcp_raw=$(cat "$XM_ONLINE_MOCK_TCP_FILE")
+    elif command -v ss >/dev/null 2>&1; then
+        tcp_raw=$(ss -tn state established 2>/dev/null | tail -n +2 || true)
+    elif command -v netstat >/dev/null 2>&1; then
+        tcp_raw=$(netstat -tn 2>/dev/null | awk '$6 == "ESTABLISHED" {print $4, $5}' || true)
+    fi
+
+    if [ -n "${XM_ONLINE_MOCK_CT_FILE:-}" ] && [ -f "${XM_ONLINE_MOCK_CT_FILE}" ]; then
+        has_ct=1
+        udp_ct_raw=$(cat "$XM_ONLINE_MOCK_CT_FILE")
+    elif [ -r /proc/net/nf_conntrack ]; then
+        has_ct=1
+        udp_ct_raw=$(grep -E '^ipv[46][[:space:]]+[0-9]+[[:space:]]+udp[[:space:]]' /proc/net/nf_conntrack 2>/dev/null || true)
+    elif [ -r /proc/net/ip_conntrack ]; then
+        has_ct=1
+        udp_ct_raw=$(grep -E '^udp[[:space:]]' /proc/net/ip_conntrack 2>/dev/null || true)
+    elif command -v conntrack >/dev/null 2>&1; then
+        udp_ct_raw=$(conntrack -L -p udp 2>/dev/null || true)
+        [ -n "$udp_ct_raw" ] && has_ct=1
+    fi
+
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "${GREEN}       📡 Xray 实时在线设备与内核套接字统计 (零日志 · 瞬时读取)      ${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+
+    awk \
+        -v p_xc="$port_xc" -v p_h3="$port_h3" -v p_hy2="$port_hy2" -v p_xt="$port_xt" \
+        -v tun_mode="$TUNNEL_MODE" -v cf_en="$CF_TUNNEL_ENABLED" -v has_ct="$has_ct" \
+        -v G="$GREEN" -v C="$CYAN" -v B="$BLUE" -v Y="$YELLOW" -v R="$RED" -v P="$PLAIN" '
+    BEGIN {
+        # Cloudflare 官方边缘回源 IPv4 CIDR 网段表 (用于区分直连设备与 CF CDN 回源节点)
+        cf4_n = split("173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22", cf4_raw, " ")
+        for (i = 1; i <= cf4_n; i++) {
+            split(cf4_raw[i], a, "/")
+            cf4_net[i] = ipv4_num(a[1])
+            cf4_div[i] = 2 ^ (32 - (a[2] + 0))
+            cf4_blk[i] = int(cf4_net[i] / cf4_div[i])
+        }
+    }
+    function ipv4_num(ip,    o, n) {
+        n = split(ip, o, ".")
+        if (n != 4) return -1
+        return (((o[1] + 0) * 256 + (o[2] + 0)) * 256 + (o[3] + 0)) * 256 + (o[4] + 0)
+    }
+    function hex2int(h,    i, c, v, d) {
+        v = 0
+        h = tolower(h)
+        for (i = 1; i <= length(h); i++) {
+            c = substr(h, i, 1)
+            d = index("0123456789abcdef", c) - 1
+            if (d < 0) return -1
+            v = v * 16 + d
+        }
+        return v
+    }
+    function is_cf_edge(ip,    num, i, h, h1, h2) {
+        if (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+            num = ipv4_num(ip)
+            if (num < 0) return 0
+            for (i = 1; i <= cf4_n; i++) {
+                if (int(num / cf4_div[i]) == cf4_blk[i]) return 1
+            }
+            return 0
+        }
+        ip = tolower(ip)
+        if (split(ip, h, ":") >= 2) {
+            h1 = hex2int(h[1]); h2 = hex2int(h[2])
+            if (h1 == 9216  && h2 == 51968) return 1 # 2400:cb00::/32
+            if (h1 == 9734  && h2 == 18176) return 1 # 2606:4700::/32
+            if (h1 == 10243 && h2 == 63488) return 1 # 2803:f800::/32
+            if (h1 == 9221  && h2 == 46336) return 1 # 2405:b500::/32
+            if (h1 == 9221  && h2 == 33024) return 1 # 2405:8100::/32
+            if (h1 == 11279 && h2 == 62024) return 1 # 2c0f:f248::/32
+            if (h1 == 10758 && h2 >= 39104 && h2 <= 39111) return 1 # 2a06:98c0::/29
+        }
+        return 0
+    }
+    function split_addr_port(tok, out,    idx, host, port) {
+        delete out
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", tok)
+        if (tok ~ /^\[.*\]:[0-9]+$/) {
+            idx = index(tok, "]:")
+            host = substr(tok, 2, idx - 2)
+            port = substr(tok, idx + 2)
+        } else {
+            # 取最后一个冒号作为端口
+            idx = length(tok)
+            while (idx > 0 && substr(tok, idx, 1) != ":") idx--
+            if (idx <= 1) return 0
+            host = substr(tok, 1, idx - 1)
+            port = substr(tok, idx + 1)
+        }
+        sub(/^::ffff:/, "", host)
+        sub(/%.*$/, "", host)
+        out["ip"] = host
+        out["port"] = port
+        return (port ~ /^[0-9]+$/)
+    }
+    function add_client(ip, ch) {
+        if (ip == "" || ip == "127.0.0.1" || ip == "::1") return
+        if (!(ip in dev_cnt)) devs[++ndev] = ip
+        dev_cnt[ip]++
+        if (index(dev_ch[ip], ch) == 0) dev_ch[ip] = (dev_ch[ip] == "" ? ch : dev_ch[ip] ", " ch)
+    }
+    /^TCP\t/ {
+        sub(/^TCP\t/, "", $0)
+        n = split($0, f, /[[:space:]]+/)
+        if (n < 2) next
+        # ss -tn: 本地列在倒数第 2 列，对端列在最后 1 列
+        loc_tok = f[n - 1]; peer_tok = f[n]
+        if (!split_addr_port(loc_tok, loc) || !split_addr_port(peer_tok, peer)) next
+        lp = loc["port"]; pip = peer["ip"]
+        if (p_xc != "" && lp == p_xc) {
+            if (pip == "127.0.0.1" || pip == "::1") next
+            if (is_cf_edge(pip)) {
+                cf_edge_conns++
+                if (!(pip in cf_seen)) { cf_seen[pip] = 1; cf_edge_ips++ }
+            } else {
+                xc_direct_conns++
+                add_client(pip, "TCP:" p_xc)
+            }
+        } else if (p_xt != "" && lp == p_xt) {
+            xt_conns++
+        }
+        next
+    }
+    /^UDP\t/ {
+        sub(/^UDP\t/, "", $0)
+        # 取第一组外层 src=... dst=... sport=... dport=...
+        src_ip = ""; dport = ""
+        n = split($0, f, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+            if (src_ip == "" && f[i] ~ /^src=/) { src_ip = substr(f[i], 5); sub(/^::ffff:/, "", src_ip) }
+            else if (dport == "" && f[i] ~ /^dport=/) { dport = substr(f[i], 7) }
+        }
+        if (src_ip == "" || src_ip == "127.0.0.1" || src_ip == "::1") next
+        if (p_h3 != "" && dport == p_h3) {
+            h3_conns++
+            add_client(src_ip, "H3:" p_h3)
+        } else if (p_hy2 != "" && dport == p_hy2) {
+            hy2_conns++
+            add_client(src_ip, "Hy2:" p_hy2)
+        }
+        next
+    }
+    END {
+        print "  [1] 各入站通道实时连接概览:"
+        if (p_xc != "") {
+            printf "      - XHTTP (%s/tcp)   : 直连活跃 %s%d%s 条  |  CF CDN 回源活跃 %s%d%s 条 (%d 个边缘节点)\n", p_xc, G, xc_direct_conns + 0, P, C, cf_edge_conns + 0, P, cf_edge_ips + 0
+        }
+        if (p_h3 != "") {
+            if (has_ct == "1") printf "      - XHTTP-H3 (%s/udp): QUIC 活跃流 %s%d%s 条\n", p_h3, G, h3_conns + 0, P
+            else               printf "      - XHTTP-H3 (%s/udp): %s当前内核未启用 nf_conntrack，可执行 xm online -r 采样统计%s\n", p_h3, Y, P
+        }
+        if (p_hy2 != "") {
+            if (has_ct == "1") printf "      - Hysteria2 (%s/udp): QUIC 活跃流 %s%d%s 条\n", p_hy2, G, hy2_conns + 0, P
+            else               printf "      - Hysteria2 (%s/udp): %s当前内核未启用 nf_conntrack，可执行 xm online -r 采样统计%s\n", p_hy2, Y, P
+        }
+        if (p_xt != "" && (tun_mode == "1" || cf_en == "1")) {
+            printf "      - CF Tunnel (%s/tcp): 隧道回源活跃流 %s%d%s 条\n", p_xt, C, xt_conns + 0, P
+        }
+
+        print "  ------------------------------------------------------------------"
+        printf "  [2] 独立直连客户端设备 IP: %s%d 台%s\n", G, ndev + 0, P
+        if (ndev > 0) {
+            printf "      %-4s  %-38s  %-18s  %s\n", "序号", "客户端公网 IP", "接入通道", "活跃连接/流"
+            for (i = 1; i <= ndev; i++) {
+                for (j = i + 1; j <= ndev; j++) {
+                    if (dev_cnt[devs[j]] > dev_cnt[devs[i]]) {
+                        t = devs[i]; devs[i] = devs[j]; devs[j] = t
+                    }
+                }
+                k = devs[i]
+                printf "      [%2d]  %s%-38s%s  %-18s  %d\n", i, C, k, P, dev_ch[k], dev_cnt[k]
+            }
+        } else if ((cf_edge_conns + xt_conns) > 0) {
+            printf "      %s(当前无裸连公网 IP，现有活跃连接均经由 Cloudflare CDN / 隧道转发)%s\n", Y, P
+        } else {
+            printf "      %s(当前暂无活跃客户端连接)%s\n", Y, P
+        }
+
+        if ((cf_edge_conns + xt_conns) > 0 || tun_mode == "1" || ((p_h3 != "" || p_hy2 != "") && has_ct != "1")) {
+            print "  ------------------------------------------------------------------"
+            printf "  💡 穿透识别 CDN / 隧道背后真实客户端 IP: 执行 %sxm online -r%s (默认无痕采样 5 秒)\n", C, P
+        }
+    }' < <(
+        [ -n "$tcp_raw" ] && printf '%s\n' "$tcp_raw" | sed 's/^/TCP\t/'
+        [ -n "$udp_ct_raw" ] && printf '%s\n' "$udp_ct_raw" | sed 's/^/UDP\t/'
+    )
+    echo -e "${BLUE}====================================================================${PLAIN}"
+}
+
 menu() {
     while true; do
         load_tunnel_meta
@@ -6218,11 +6937,13 @@ menu() {
         [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
         echo -e " ${GREEN}21.${PLAIN} 管理 TLS ECH 加密 SNI (ech) ${CYAN}[${_ech_badges[*]}]${PLAIN}"
         echo -e " ${GREEN}22.${PLAIN} 导出全节点 Base64 聚合订阅 (sub)"
+        echo -e " ${GREEN}23.${PLAIN} 阅后即焚实时分流透视镜 (trace)"
+        echo -e " ${GREEN}24.${PLAIN} 查看实时在线设备与连接数 (online)"
         echo -e "--------------------------------------------------"
-        echo -e " ${RED}23.${PLAIN} 彻底卸载清理组件 (uninstall)"
+        echo -e " ${RED}25.${PLAIN} 彻底卸载清理组件 (uninstall)"
         echo -e " ${YELLOW}0.${PLAIN} 退出菜单"
         echo -e "${BLUE}==================================================${PLAIN}"
-        read_tty -p "请输入选项 [0-23]: " choice
+        read_tty -p "请输入选项 [0-25]: " choice
         case "$choice" in
             1) show_info ;;
             2) start_xray ;;
@@ -6252,7 +6973,30 @@ menu() {
             20) manage_hy2; continue ;;
             21) manage_ech; continue ;;
             22) show_sub ;;
-            23) uninstall_xray ;;
+            23)
+                local _tf="" _td="" _targs=()
+                read_tty -p "可选过滤关键词 (如 google/openai/block，直接回车看全部): " _tf || _tf=""
+                read_tty -p "是否开启同名目标去重模式 (抓 App 域名推荐)？[y/N]: " _td || _td="n"
+                [[ "$_td" == "y" || "$_td" == "Y" ]] && _targs+=("-d")
+                [ -n "$_tf" ] && _targs+=("$_tf")
+                trap '' INT
+                ( trap - INT; trace_routes "${_targs[@]}" ) || true
+                trap - INT
+                ;;
+            24)
+                show_online
+                local _or=""
+                read_tty -p "输入 r 执行 5 秒无痕穿透采样真实 CF 客户端 IP [直接回车返回主菜单]: " _or || break
+                if [[ "$_or" == "r" || "$_or" == "R" ]]; then
+                    trap '' INT
+                    ( trap - INT; online_sample_real_ips 5 ) || true
+                    trap - INT
+                    echo ""
+                    read_tty -p "按回车键返回主菜单..." _pause || break
+                fi
+                continue
+                ;;
+            25) uninstall_xray ;;
             0) exit 0 ;;
             *) echo -e "${RED}输入无效，请重新输入！${PLAIN}" ;;
         esac
@@ -6298,6 +7042,8 @@ case "${1:-}" in
     route|routes) shift; manage_routes "$@" ;;
     hy2|hysteria|hysteria2) shift; manage_hy2 "$@" ;;
     ech|tls-ech) shift; manage_ech "$@" ;;
+    trace|sniff|watch) shift; trace_routes "$@" ;;
+    online|clients|conn|connections) shift; show_online "$@" ;;
     uninstall|del) shift; uninstall_xray "$@" ;;
     *) menu ;;
 esac
