@@ -150,18 +150,17 @@ TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
 trap 'rm -rf "$TMP_CFG_DIR"' EXIT
 
+DNS_SERVERS_JSON=$(build_xray_dns_servers_json)
+
 cat > "$TMP_CFG" << JSON
 {
   "log": {
+    "access": "none",
     "loglevel": "error"
   },
   "dns": {
     "servers": [
-      "https+local://1.1.1.1/dns-query",
-      "https+local://8.8.8.8/dns-query",
-      "https+local://[2606:4700:4700::1111]/dns-query",
-      "https+local://[2001:4860:4860::8888]/dns-query",
-      "localhost"
+      ${DNS_SERVERS_JSON}
     ],
     "queryStrategy": "UseIP"
   },
@@ -262,6 +261,16 @@ cat > "$TMP_CFG" << JSON
       "streamSettings": {
         "sockopt": {
           "domainStrategy": "ForceIPv6",
+          "dialerProxy": "socks-warp"
+        }
+      }
+    },
+    {
+      "tag": "warp-v6v4-out",
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "domainStrategy": "ForceIPv6v4",
           "dialerProxy": "socks-warp"
         }
       }

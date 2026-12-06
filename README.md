@@ -1,6 +1,6 @@
 # xray-xhttp-warp
 
-> **全官方原生架构**：Cloudflare 官方 WARP（SOCKS5 MASQUE 模式 / 轻量 WireGuard 模式） + Xray 官方最新内核（VLESS-XHTTP 双栈） + 严格 IPv6 分流（`ForceIPv6` 拯救 ChatGPT / Gemini 脏 IP） + 生产级 Systemd 守护与双 CLI 管理命令。
+> **全官方原生架构**：Cloudflare 官方 WARP（SOCKS5 MASQUE 模式 / 轻量 WireGuard 模式） + Xray 官方最新内核（VLESS-XHTTP 双栈） + WARP 三模式分流（严格 `ForceIPv6` 拯救 ChatGPT / Gemini 脏 IP + `ForceIPv6v4` 兼容泛域名 + `ForceIPv4` 按需指定） + 生产级 Systemd 守护与双 CLI 管理命令。
 > 
 > 🌟 **容器 / NAT 穿透模式**：全面适配 Docker、PRoot、LXC、NAT VPS 等**无 Systemd、无公网入站端口**环境，基于 Cloudflare 官方 Tunnel 隧道实现纯内网回源，仅部署极速优选节点，免证书、免开公网端口！
 
@@ -74,9 +74,10 @@ flowchart TD
 2. **多模式智能适配与集成证书申请**：
    - **原生 VPS 模式**：双栈监听 (443/8443)，具备 CDN 优选、TCP 直连与 H3/QUIC 三种节点；并**可选附加开启 Cloudflare Tunnel 隧道入栈**（新增第 4 个隧道优选节点，`cloudflared -> 127.0.0.1` 免证书内网回源，支持随时通过 `xm tunnel` 动态开关）。**内置集成官方 `acmesh-official/acme.sh`**：支持 80 端口域名证书、Cloudflare/DNSPod/阿里云 DNS API（单域名与泛域名，无需开 80 端口、可全程保留 CF 小黄云）、以及 IP 短期证书，并配置自动续期重载 Xray；安装时若检测到 `/etc/xray/cert/` 已有证书，可自主选择**使用已有证书（默认）**或**重新申请新证书**，卸载时默认保留证书与 `acme.sh` 续期配置（可选一并卸载）。
    - **容器/NAT 穿透模式**：专为无开放端口、无 Systemd 的容器/轻量沙箱（如 Altare、Docker、PRoot）量身定制，通过 `EnvironmentFile` 安全传递 Tunnel Token，免证书、免开公网端口。
-3. **严格 IPv6 AI 分流与安全隔离**：
-   - 解决痛点：WARP 的 IPv4 段被 OpenAI / Gemini 严格风控，而 WARP 的 **IPv6 段信誉极佳**。
-   - 原生与隧道模式均启用 **`ForceIPv6`**，禁止 AI 域名回落到 WARP IPv4；同时默认启用 `geoip:private -> block` 防止本机/内网探测。
+3. **WARP 三模式精细分流、动态协议栈 DNS 与安全隔离**：
+   - 解决痛点：WARP 的 IPv4 段易触发 OpenAI / Gemini 风控，而 WARP 的 **IPv6 段信誉极佳**；同时部分泛分流集合（如 `geosite:google` 中的 `android.clients.google.com`）包含无 AAAA 记录的纯 IPv4 子域。
+   - 原生与隧道模式均内置三个 WARP 出口：`warp-ipv6-out`（严格 `ForceIPv6`，默认用于 OpenAI / Gemini，禁止 AI 流量回落 IPv4）、`warp-v6v4-out`（`ForceIPv6v4`，IPv6 优先且无 AAAA 时自动回退 WARP IPv4，推荐用于 Google / 泛分流规则）、`warp-ipv4-out`（严格 `ForceIPv4`）；同时默认启用 `geoip:private -> block` 防止本机/内网探测。
+   - **宿主机协议栈自适应 DNS**：安装与 `xm route ensure` / `xm route dns-sync` 会自动探测 VPS 是否具备 IPv4 / IPv6 出口，仅写入可达协议栈的 DoH 上游（同时保持 `queryStrategy: "UseIP"` 正常解析 AAAA 记录），杜绝纯 IPv4 机器报 IPv6 DoH `network is unreachable`。
 4. **全生态双 CLI 管理工具**：
    - 输入 `xm`：查看节点链接、启停服务、切换日志级别、更换 UUID、安全更新内核与 SHA256 校验规则库。
    - 输入 `warp`：管理 WARP 注册、启停、IPv4/IPv6 双栈出口测速、日志与升级。
@@ -129,7 +130,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm cert` | 证书管理（`xm cert status` 查看、`xm cert issue` 申请/更换并应用、`xm cert renew` 强制续期） |
 | `xm bbr` | 一键开启/检查系统 TCP BBR 拥塞控制加速 |
 | `xm ssh [端口]` | 修改 SSH 端口（默认 `38291`）、放行本机防火墙并开启仅密钥登录（无公钥时支持自动生成 Ed25519 密钥对或粘贴公钥） |
-| `xm route` | 管理 Xray 多模式分流与 `warp-ipv4-out` 出口（支持域名/URL/IP/CIDR/GeoIP/GeoSite/端口/协议/组合规则、优先级调整 `move` 及解析策略） |
+| `xm route` | 管理 Xray 多模式分流与 WARP 三出口（`v6v4` IPv6优先回退IPv4 / `v6` 严格纯IPv6 / `v4` 纯IPv4 / `direct` / `block`，支持 `ensure` 补全与 `dns-sync` 同步本机栈 DNS、组合规则 `combo`、优先级 `move` 及解析策略） |
 | `xm update-core` | 比对版本并校验 SHA256 升级 Xray 官方最新核心 |
 | `xm update-geo` | 从 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 校验 SHA256 增量升级 `geosite.dat` / `geoip.dat` |
 | `xm geo-cron` | 设置/查看/关闭规则库定时自动更新（`daily` / `weekly` / `days <N>` / `off`） |
@@ -178,7 +179,7 @@ xray-xhttp-warp/
 │   ├── install_cert.sh                # 集成官方 acme.sh 证书申请、安装与自动续期脚本
 │   ├── install_tunnel.sh              # 容器/NAT穿透模式自动化安装脚本
 │   ├── install_warp.sh                # Cloudflare 官方 WARP SOCKS5 自动化安装脚本
-│   ├── install_xray.sh                # Xray 原生双节点 + WARP IPv6/IPv4 双出口分流主装机脚本
+│   ├── install_xray.sh                # Xray 原生双节点 + WARP 三模式出口分流主装机脚本
 │   └── xm_ctl.sh                      # /usr/local/bin/xm 统一管理工具（单文件自包含，集成 warp）
 ├── systemd/
 │   ├── cloudflared.service            # Cloudflare Tunnel 官方服务配置（EnvironmentFile 模式）

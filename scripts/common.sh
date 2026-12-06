@@ -49,6 +49,47 @@ has_ipv6() {
     curl -fsS6 --connect-timeout 3 --max-time 5 https://[2606:4700:4700::1111]/cdn-cgi/trace >/dev/null 2>&1
 }
 
+# 按宿主机实际可达的 IPv4/IPv6 协议栈动态生成 Xray dns.servers JSON 片段，
+# 避免纯 IPv4 宿主机访问 IPv6 DoH（或纯 IPv6 宿主机访问 IPv4 DoH）在 DNS 回退时持续报 network is unreachable。
+# 注意：dns.queryStrategy 需保持 UseIP，通过 IPv4 DoH 同样可正常查询目标域名的 AAAA (IPv6) 记录。
+build_xray_dns_servers_json() {
+    local indent="${1:-      }"
+    local v4=0 v6=0 items=() i out=""
+    has_ipv4 && v4=1
+    has_ipv6 && v6=1
+
+    # 极端情况（探测均超时）时回退检查系统默认路由，确保 DNS 列表非空
+    if [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ]; then
+        if command -v ip >/dev/null 2>&1; then
+            ip -4 route show default 2>/dev/null | grep -q . && v4=1
+            ip -6 route show default 2>/dev/null | grep -q . && v6=1
+        fi
+        [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
+    fi
+
+    if [ "$v4" -eq 1 ]; then
+        items+=('"https+local://1.1.1.1/dns-query"')
+        items+=('"https+local://8.8.8.8/dns-query"')
+    fi
+    if [ "$v6" -eq 1 ]; then
+        items+=('"https+local://[2606:4700:4700::1111]/dns-query"')
+        items+=('"https+local://[2001:4860:4860::8888]/dns-query"')
+    fi
+    items+=('"localhost"')
+
+    for i in "${!items[@]}"; do
+        if [ "$i" -eq 0 ]; then
+            out="${items[$i]}"
+        else
+            out="${out}"$'\n'"${indent}${items[$i]}"
+        fi
+        if [ "$i" -lt $((${#items[@]} - 1)) ]; then
+            out="${out},"
+        fi
+    done
+    printf '%s' "$out"
+}
+
 detect_arch() {
     local arch
     arch=$(uname -m)

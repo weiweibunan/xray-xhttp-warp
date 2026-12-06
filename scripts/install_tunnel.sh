@@ -293,6 +293,16 @@ if [ "$WARP_READY" = "true" ]; then
       }
     },
     {
+      \"tag\": \"warp-v6v4-out\",
+      \"protocol\": \"freedom\",
+      \"streamSettings\": {
+        \"sockopt\": {
+          \"domainStrategy\": \"ForceIPv6v4\",
+          \"dialerProxy\": \"warp-out\"
+        }
+      }
+    },
+    {
       \"tag\": \"warp-ipv4-out\",
       \"protocol\": \"freedom\",
       \"streamSettings\": {
@@ -348,22 +358,12 @@ TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
 trap 'rm -rf "$TMP_CFG_DIR"' EXIT
 
-DNS_SERVERS_JSON='"https+local://1.1.1.1/dns-query",
-      "https+local://8.8.8.8/dns-query",
-      "https+local://[2606:4700:4700::1111]/dns-query",
-      "https+local://[2001:4860:4860::8888]/dns-query",
-      "localhost"'
-if ! has_ipv4 && has_ipv6; then
-    DNS_SERVERS_JSON='"https+local://[2606:4700:4700::1111]/dns-query",
-      "https+local://[2001:4860:4860::8888]/dns-query",
-      "https+local://1.1.1.1/dns-query",
-      "https+local://8.8.8.8/dns-query",
-      "localhost"'
-fi
+DNS_SERVERS_JSON=$(build_xray_dns_servers_json)
 
 cat > "$TMP_CFG" << JSON
 {
   "log": {
+    "access": "none",
     "loglevel": "error"
   },
   "dns": {

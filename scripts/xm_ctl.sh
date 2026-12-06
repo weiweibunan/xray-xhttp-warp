@@ -295,7 +295,7 @@ show_info() {
         fi
 
         if [ "$WARP_ENABLED" = "1" ]; then
-            warp_desc="${YELLOW}OpenAI/Gemini -> warp-ipv6-out | 按需 -> warp-ipv4-out (WARP WireGuard)${PLAIN}"
+            warp_desc="${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out (WARP WireGuard)${PLAIN}"
         else
             warp_desc="${YELLOW}已退化为容器直连 (未检测到有效 WARP 凭据)${PLAIN}"
         fi
@@ -405,7 +405,7 @@ show_info() {
     echo -e "  SNI 证书域名  : ${CYAN}${sni}${PLAIN}"
     echo -e "  用户 UUID     : ${CYAN}${uuid}${PLAIN}"
     echo -e "  TLS ECH 状态  : 直连[${ech_dir_txt}] | Hy2[${ech_hy2_txt}] | 优选[${ech_cf_txt}]"
-    echo -e "  分流出站配置  : ${YELLOW}OpenAI/Gemini -> warp-ipv6-out | 按需 -> warp-ipv4-out (WARP ForceIPv4) | 其余 -> direct${PLAIN}"
+    echo -e "  分流出站配置  : ${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out | 其余 -> direct${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}🌐 节点 1：【VLESS - XHTTP - CDN 优选节点】${PLAIN}(防封/CDN加速)"
     echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify${PLAIN}"
@@ -660,7 +660,7 @@ set_loglevel() {
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
     if command -v jq >/dev/null 2>&1; then
-        jq --arg lvl "$target" '.log.loglevel = $lvl' "$CONFIG" > "$tmp_cfg"
+        jq --arg lvl "$target" '.log = (.log // {}) | .log.loglevel = $lvl | if ($lvl == "error" or $lvl == "none") then .log.access = "none" else del(.log.access) end' "$CONFIG" > "$tmp_cfg"
     else
         sed -E "s/\"loglevel\"[[:space:]]*:[[:space:]]*\"[^\"]+\"/\"loglevel\": \"${target}\"/" "$CONFIG" > "$tmp_cfg"
     fi
@@ -2829,6 +2829,7 @@ route_normalize_target() {
     case "$raw" in
         v4|ipv4|warp-v4|warp4|warp-ipv4|warp-ipv4-out) echo "warp-ipv4-out" ;;
         v6|ipv6|warp-v6|warp6|warp-ipv6|warp-ipv6-out) echo "warp-ipv6-out" ;;
+        v6v4|dual|auto|prefer-v6|v6-prefer|warp-v6v4|warp-dual|warp-auto|warp-v6v4-out) echo "warp-v6v4-out" ;;
         direct|vps) echo "direct" ;;
         block|blackhole|drop|reject) echo "block" ;;
         *) return 1 ;;
@@ -3057,6 +3058,20 @@ route_apply_jq() {
     return 0
 }
 
+xm_detect_host_ip_stack() {
+    local v4=0 v6=0
+    curl -fsS4 --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 && v4=1
+    curl -fsS6 --connect-timeout 3 --max-time 5 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1 && v6=1
+    if [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ]; then
+        if command -v ip >/dev/null 2>&1; then
+            ip -4 route show default 2>/dev/null | grep -q . && v4=1
+            ip -6 route show default 2>/dev/null | grep -q . && v6=1
+        fi
+        [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
+    fi
+    echo "${v4} ${v6}"
+}
+
 route_jq_prelude() {
     cat << 'JQ'
 def uniq_keep:
@@ -3069,76 +3084,173 @@ def sync_ip_catchall:
   else
     .
   end;
-def ensure_warp_ipv4:
-  if ([.outbounds[]? | select(.tag == "warp-ipv4-out")] | length) > 0 then
-    .
-  elif ([.outbounds[]? | select(.tag == "socks-warp")] | length) > 0 then
-    if ([.outbounds[]? | select(.tag == "warp-ipv6-out")] | length) > 0 then
-      .outbounds |= reduce .[] as $o ([]; . + [$o] + (if $o.tag == "warp-ipv6-out" then [{
+def sync_dns_servers($v4; $v6):
+  ["https+local://1.1.1.1/dns-query", "https+local://8.8.8.8/dns-query"] as $v4_doh
+  | ["https+local://[2606:4700:4700::1111]/dns-query", "https+local://[2001:4860:4860::8888]/dns-query"] as $v6_doh
+  | .dns = (.dns // {})
+  | .dns.queryStrategy = (.dns.queryStrategy // "UseIP")
+  | .dns.servers = (
+      (.dns.servers // ["localhost"])
+      | map(
+          . as $s
+          | select(
+              ($v6 == 1 or (($s | type) != "string") or (($v6_doh | index($s)) == null))
+              and
+              ($v4 == 1 or (($s | type) != "string") or (($v4_doh | index($s)) == null))
+            )
+        )
+      | if ([.[] | select(. != "localhost")] | length) == 0 then
+          (if $v4 == 1 then $v4_doh else [] end)
+          + (if $v6 == 1 then $v6_doh else [] end)
+          + (if (index("localhost") != null) then ["localhost"] else [] end)
+          | if length == 0 then ["localhost"] else . end
+        else
+          .
+        end
+      | uniq_keep
+    );
+def ensure_warp_outbounds:
+  if ([.outbounds[]? | select(.tag == "socks-warp")] | length) > 0 then
+    ([.outbounds[]? | select(.tag == "warp-ipv6-out" and .protocol == "freedom")] | length > 0) as $has_v6
+    | ([.outbounds[]? | select(.tag == "warp-v6v4-out" and .protocol == "freedom")] | length > 0) as $has_v6v4
+    | ([.outbounds[]? | select(.tag == "warp-ipv4-out" and .protocol == "freedom")] | length > 0) as $has_v4
+    | ((if $has_v6 then [] else [{
+        "tag": "warp-ipv6-out",
+        "protocol": "freedom",
+        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": "socks-warp"}}
+      }] end) + (if $has_v6v4 then [] else [{
+        "tag": "warp-v6v4-out",
+        "protocol": "freedom",
+        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6v4", "dialerProxy": "socks-warp"}}
+      }] end) + (if $has_v4 then [] else [{
         "tag": "warp-ipv4-out",
         "protocol": "freedom",
         "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "socks-warp"}}
-      }] else [] end))
-    else
-      .outbounds += [{
-        "tag": "warp-ipv4-out",
-        "protocol": "freedom",
-        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "socks-warp"}}
-      }]
-    end
+      }] end)) as $missing
+    | if ($missing | length) == 0 then
+        .
+      elif $has_v6 then
+        .outbounds |= reduce .[] as $o ([]; . + [$o] + (if $o.tag == "warp-ipv6-out" then $missing else [] end))
+      else
+        .outbounds |= reduce .[] as $o ([]; if $o.tag == "socks-warp" then . + $missing + [$o] else . + [$o] end)
+      end
   elif ([.outbounds[]? | select(.protocol == "wireguard")] | length) > 0 then
     ([.outbounds[]? | select(.protocol == "wireguard") | .tag] | .[0]) as $wg_old
     | (if $wg_old == "warp-ipv6-out" then "warp-out" else $wg_old end) as $wg_tag
-    | ([.outbounds[]? | select(.tag == "warp-ipv6-out" and .protocol == "freedom")] | length > 0) as $has_v6_freedom
-    | .outbounds |= (
-        ((if $has_v6_freedom then [] else [{
-          "tag": "warp-ipv6-out",
-          "protocol": "freedom",
-          "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": $wg_tag}}
-        }] end) + [{
-          "tag": "warp-ipv4-out",
-          "protocol": "freedom",
-          "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": $wg_tag}}
-        }]) as $new_freedoms
-        | reduce .[] as $o ([];
-            if $o.protocol == "wireguard" and $o.tag == $wg_old then
-              ($o
-                | .tag = $wg_tag
-                | if .streamSettings.sockopt? then (.streamSettings.sockopt |= del(.domainStrategy)) else . end
-                | if (.streamSettings.sockopt? == {}) then (.streamSettings |= del(.sockopt)) else . end
-                | if (.streamSettings? == {}) then del(.streamSettings) else . end
-              ) as $wg_clean
-              | . + $new_freedoms + [$wg_clean]
-            else
-              . + [$o]
-            end
-          )
-      )
-    | .routing.rules |= map(if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+    | ([.outbounds[]? | select(.tag == "warp-ipv6-out" and .protocol == "freedom")] | length > 0) as $has_v6
+    | ([.outbounds[]? | select(.tag == "warp-v6v4-out" and .protocol == "freedom")] | length > 0) as $has_v6v4
+    | ([.outbounds[]? | select(.tag == "warp-ipv4-out" and .protocol == "freedom")] | length > 0) as $has_v4
+    | ((if $has_v6 then [] else [{
+        "tag": "warp-ipv6-out",
+        "protocol": "freedom",
+        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": $wg_tag}}
+      }] end) + (if $has_v6v4 then [] else [{
+        "tag": "warp-v6v4-out",
+        "protocol": "freedom",
+        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6v4", "dialerProxy": $wg_tag}}
+      }] end) + (if $has_v4 then [] else [{
+        "tag": "warp-ipv4-out",
+        "protocol": "freedom",
+        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": $wg_tag}}
+      }] end)) as $missing
+    | if ($missing | length) == 0 and ($wg_old == $wg_tag) then
+        .
+      elif ($wg_old == $wg_tag) and $has_v6 then
+        .outbounds |= reduce .[] as $o ([]; . + [$o] + (if $o.tag == "warp-ipv6-out" then $missing else [] end))
+      else
+        .outbounds |= reduce .[] as $o ([];
+          if $o.protocol == "wireguard" and $o.tag == $wg_old then
+            ($o
+              | .tag = $wg_tag
+              | if .streamSettings.sockopt? then (.streamSettings.sockopt |= del(.domainStrategy)) else . end
+              | if (.streamSettings.sockopt? == {}) then (.streamSettings |= del(.sockopt)) else . end
+              | if (.streamSettings? == {}) then del(.streamSettings) else . end
+            ) as $wg_clean
+            | . + $missing + [$wg_clean]
+          else
+            . + [$o]
+          end
+        )
+        | .routing.rules |= map(if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+      end
   else
     .
   end;
+def ensure_warp_ipv4: ensure_warp_outbounds;
 JQ
+}
+
+route_sync_dns() {
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    if ! command -v jq >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前系统缺少 jq，无法同步 DNS 配置！${PLAIN}"
+        return 1
+    fi
+    local host_v4 host_v6 stack_desc qs
+    read -r host_v4 host_v6 <<< "$(xm_detect_host_ip_stack)"
+    if [ "$host_v4" -eq 1 ] && [ "$host_v6" -eq 1 ]; then
+        stack_desc="IPv4 + IPv6 双栈"
+    elif [ "$host_v6" -eq 1 ]; then
+        stack_desc="仅 IPv6"
+    else
+        stack_desc="仅 IPv4"
+    fi
+    echo -e "${CYAN}>>> 宿主机网络栈检测结果: ${YELLOW}${stack_desc}${PLAIN}"
+
+    local prelude jq_prog changed=0
+    prelude=$(route_jq_prelude)
+    jq_prog="${prelude} sync_dns_servers(\$v4; \$v6)"
+    if jq -e --argjson v4 "$host_v4" --argjson v6 "$host_v6" "${prelude} . as \$orig | sync_dns_servers(\$v4; \$v6) | .dns != \$orig.dns" "$CONFIG" >/dev/null 2>&1; then
+        changed=1
+    fi
+    if [ "$changed" -eq 0 ]; then
+        echo -e "${GREEN}✅ 当前 dns.servers 已匹配宿主机网络栈 (${stack_desc})，无需修改。${PLAIN}"
+    elif route_apply_jq "$jq_prog" --argjson v4 "$host_v4" --argjson v6 "$host_v6"; then
+        echo -e "${GREEN}✅ 已按宿主机网络栈 (${stack_desc}) 同步 dns.servers 并重载 Xray！${PLAIN}"
+    fi
+    qs=$(jq -r '.dns.queryStrategy // "UseIP"' "$CONFIG" 2>/dev/null || echo "UseIP")
+    if [ "$qs" = "UseIPv4" ]; then
+        echo -e "${YELLOW}⚠️ 检测到 dns.queryStrategy 为 UseIPv4，这会导致 warp-ipv6-out / warp-v6v4-out 无法解析 IPv6 (AAAA) 记录，建议保持 UseIP！${PLAIN}"
+    fi
 }
 
 route_ensure_warp_v4() {
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
     if ! command -v jq >/dev/null 2>&1; then
-        echo -e "${RED}❌ 当前系统缺少 jq，无法补全 WARP 出站！${PLAIN}"
+        echo -e "${RED}❌ 当前系统缺少 jq，无法补全 WARP 出站与同步 DNS！${PLAIN}"
         return 1
     fi
-    if jq -e '.outbounds[]? | select(.tag == "warp-ipv4-out")' "$CONFIG" >/dev/null 2>&1; then
-        echo -e "${GREEN}✅ 当前配置已包含 warp-ipv4-out 出站。${PLAIN}"
-        return 0
+    local has_warp_base=0 host_v4 host_v6 stack_desc
+    jq -e '.outbounds[]? | select(.tag == "socks-warp" or .protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1 && has_warp_base=1
+    read -r host_v4 host_v6 <<< "$(xm_detect_host_ip_stack)"
+    if [ "$host_v4" -eq 1 ] && [ "$host_v6" -eq 1 ]; then
+        stack_desc="IPv4 + IPv6 双栈"
+    elif [ "$host_v6" -eq 1 ]; then
+        stack_desc="仅 IPv6"
+    else
+        stack_desc="仅 IPv4"
     fi
-    if ! jq -e '.outbounds[]? | select(.tag == "socks-warp" or .protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1; then
-        echo -e "${RED}❌ 当前配置未包含 socks-warp 或 WireGuard WARP 出站，无法自动补全 warp-ipv4-out！${PLAIN}"
-        return 1
+
+    local prelude jq_prog out_changed=0 dns_changed=0 qs
+    prelude=$(route_jq_prelude)
+    jq_prog="${prelude} ensure_warp_outbounds | sync_dns_servers(\$v4; \$v6)"
+    jq -e --argjson v4 "$host_v4" --argjson v6 "$host_v6" "${prelude} . as \$orig | ensure_warp_outbounds | .outbounds != \$orig.outbounds" "$CONFIG" >/dev/null 2>&1 && out_changed=1
+    jq -e --argjson v4 "$host_v4" --argjson v6 "$host_v6" "${prelude} . as \$orig | sync_dns_servers(\$v4; \$v6) | .dns != \$orig.dns" "$CONFIG" >/dev/null 2>&1 && dns_changed=1
+
+    if [ "$out_changed" -eq 0 ] && [ "$dns_changed" -eq 0 ]; then
+        if [ "$has_warp_base" -eq 1 ]; then
+            echo -e "${GREEN}✅ 当前 WARP 三出站 (warp-ipv6-out / warp-v6v4-out / warp-ipv4-out) 与 DNS 上游 (${stack_desc}) 均已就绪，无需修改。${PLAIN}"
+        else
+            echo -e "${YELLOW}⚠️ 未检测到 socks-warp 或 WireGuard WARP 基础出站（已跳过 WARP 出站补全）；当前 DNS 上游 (${stack_desc}) 无需修改。${PLAIN}"
+        fi
+    elif route_apply_jq "$jq_prog" --argjson v4 "$host_v4" --argjson v6 "$host_v6"; then
+        [ "$out_changed" -eq 1 ] && echo -e "${GREEN}✅ 已自动补全 WARP 三出站 (warp-ipv6-out / warp-v6v4-out / warp-ipv4-out)！${PLAIN}"
+        [ "$dns_changed" -eq 1 ] && echo -e "${GREEN}✅ 已按宿主机网络栈 (${stack_desc}) 清理/同步不可达 DNS 上游！${PLAIN}"
+        [ "$has_warp_base" -eq 0 ] && echo -e "${YELLOW}ℹ️ 提示: 当前配置未包含 socks-warp 或 WireGuard 出站，仅完成了 DNS 同步。${PLAIN}"
     fi
-    local jq_prog
-    jq_prog="$(route_jq_prelude) ensure_warp_ipv4"
-    if route_apply_jq "$jq_prog"; then
-        echo -e "${GREEN}✅ 已自动补全 warp-ipv4-out (ForceIPv4 via WARP) 出站并重载 Xray！${PLAIN}"
+    qs=$(jq -r '.dns.queryStrategy // "UseIP"' "$CONFIG" 2>/dev/null || echo "UseIP")
+    if [ "$qs" = "UseIPv4" ]; then
+        echo -e "${YELLOW}⚠️ 检测到 dns.queryStrategy 为 UseIPv4，这会导致 warp-ipv6-out / warp-v6v4-out 无法解析 IPv6 (AAAA) 记录，建议保持 UseIP！${PLAIN}"
     fi
 }
 
@@ -3340,17 +3452,17 @@ JQ
 
 route_prompt_target() {
     local target_raw=""
-    read_tty -p "选择目标出口 [v4=WARP IPv4 / v6=WARP IPv6 / direct=VPS直连 / block=屏蔽拦截，0/q 返回] (默认 v4): " target_raw || return 1
+    read_tty -p "选择目标出口 [v6v4=WARP IPv6优先(推荐) / v6=WARP严格纯IPv6 / v4=WARP纯IPv4 / direct=VPS直连 / block=屏蔽拦截，0/q 返回] (默认 v6v4): " target_raw || return 1
     target_raw=$(echo "$target_raw" | tr -d ' \t\r\n')
     case "$target_raw" in
         0|q|Q|quit|exit)
             echo -e "${YELLOW}已取消，返回路由菜单。${PLAIN}" >&2
             return 1
             ;;
-        "") target_raw="v4" ;;
+        "") target_raw="v6v4" ;;
     esac
     route_normalize_target "$target_raw" || {
-        echo -e "${RED}❌ 不支持的出口标识: ${target_raw} (可选: v4, v6, direct, block)${PLAIN}" >&2
+        echo -e "${RED}❌ 不支持的出口标识: ${target_raw} (可选: v6v4, v6, v4, direct, block)${PLAIN}" >&2
         return 1
     }
 }
@@ -3363,7 +3475,7 @@ route_add() {
         target=$(route_prompt_target) || return 0
     else
         target=$(route_normalize_target "$target_raw") || {
-            echo -e "${RED}❌ 不支持的出口标识: ${target_raw} (可选: v4, v6, direct, block)${PLAIN}"
+            echo -e "${RED}❌ 不支持的出口标识: ${target_raw} (可选: v6v4, v6, v4, direct, block)${PLAIN}"
             return 1
         }
     fi
@@ -3411,7 +3523,7 @@ route_add() {
     done
 
     local outbound_ready=1
-    if [ "$target" = "warp-ipv4-out" ] || [ "$target" = "warp-ipv6-out" ]; then
+    if [ "$target" = "warp-ipv4-out" ] || [ "$target" = "warp-ipv6-out" ] || [ "$target" = "warp-v6v4-out" ]; then
         jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag and .protocol == "freedom")' "$CONFIG" >/dev/null 2>&1 || outbound_ready=0
     fi
 
@@ -3442,7 +3554,7 @@ route_add() {
       else
         ([to_entries[] | select(.value.outboundTag == "direct" and (.value.domain == null) and (.value.ip == null) and (.value.port == null) and (.value.sourcePort == null) and (.value.protocol == null) and (.value.inboundTag == null) and (.value.source == null)) | .key] | .[0])
       end;
-    (if ($tag == "warp-ipv4-out" or $tag == "warp-ipv6-out") then ensure_warp_ipv4 else . end)
+    (if ($tag == "warp-ipv4-out" or $tag == "warp-ipv6-out" or $tag == "warp-v6v4-out") then ensure_warp_outbounds else . end)
     | (if $new_strategy != "" then .routing.domainStrategy = $new_strategy else . end)
     | .routing.rules |= (
         reduce ($spec | to_entries[]) as $item (. // [];
@@ -3480,6 +3592,10 @@ JQ
 
     if route_apply_jq "$jq_prog" --arg tag "$target" --argjson spec "$spec_json" --arg new_strategy "$ROUTE_NEW_STRATEGY"; then
         echo -e "${GREEN}✅ 已将规则加入 [${target}] (${spec_json}) 并重载 Xray！${PLAIN}"
+        if [ "$target" = "warp-ipv6-out" ] && echo "$spec_json" | jq -e '(.domain // []) | any(startswith("geosite:") and (. != "geosite:openai" and . != "geosite:google-deepmind" and . != "geosite:anthropic" and . != "geosite:google-gemini" and . != "geosite:category-ai-!cn"))' >/dev/null 2>&1; then
+            echo -e "${YELLOW}💡 提示: warp-ipv6-out 为严格纯 IPv6 (ForceIPv6)，遇到无 IPv6 记录的子域名（如 geosite:google 中的 android.clients.google.com）会直接断联。${PLAIN}"
+            echo -e "${YELLOW}   若需“优先 IPv6、无 IPv6 自动回退 IPv4”，推荐改用: xm route add v6v4 <规则>${PLAIN}"
+        fi
         if echo "$spec_json" | jq -e '(.domain | length // 0) > 0' >/dev/null 2>&1; then
             local earlier_geo_idx
             earlier_geo_idx=$(jq -r --arg tag "$target" '
@@ -3502,7 +3618,7 @@ route_combo() {
         target=$(route_prompt_target) || return 0
     else
         target=$(route_normalize_target "$target_raw") || {
-            echo -e "${RED}❌ 不支持的出口标识: ${target_raw} (可选: v4, v6, direct, block)${PLAIN}"
+            echo -e "${RED}❌ 不支持的出口标识: ${target_raw} (可选: v6v4, v6, v4, direct, block)${PLAIN}"
             return 1
         }
     fi
@@ -3540,19 +3656,13 @@ route_combo() {
         fi
 
         if spec_json=$(route_build_spec_json "${tokens[@]}"); then
-            if echo "$spec_json" | jq -e '(keys | length) > 1 and (has("network") or has("port") or has("sourcePort") or has("protocol"))' >/dev/null 2>&1; then
-                echo -e "${RED}❌ xm route add 会将不同类型的条件拆分成多条【或 (OR)】独立规则（例如单独阻断全部 udp 或全部 443 端口），存在误封风险！${PLAIN}" >&2
-                echo -e "${YELLOW}💡 若要设置【同时满足 (AND)】的组合规则，请改用: xm route combo ${target} ${tokens[*]}${PLAIN}" >&2
-                [ "$cli_mode" -eq 1 ] && return 1
-                continue
-            fi
             break
         fi
         [ "$cli_mode" -eq 1 ] && return 1
     done
 
     local outbound_ready=1
-    if [ "$target" = "warp-ipv4-out" ] || [ "$target" = "warp-ipv6-out" ]; then
+    if [ "$target" = "warp-ipv4-out" ] || [ "$target" = "warp-ipv6-out" ] || [ "$target" = "warp-v6v4-out" ]; then
         jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag and .protocol == "freedom")' "$CONFIG" >/dev/null 2>&1 || outbound_ready=0
     fi
 
@@ -3573,7 +3683,7 @@ route_combo() {
     jq_prog=$(
         route_jq_prelude
         cat << 'JQ'
-    (if ($tag == "warp-ipv4-out" or $tag == "warp-ipv6-out") then ensure_warp_ipv4 else . end)
+    (if ($tag == "warp-ipv4-out" or $tag == "warp-ipv6-out" or $tag == "warp-v6v4-out") then ensure_warp_outbounds else . end)
     | (if $new_strategy != "" then .routing.domainStrategy = $new_strategy else . end)
     | .routing.rules |= (
         (. // [])
@@ -3876,6 +3986,9 @@ manage_routes() {
         strategy|dns)
             route_set_strategy "${1:-}"
             ;;
+        dns-sync|sync-dns|fix-dns)
+            route_sync_dns
+            ;;
         "")
             while true; do
                 echo ""
@@ -3884,33 +3997,36 @@ manage_routes() {
                 cur_st=$(jq -r '.routing.domainStrategy // "AsIs"' "$CONFIG" 2>/dev/null || echo "AsIs")
                 echo ""
                 echo -e "${CYAN}分流路由管理 (支持 域名/URL/IP/CIDR/GeoIP/GeoSite/端口/协议/入站/组合):${PLAIN}"
-                echo -e "  ${GREEN}1.${PLAIN} 添加分流规则 -> WARP IPv4 (${CYAN}warp-ipv4-out${PLAIN})"
-                echo -e "  ${GREEN}2.${PLAIN} 添加分流规则 -> WARP IPv6 (${CYAN}warp-ipv6-out${PLAIN})"
-                echo -e "  ${GREEN}3.${PLAIN} 添加分流规则 -> VPS 直连  (${CYAN}direct${PLAIN})"
-                echo -e "  ${GREEN}4.${PLAIN} 添加屏蔽规则 -> 拦截黑洞  (${CYAN}block${PLAIN}，如广告/BT)"
-                echo -e "  ${GREEN}5.${PLAIN} 添加组合条件规则 (多条件 AND，如 net:udp port:443 屏蔽 QUIC)"
-                echo -e "  ${GREEN}6.${PLAIN} 移除分流规则（支持序号/规则内容）"
-                echo -e "  ${GREEN}7.${PLAIN} 切换域名解析策略 (当前: ${YELLOW}${cur_st}${PLAIN})"
-                if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '.outbounds[]? | select(.tag == "warp-ipv4-out")' "$CONFIG" >/dev/null 2>&1; then
-                    echo -e "  ${GREEN}8.${PLAIN} 为旧配置自动补全 warp-ipv4-out 出站 ${GREEN}[已就绪]${PLAIN}"
+                echo -e "  ${GREEN}1.${PLAIN} 添加分流规则 -> WARP IPv6优先/回退IPv4 (${CYAN}warp-v6v4-out${PLAIN}，推荐泛规则/Google)"
+                echo -e "  ${GREEN}2.${PLAIN} 添加分流规则 -> WARP 严格纯 IPv6       (${CYAN}warp-ipv6-out${PLAIN}，推荐 AI 防风控)"
+                echo -e "  ${GREEN}3.${PLAIN} 添加分流规则 -> WARP 严格纯 IPv4       (${CYAN}warp-ipv4-out${PLAIN})"
+                echo -e "  ${GREEN}4.${PLAIN} 添加分流规则 -> VPS 直连               (${CYAN}direct${PLAIN})"
+                echo -e "  ${GREEN}5.${PLAIN} 添加屏蔽规则 -> 拦截黑洞               (${CYAN}block${PLAIN}，如广告/BT)"
+                echo -e "  ${GREEN}6.${PLAIN} 添加组合条件规则 (多条件 AND，如 net:udp port:443 屏蔽 QUIC)"
+                echo -e "  ${GREEN}7.${PLAIN} 移除分流规则（支持序号/规则内容）"
+                echo -e "  ${GREEN}8.${PLAIN} 切换域名解析策略 (当前: ${YELLOW}${cur_st}${PLAIN})"
+                if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && \
+                   jq -e '([.outbounds[]? | select(.tag == "warp-v6v4-out")] | length > 0) and ([.outbounds[]? | select(.tag == "warp-ipv4-out")] | length > 0)' "$CONFIG" >/dev/null 2>&1; then
+                    echo -e "  ${GREEN}9.${PLAIN} 补全 WARP 三出站并按本机网络栈同步 DNS ${GREEN}[三出站已就绪]${PLAIN}"
                 else
-                    echo -e "  ${GREEN}8.${PLAIN} 为旧配置自动补全 warp-ipv4-out 出站 ${YELLOW}[待补全]${PLAIN}"
+                    echo -e "  ${GREEN}9.${PLAIN} 补全 WARP 三出站并按本机网络栈同步 DNS ${YELLOW}[待补全]${PLAIN}"
                 fi
-                echo -e "  ${GREEN}9.${PLAIN} 调整分流规则优先级顺序 (move)"
+                echo -e "  ${GREEN}10.${PLAIN} 调整分流规则优先级顺序 (move)"
                 echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
                 local choice=""
-                read_tty -p "请选择 [0-9]: " choice || return 0
+                read_tty -p "请选择 [0-10]: " choice || return 0
                 choice=$(echo "$choice" | tr -d ' \t\r\n')
                 case "$choice" in
-                    1) route_add "v4" || true ;;
+                    1) route_add "v6v4" || true ;;
                     2) route_add "v6" || true ;;
-                    3) route_add "direct" || true ;;
-                    4) route_add "block" || true ;;
-                    5) route_combo || true ;;
-                    6) route_del || true ;;
-                    7) route_set_strategy || true ;;
-                    8) route_ensure_warp_v4 || true ;;
-                    9) route_move || true ;;
+                    3) route_add "v4" || true ;;
+                    4) route_add "direct" || true ;;
+                    5) route_add "block" || true ;;
+                    6) route_combo || true ;;
+                    7) route_del || true ;;
+                    8) route_set_strategy || true ;;
+                    9) route_ensure_warp_v4 || true ;;
+                    10) route_move || true ;;
                     0|"") return 0 ;;
                     *) echo -e "${RED}无效选项，请重新输入！${PLAIN}" ;;
                 esac
@@ -3918,13 +4034,14 @@ manage_routes() {
             ;;
         *)
             echo "用法:"
-            echo "  xm route list                                     查看出站、解析策略与所有分流规则"
-            echo "  xm route ensure                                   为旧配置补全 warp-ipv4-out 出站"
-            echo "  xm route add <v4|v6|direct|block> <规则...>       添加独立条件 (如: paytr.com 1.2.3.4 geoip:cn port:443)"
-            echo "  xm route combo <v4|v6|direct|block> <条件...>     添加组合条件 AND 规则 (如: block net:udp port:443)"
-            echo "  xm route del [出口] <规则...|rule:序号>           移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
-            echo "  xm route move <原序号> <目标序号>                 调整规则匹配优先级顺序"
-            echo "  xm route strategy <AsIs|IPIfNonMatch|IPOnDemand>  切换 routing.domainStrategy"
+            echo "  xm route list                                          查看出站、解析策略与所有分流规则"
+            echo "  xm route ensure                                        补全 WARP 三出站并按本机网络栈同步 DNS"
+            echo "  xm route dns-sync                                      仅按宿主机 IPv4/IPv6 栈清理/同步 dns.servers"
+            echo "  xm route add <v6v4|v6|v4|direct|block> <规则...>       添加独立条件 (如: geosite:google 1.2.3.4 geoip:cn)"
+            echo "  xm route combo <v6v4|v6|v4|direct|block> <条件...>     添加组合条件 AND 规则 (如: block net:udp port:443)"
+            echo "  xm route del [出口] <规则...|rule:序号>                移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
+            echo "  xm route move <原序号> <目标序号>                      调整规则匹配优先级顺序"
+            echo "  xm route strategy <AsIs|IPIfNonMatch|IPOnDemand>       切换 routing.domainStrategy"
             return 1
             ;;
     esac
@@ -4473,7 +4590,7 @@ warp_show_container_wireguard() {
     echo -e "${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}    WARP 内置 WireGuard 出站状态 (容器/穿透模式)  ${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
-    echo -e "  运行方式 : ${CYAN}Xray 内置 WireGuard (ForceIPv6)${PLAIN} — 未依赖 warp-svc"
+    echo -e "  运行方式 : ${CYAN}Xray 内置 WireGuard (ForceIPv6 / ForceIPv6v4 / ForceIPv4)${PLAIN} — 未依赖 warp-svc"
     if [ -f /etc/xray/warp-tunnel.json ] && command -v jq >/dev/null 2>&1; then
         echo -e "  WARP IPv6: ${CYAN}$(jq -r '.v6 // "未知"' /etc/xray/warp-tunnel.json 2>/dev/null)${PLAIN}"
         echo -e "  Endpoint : ${CYAN}$(jq -r '.endpoint_v4 // .endpoint_v6 // "未知"' /etc/xray/warp-tunnel.json 2>/dev/null)${PLAIN}"
@@ -5517,7 +5634,7 @@ menu() {
         fi
         echo -e " ${GREEN}16.${PLAIN} 更新 xm 管理脚本到最新版 (update-script)"
         echo -e " ${GREEN}17.${PLAIN} SSH 端口修改与仅密钥登录加固 (ssh)"
-        echo -e " ${GREEN}18.${PLAIN} 管理分流路由与 WARP IPv4 出口 (route)"
+        echo -e " ${GREEN}18.${PLAIN} 管理分流路由与 WARP 多出口 (route)"
         if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
             echo -e " ${GREEN}19.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启]${PLAIN}"
         else
