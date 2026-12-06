@@ -16,6 +16,9 @@ XRAY_ASSET_DIR="/usr/local/share/xray"
 XRAY_CONFIG="/etc/xray/config.json"
 TUNNEL_CONF="/etc/xray/tunnel.conf"
 TUNNEL_ENV="/etc/xray/tunnel.env"
+ECH_CONF="/etc/xray/ech.conf"
+ECH_DEFAULT_OUTER_SNI="cloudflare-ech.com"
+ECH_DEFAULT_CF_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
 
 log_info() { echo -e "${CYAN}$*${PLAIN}"; }
 log_ok()   { echo -e "${GREEN}$*${PLAIN}"; }
@@ -258,16 +261,74 @@ ensure_dat() {
 install_cloudflared() {
     detect_arch || return 1
     local cf_bin="/usr/local/bin/cloudflared"
-    local cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH_NAME}"
-    local tmp_cf
+    local asset_name="cloudflared-linux-${CF_ARCH_NAME}"
+    local cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/${asset_name}"
+    local tmp_cf expected="" actual="" sz=0
     tmp_cf=$(mktemp)
     if ! fetch_to_file "$tmp_cf" "$cf_url"; then
         rm -f "$tmp_cf"
         log_err "❌ 下载 cloudflared 失败！"
         return 1
     fi
+
+    if command -v jq >/dev/null 2>&1; then
+        expected=$(curl -fsSL --connect-timeout 8 --max-time 12 "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" 2>/dev/null \
+            | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .digest // empty' 2>/dev/null \
+            | sed 's/^sha256://' | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n' | head -n1 || true)
+    fi
+    if [ -n "$expected" ]; then
+        actual=$(compute_sha256 "$tmp_cf")
+        if [ -n "$actual" ] && [ "$expected" != "$actual" ]; then
+            rm -f "$tmp_cf"
+            log_err "❌ cloudflared SHA256 校验失败 (期望: $expected, 实际: $actual)！"
+            return 1
+        fi
+    else
+        sz=$(wc -c < "$tmp_cf" 2>/dev/null || echo 0)
+        if [ "$sz" -lt 10000000 ]; then
+            rm -f "$tmp_cf"
+            log_err "❌ cloudflared 文件大小异常 (${sz} bytes)！"
+            return 1
+        fi
+    fi
+
+    chmod 755 "$tmp_cf"
+    if ! "$tmp_cf" --version >/dev/null 2>&1; then
+        rm -f "$tmp_cf"
+        log_err "❌ cloudflared 二进制可执行性校验失败！"
+        return 1
+    fi
     install -m 755 "$tmp_cf" "$cf_bin"
     rm -f "$tmp_cf"
+}
+
+load_saved_tunnel_params() {
+    local default_port="${1:-8080}"
+    CF_TOKEN=""
+    CF_DOMAIN=""
+    LOCAL_PORT=""
+
+    if [ -f "$TUNNEL_ENV" ]; then
+        CF_TOKEN=$(grep -E '^TUNNEL_TOKEN=' "$TUNNEL_ENV" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+    fi
+    if [ -z "$CF_TOKEN" ] && [ -f "$TUNNEL_CONF" ]; then
+        CF_TOKEN=$(grep -E '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+    fi
+    if [ -f "$TUNNEL_CONF" ]; then
+        CF_DOMAIN=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" | tr '[:upper:]' '[:lower:]' || true)
+        LOCAL_PORT=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+    fi
+    if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        local cfg_port
+        cfg_port=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-tunnel-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+        [ -n "$cfg_port" ] && LOCAL_PORT="$cfg_port"
+    fi
+    [ -z "$LOCAL_PORT" ] && LOCAL_PORT="$default_port"
+
+    [[ "$CF_TOKEN" =~ ^[A-Za-z0-9+/=_-]+$ ]] || return 1
+    [[ "$CF_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || return 1
+    [[ "$LOCAL_PORT" =~ ^[0-9]+$ ]] && [ "$LOCAL_PORT" -ge 1 ] && [ "$LOCAL_PORT" -le 65535 ] || return 1
+    return 0
 }
 
 prompt_tunnel_params() {
@@ -347,6 +408,7 @@ EnvironmentFile=/etc/xray/tunnel.env
 ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
 Restart=on-failure
 RestartSec=5s
+LimitNOFILE=1000000
 
 [Install]
 WantedBy=multi-user.target
@@ -559,6 +621,164 @@ open_firewall_port() {
     fi
 }
 
+generate_ech_server_keys() {
+    local outer_sni="${1:-$ECH_DEFAULT_OUTER_SNI}"
+    [ -x "$XRAY_BIN" ] || return 1
+    local raw keys
+    raw=$("$XRAY_BIN" tls ech --serverName "$outer_sni" 2>/dev/null || true)
+    keys=$(printf '%s\n' "$raw" | awk '/^ECH server keys:/{f=2;next} f==2 && NF{print; exit}' | tr -d ' \r\n')
+    [ -n "$keys" ] || return 1
+    printf '%s' "$keys"
+}
+
+is_ech_explicitly_disabled() {
+    local kind="$1" key_name="" val=""
+    case "$kind" in
+        direct) key_name="DIRECT_ECH_DISABLED" ;;
+        hy2)    key_name="HY2_ECH_DISABLED" ;;
+        *)      return 1 ;;
+    esac
+    [ -f "$ECH_CONF" ] || return 1
+    val=$(grep -E "^${key_name}=" "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+    [ "$val" = "1" ]
+}
+
+ensure_default_ech_conf() {
+    mkdir -p "$(dirname "$ECH_CONF")"
+    if [ ! -f "$ECH_CONF" ]; then
+        cat > "$ECH_CONF" << EOF
+CF_ECH_ENABLED="1"
+CF_ECH_CONFIG="${ECH_DEFAULT_CF_CONFIG}"
+DIRECT_ECH_DISABLED="0"
+HY2_ECH_DISABLED="0"
+EOF
+        chmod 600 "$ECH_CONF"
+    fi
+}
+
+# 重跑安装脚本生成新配置时，可选迁移旧配置中的高级自定义项（Hysteria2 节点、ECH 密钥、自定义分流规则），
+# 校验失败时自动回退全新基础配置，确保重装既不丢高级设置也绝不破坏可用性。
+merge_preserved_xray_state() {
+    local old_cfg="$1"
+    local new_cfg="$2"
+    local mode="${3:-native}"
+    local h3_port="${4:-0}"
+    local new_cert="${5:-}"
+    local new_key="${6:-}"
+
+    [ -f "$old_cfg" ] && [ -f "$new_cfg" ] && command -v jq >/dev/null 2>&1 || return 0
+    jq -e . "$old_cfg" >/dev/null 2>&1 || return 0
+
+    local has_hy2=0 has_ech=0 has_custom_route=0 has_custom_log=0 def_hy2_ech=""
+    if [ "$mode" = "native" ] && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$old_cfg" >/dev/null 2>&1; then
+        has_hy2=1
+        if ! is_ech_explicitly_disabled hy2 && ! jq -e '(.inbounds // [])[] | select(.tag == "hysteria2-in") | ((.streamSettings.tlsSettings.echServerKeys // "") != "")' "$old_cfg" >/dev/null 2>&1; then
+            def_hy2_ech=$(generate_ech_server_keys || true)
+        fi
+    fi
+    if jq -s -e '
+        .[0] as $old | .[1] as $new
+        | [($old.inbounds // [])[]
+            | select(.tag != "hysteria2-in")
+            | (.streamSettings.tlsSettings.echServerKeys // "") as $ok
+            | select($ok != "")
+            | .tag as $t
+            | ([($new.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.echServerKeys // ""][0] // "") as $nk
+            | select($ok != $nk)
+          ] | length > 0
+    ' "$old_cfg" "$new_cfg" >/dev/null 2>&1; then
+        has_ech=1
+    fi
+    if jq -e '((.log.loglevel // "error") != "error")' "$old_cfg" >/dev/null 2>&1; then
+        has_custom_log=1
+    fi
+    if jq -e '
+        ((.routing.domainStrategy // "AsIs") != "AsIs")
+        or (([(.routing.rules // [])[] | select(
+            ((.outboundTag == "block") and (.ip == ["geoip:private"]) and ((keys - ["type","outboundTag","ip"]) | length == 0))
+            or ((.outboundTag == "warp-ipv6-out") and (.domain == ["geosite:openai","geosite:google-deepmind"]) and ((keys - ["type","outboundTag","domain"]) | length == 0))
+            or ((.outboundTag == "direct") and (.network == "tcp,udp") and ((keys - ["type","outboundTag","network"]) | length == 0))
+            | not
+        )] | length) > 0)
+    ' "$old_cfg" >/dev/null 2>&1; then
+        has_custom_route=1
+    fi
+
+    [ "$has_hy2" -eq 0 ] && [ "$has_ech" -eq 0 ] && [ "$has_custom_route" -eq 0 ] && [ "$has_custom_log" -eq 0 ] && return 0
+
+    local items_desc=() ans="y"
+    [ "$has_hy2" -eq 1 ] && items_desc+=("Hysteria2 节点")
+    [ "$has_ech" -eq 1 ] && items_desc+=("TLS ECH 服务端密钥")
+    [ "$has_custom_route" -eq 1 ] && items_desc+=("自定义分流规则")
+    [ "$has_custom_log" -eq 1 ] && items_desc+=("自定义日志级别")
+    log_info "ℹ️ 检测到现有配置中包含已开启的高级设置: ${items_desc[*]}"
+    if [ "${REINSTALL_MODE:-0}" != "1" ]; then
+        read_tty -p "是否自动迁移并保留上述现有高级配置？[Y/n]: " ans || ans="y"
+        if [[ "$ans" == "n" || "$ans" == "N" ]]; then
+            log_warn "ℹ️ 已按选择使用全新默认分流与节点配置。"
+            return 0
+        fi
+    fi
+
+    local merged_tmp="${new_cfg}.merged.json"
+    if jq -s \
+        --arg mode "$mode" \
+        --argjson h3p "${h3_port:-0}" \
+        --arg ncert "$new_cert" \
+        --arg nkey "$new_key" \
+        --arg def_hy2_ech "$def_hy2_ech" '
+        .[0] as $old | .[1] as $new
+        | ([($new.outbounds // [])[].tag]) as $valid_outs
+        | $new
+        | ($old.log.loglevel // "error") as $old_lvl
+        | .log.loglevel = $old_lvl
+        | (if ($old_lvl == "error" or $old_lvl == "none") then .log.access = "none" else del(.log.access) end)
+        | .inbounds |= map(
+            . as $inb
+            | ([($old.inbounds // [])[] | select(.tag == $inb.tag) | .streamSettings.tlsSettings.echServerKeys // empty][0] // "") as $ek
+            | if ($ek != "") and ((.streamSettings.security // "") == "tls") then
+                .streamSettings.tlsSettings.echServerKeys = $ek
+              else . end
+          )
+        | if $mode == "native" then
+            ([($old.inbounds // [])[] | select(.tag == "hysteria2-in")][0] // null) as $hy2
+            | if ($hy2 != null) and (($hy2.port // 0) != $h3p) then
+                ($hy2
+                  | (if ($ncert != "" and $nkey != "" and ((.streamSettings.tlsSettings.certificates[0].certificateFile // "") == "/etc/xray/cert/cert.crt")) then
+                      .streamSettings.tlsSettings.certificates[0].certificateFile = $ncert
+                      | .streamSettings.tlsSettings.certificates[0].keyFile = $nkey
+                    else . end)
+                  | (if ((.streamSettings.tlsSettings.echServerKeys // "") == "") and ($def_hy2_ech != "") then
+                      .streamSettings.tlsSettings.echServerKeys = $def_hy2_ech
+                    else . end)
+                ) as $hy2_fixed
+                | .inbounds = ((.inbounds | map(select(.tag != "hysteria2-in"))) + [$hy2_fixed])
+              else . end
+          else . end
+        | if ($old.routing? != null) then
+            .routing.domainStrategy = ($old.routing.domainStrategy // "AsIs")
+            | .routing.rules = (
+                [($old.routing.rules // [])[]
+                  | (if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+                  | select(.outboundTag as $ot | ($valid_outs | index($ot)) != null)
+                ]
+              )
+            | if (.routing.domainStrategy == "IPIfNonMatch") and ((.outbounds[0].tag // "") == "direct") then
+                .routing.rules |= map(select((.outboundTag == "direct" and .network == "tcp,udp" and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | not))
+              elif (.routing.domainStrategy == "AsIs") and ((.outbounds[0].tag // "") == "direct") and ([(.routing.rules // [])[] | select(.outboundTag == "direct" and .network == "tcp,udp" and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1))] | length == 0) then
+                .routing.rules += [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
+              else . end
+          else . end
+    ' "$old_cfg" "$new_cfg" > "$merged_tmp" 2>/dev/null && \
+       XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$merged_tmp" >/dev/null 2>&1; then
+        mv -f "$merged_tmp" "$new_cfg"
+        log_ok "✅ 已自动迁移并保留: ${items_desc[*]}"
+    else
+        rm -f "$merged_tmp"
+        log_warn "⚠️ 旧高级配置与当前新参数不兼容，已自动回退使用标准基础配置（原连接不受影响）。"
+    fi
+}
+
 atomic_write_xray_config() {
     local tmp_cfg="$1"
     local target_cfg="$2"
@@ -624,6 +844,19 @@ cleanup_autostart_hooks() {
         ' "$rc" > "$tmp_rc" && cat "$tmp_rc" > "$rc"
         rm -f "$tmp_rc"
     done
+    if command -v crontab >/dev/null 2>&1; then
+        local existing filtered
+        existing=$(crontab -l 2>/dev/null || true)
+        if echo "$existing" | grep -qF "# xray-xhttp-warp-autostart"; then
+            filtered=$(echo "$existing" | grep -vF "# xray-xhttp-warp-autostart" || true)
+            if [ -n "$filtered" ]; then
+                printf '%s\n' "$filtered" | crontab - 2>/dev/null || true
+            else
+                crontab -r 2>/dev/null || true
+            fi
+        fi
+    fi
+    rm -f /etc/xray/container-watchdog.sh
 }
 
 cleanup_xray_dir_preserving_cert() {
@@ -650,6 +883,24 @@ resolve_or_issue_xray_cert() {
 
     local default_cert="/etc/xray/cert/cert.crt"
     local default_key="/etc/xray/cert/private.key"
+
+    if [ "${REINSTALL_MODE:-0}" = "1" ]; then
+        local cfg_cert="" cfg_key=""
+        if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+            cfg_cert=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in" or .tag=="xhttp-h3-in") | .streamSettings.tlsSettings.certificates[0].certificateFile // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+            cfg_key=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in" or .tag=="xhttp-h3-in") | .streamSettings.tlsSettings.certificates[0].keyFile // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+        fi
+        [ -z "$cfg_cert" ] && cfg_cert="$default_cert"
+        [ -z "$cfg_key" ] && cfg_key="$default_key"
+        if [ -f "$cfg_cert" ] && [ -f "$cfg_key" ]; then
+            if ! command -v openssl >/dev/null 2>&1 || openssl x509 -in "$cfg_cert" -noout >/dev/null 2>&1; then
+                export CERT_PATH="$cfg_cert" KEY_PATH="$cfg_key"
+                log_ok "✅ [一键重装] 自动复用现有 TLS 证书: ${CERT_PATH}"
+                return 0
+            fi
+        fi
+    fi
+
     local has_saved_cert=0 choice="" action=""
 
     while true; do

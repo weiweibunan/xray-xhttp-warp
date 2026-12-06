@@ -105,8 +105,8 @@ resolve_domain_ips() {
     DOM_V4=""
     DOM_V6=""
     if command -v dig >/dev/null 2>&1; then
-        DOM_V4=$(dig @1.1.1.1 +time=3 +short A "$domain" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
-        DOM_V6=$(dig @2606:4700:4700::1111 +time=3 +short AAAA "$domain" 2>/dev/null | grep ':' | head -n1 || true)
+        DOM_V4=$( (dig @1.1.1.1 +time=2 +tries=1 +short A "$domain" 2>/dev/null || dig @2606:4700:4700::1111 +time=2 +tries=1 +short A "$domain" 2>/dev/null) | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+        DOM_V6=$( (dig @1.1.1.1 +time=2 +tries=1 +short AAAA "$domain" 2>/dev/null || dig @2606:4700:4700::1111 +time=2 +tries=1 +short AAAA "$domain" 2>/dev/null) | grep ':' | head -n1 || true)
     fi
     if [ -z "$DOM_V4" ] && command -v jq >/dev/null 2>&1; then
         DOM_V4=$( (curl -fsS --connect-timeout 4 --max-time 6 -H 'accept: application/dns-json' "https://1.1.1.1/dns-query?name=${domain}&type=A" 2>/dev/null || \
@@ -186,7 +186,7 @@ install_issued_cert() {
     "$ACME_SH" --install-cert -d "$main_domain" --ecc \
         --fullchain-file "$CERT_FILE" \
         --key-file "$KEY_FILE" \
-        --reloadcmd "/usr/local/bin/xm restart >/dev/null 2>&1 || systemctl restart xray >/dev/null 2>&1 || true"
+        --reloadcmd "/usr/local/bin/xm reload >/dev/null 2>&1 || systemctl restart xray >/dev/null 2>&1 || true"
 
     chmod 644 "$CERT_FILE"
     chmod 600 "$KEY_FILE"

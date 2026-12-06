@@ -42,7 +42,8 @@
               "certificateFile": "/etc/xray/cert/cert.crt",
               "keyFile": "/etc/xray/cert/private.key"
             }
-          ]
+          ],
+          "echServerKeys": "YOUR_ECH_SERVER_KEYS_HERE"
         }
       },
       "sniffing": {
@@ -87,7 +88,8 @@
               "certificateFile": "/etc/xray/cert/cert.crt",
               "keyFile": "/etc/xray/cert/private.key"
             }
-          ]
+          ],
+          "echServerKeys": "YOUR_ECH_SERVER_KEYS_HERE"
         }
       },
       "sniffing": {

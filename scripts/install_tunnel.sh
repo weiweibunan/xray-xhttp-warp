@@ -38,8 +38,18 @@ echo -e "${CYAN}      无需容器开放任何公网端口，本地无需申请 
 echo -e "${CYAN}      同时集成纯用户态 WireGuard WARP 出口，强制 IPv6 解锁 OpenAI / Gemini！${PLAIN}"
 echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
 
-# 1-3. 交互式输入 Token、域名与本地监听端口，以及可选复用 UUID
-prompt_tunnel_params 8080
+# 1-3. 交互式输入或重装自动复用 Token、域名、本地监听端口与 UUID
+SAVED_TUNNEL_PATH=""
+SAVED_WG_EP=""
+if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+    SAVED_TUNNEL_PATH=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-tunnel-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    SAVED_WG_EP=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
+fi
+if [ "${REINSTALL_MODE:-0}" = "1" ] && load_saved_tunnel_params 8080; then
+    log_ok "✅ [一键重装] 自动复用现有隧道配置 (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
+else
+    prompt_tunnel_params 8080
+fi
 resolve_install_uuid "$XRAY_CONFIG"
 UUID="$RESOLVED_UUID"
 
@@ -208,7 +218,7 @@ try_warp_official_api() {
         return 1
     fi
 
-    install_id=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 22)
+    install_id=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 22)
     tos=$(date -u +%Y-%m-%dT%H:%M:%S.000+00:00)
 
     local payload
@@ -279,6 +289,7 @@ if [ "$WARP_READY" = "true" ]; then
     if ! has_ipv4 && has_ipv6; then
         WARP_ENDPOINT="$WARP_EP_V6"
     fi
+    [ -n "$SAVED_WG_EP" ] && WARP_ENDPOINT="$SAVED_WG_EP"
     RESERVED_LINE=""
     [ -n "$WARP_RESERVED_JSON" ] && RESERVED_LINE="\"reserved\": ${WARP_RESERVED_JSON},"
 
@@ -352,7 +363,7 @@ fi
 
 log_ok ">>> [TUNNEL 5/6] 生成并校验隧道入栈 Xray 配置..."
 [ -z "$UUID" ] && UUID=$(generate_uuid)
-PATH_XC="/${UUID}-xc"
+PATH_XC="${SAVED_TUNNEL_PATH:-/${UUID}-xc}"
 
 TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
@@ -439,7 +450,9 @@ cat > "$TMP_CFG" << JSON
 }
 JSON
 
+merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "tunnel" "0" "" ""
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
+ensure_default_ech_conf
 
 # 保存隧道元数据与环境变量密钥文件（600 权限，避免命令行明文泄漏 Token）
 cat > "$TUNNEL_CONF" << EOF
@@ -504,20 +517,36 @@ else
 
     cleanup_autostart_hooks
 
-    AUTORUN_CODE='
-# BEGIN [xray-xhttp-warp]
+    cat > /etc/xray/container-watchdog.sh << 'WATCHDOG'
+#!/bin/sh
 if [ "$(id -u)" -eq 0 ] && [ -f /etc/xray/tunnel.conf ] && [ -r /etc/xray/tunnel.env ]; then
-    if ! ps -eo stat=,comm= 2>/dev/null | awk '\''$1 !~ /^Z/ && $2 == "xray"{f=1} END{exit !f}'\''; then
+    if ! ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "xray"{f=1} END{exit !f}'; then
         XRAY_LOCATION_ASSET=/usr/local/share/xray nohup /usr/local/bin/xray run -c /etc/xray/config.json >/var/log/xray.log 2>&1 &
     fi
-    if ! ps -eo stat=,comm= 2>/dev/null | awk '\''$1 !~ /^Z/ && $2 == "cloudflared"{f=1} END{exit !f}'\''; then
+    if ! ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "cloudflared"{f=1} END{exit !f}'; then
         ( set -a; . /etc/xray/tunnel.env; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
     fi
 fi
+WATCHDOG
+    chmod 700 /etc/xray/container-watchdog.sh
+
+    AUTORUN_CODE='
+# BEGIN [xray-xhttp-warp]
+[ "$(id -u)" -eq 0 ] && [ -x /etc/xray/container-watchdog.sh ] && /etc/xray/container-watchdog.sh
 # END [xray-xhttp-warp]'
 
     echo "$AUTORUN_CODE" >> /root/.bashrc
     [ -f /etc/profile ] && echo "$AUTORUN_CODE" >> /etc/profile
+
+    if command -v crontab >/dev/null 2>&1; then
+        _EXIST_CRON=$(crontab -l 2>/dev/null | grep -vF "# xray-xhttp-warp-autostart" || true)
+        {
+            [ -n "$_EXIST_CRON" ] && printf '%s\n' "$_EXIST_CRON"
+            echo "@reboot /etc/xray/container-watchdog.sh >/dev/null 2>&1 # xray-xhttp-warp-autostart"
+            echo "*/5 * * * * /etc/xray/container-watchdog.sh >/dev/null 2>&1 # xray-xhttp-warp-autostart"
+        } | crontab - 2>/dev/null || true
+        pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1 || cron >/dev/null 2>&1 || crond >/dev/null 2>&1 || true
+    fi
 fi
 
 # 安装 xm 统一管理命令（含 warp 兼容入口）并展示节点信息

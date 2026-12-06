@@ -1,6 +1,6 @@
 # xray-xhttp-warp
 
-> **全官方原生架构**：Cloudflare 官方 WARP（SOCKS5 MASQUE 模式 / 轻量 WireGuard 模式） + Xray 官方最新内核（VLESS-XHTTP 双栈） + WARP 三模式分流（严格 `ForceIPv6` 拯救 ChatGPT / Gemini 脏 IP + `ForceIPv6v4` 兼容泛域名 + `ForceIPv4` 按需指定） + 生产级 Systemd 守护与双 CLI 管理命令。
+> **全官方原生架构**：Cloudflare 官方 WARP（SOCKS5 MASQUE 模式 / 轻量 WireGuard 模式） + Xray 官方最新内核（VLESS-XHTTP 双栈，**全节点默认开启 TLS ECH 加密 SNI**） + WARP 三模式分流（严格 `ForceIPv6` 拯救 ChatGPT / Gemini 脏 IP + `ForceIPv6v4` 兼容泛域名 + `ForceIPv4` 按需指定） + 生产级 Systemd 守护与双 CLI 管理命令。
 > 
 > 🌟 **容器 / NAT 穿透模式**：全面适配 Docker、PRoot、LXC、NAT VPS 等**无 Systemd、无公网入站端口**环境，基于 Cloudflare 官方 Tunnel 隧道实现纯内网回源，仅部署极速优选节点，免证书、免开公网端口！
 
@@ -71,13 +71,13 @@ flowchart TD
 1. **纯官方组件与无 GUI 白名单精简部署**：
    - 原生模式 100% 使用 Cloudflare 官方 `cloudflare-warp` 与官方 `XTLS/Xray-core`；安装与升级 WARP 时按**核心依赖白名单**过滤，自动剥离桌面托盘 (`warp-taskbar`) 与所有非必需 GUI 图形依赖，并在安装后校验守护进程动态库 (`ldd`) 完整性，避免污染无头服务器并保持 `apt` 依赖健康。
    - 隧道模式在 Debian/Ubuntu Systemd 环境优先使用官方无 GUI `cloudflare-warp` 获取凭据；在精简容器/无 D-Bus 环境下自动改用 `xray wg` + Cloudflare 官方注册接口获取真实独立凭据。
-2. **多模式智能适配与集成证书申请**：
-   - **原生 VPS 模式**：双栈监听 (443/8443)，具备 CDN 优选、TCP 直连与 H3/QUIC 三种节点；并**可选附加开启 Cloudflare Tunnel 隧道入栈**（新增第 4 个隧道优选节点，`cloudflared -> 127.0.0.1` 免证书内网回源，支持随时通过 `xm tunnel` 动态开关）。**内置集成官方 `acmesh-official/acme.sh`**：支持 80 端口域名证书、Cloudflare/DNSPod/阿里云 DNS API（单域名与泛域名，无需开 80 端口、可全程保留 CF 小黄云）、以及 IP 短期证书，并配置自动续期重载 Xray；安装时若检测到 `/etc/xray/cert/` 已有证书，可自主选择**使用已有证书（默认）**或**重新申请新证书**，卸载时默认保留证书与 `acme.sh` 续期配置（可选一并卸载）。
-   - **容器/NAT 穿透模式**：专为无开放端口、无 Systemd 的容器/轻量沙箱（如 Altare、Docker、PRoot）量身定制，通过 `EnvironmentFile` 安全传递 Tunnel Token，免证书、免开公网端口。
+2. **多模式智能适配、无损重装迁移与集成证书申请**：
+   - **原生 VPS 模式**：双栈监听 (443/8443)，具备 CDN 优选、TCP 直连与 H3/QUIC 三种节点；并**可选附加开启 Cloudflare Tunnel 隧道入栈**（新增第 4 个隧道优选节点，`cloudflared -> 127.0.0.1` 免证书内网回源，支持随时通过 `xm tunnel` 动态开关）。**支持 `xm reinstall` 一键保持当前全部参数无损重装升级**（自动保留模式、UUID、端口、路径、证书、隧道、WARP、Hysteria2、TLS ECH 与自定义分流规则）。**内置集成官方 `acmesh-official/acme.sh`**：支持 80 端口域名证书、Cloudflare/DNSPod/阿里云 DNS API（单域名与泛域名，无需开 80 端口、可全程保留 CF 小黄云）、以及 IP 短期证书，续期仅无损重载 Xray（不中断 CF 隧道）；安装时默认复用已有证书，卸载时默认保留证书与 `acme.sh` 续期配置（可选一并卸载）。
+   - **容器/NAT 穿透模式**：专为无开放端口、无 Systemd 的容器/轻量沙箱（如 Altare、Docker、PRoot）量身定制，通过 `EnvironmentFile` 安全传递 Tunnel Token，免证书、免开公网端口，并在无 Systemd 容器内自动配置 Shell + Crontab 双重进程保活守护。
 3. **WARP 三模式精细分流、动态协议栈 DNS 与安全隔离**：
    - 解决痛点：WARP 的 IPv4 段易触发 OpenAI / Gemini 风控，而 WARP 的 **IPv6 段信誉极佳**；同时部分泛分流集合（如 `geosite:google` 中的 `android.clients.google.com`）包含无 AAAA 记录的纯 IPv4 子域。
    - 原生与隧道模式均内置三个 WARP 出口：`warp-ipv6-out`（严格 `ForceIPv6`，默认用于 OpenAI / Gemini，禁止 AI 流量回落 IPv4）、`warp-v6v4-out`（`ForceIPv6v4`，IPv6 优先且无 AAAA 时自动回退 WARP IPv4，推荐用于 Google / 泛分流规则）、`warp-ipv4-out`（严格 `ForceIPv4`）；同时默认启用 `geoip:private -> block` 防止本机/内网探测。
-   - **宿主机协议栈自适应 DNS**：安装与 `xm route ensure` / `xm route dns-sync` 会自动探测 VPS 是否具备 IPv4 / IPv6 出口，仅写入可达协议栈的 DoH 上游（同时保持 `queryStrategy: "UseIP"` 正常解析 AAAA 记录），杜绝纯 IPv4 机器报 IPv6 DoH `network is unreachable`。
+   - **宿主机协议栈自适应 DNS**：安装与 `xm reinstall` 会自动探测 VPS 是否具备 IPv4 / IPv6 出口，仅写入可达协议栈的 DoH 上游（同时保持 `queryStrategy: "UseIP"` 正常解析 AAAA 记录），杜绝纯 IPv4 机器报 IPv6 DoH `network is unreachable`。
 4. **全生态双 CLI 管理工具**：
    - 输入 `xm`：查看节点链接、启停服务、切换日志级别、更换 UUID、安全更新内核与 SHA256 校验规则库。
    - 输入 `warp`：管理 WARP 注册、启停、IPv4/IPv6 双栈出口测速、日志与升级。
@@ -106,6 +106,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
   ```
   > 安装过程会询问是否额外开启 **Cloudflare Tunnel 附加隧道**（默认否 `[y/N]`，也可用 `xm tunnel` 随时开启/关闭）。支持通过环境变量指定已有证书：`CERT_PATH=/path/to/fullchain.pem KEY_PATH=/path/to/privkey.pem`。
 
+* **一键保持当前参数重装升级（推荐旧环境升级配置结构）**：
+  ```bash
+  bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/install.sh) reinstall
+  ```
+  > 已安装 `xm` 的机器也可直接执行 `xm reinstall -y`。全程免交互保留现有运行模式、UUID、自定义端口与路径、SSL 证书、CF 隧道、WARP 参数、Hysteria2、TLS ECH 与自定义路由，按最新脚本与模板重建配置。
+
 ---
 
 ## 快捷管理命令
@@ -116,25 +122,28 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `xm` | 打开交互式管理控制台菜单（含第 15 项 WARP 管理、第 16 项一键更新脚本） |
-| `xm info` | 查看节点配置与一键 `vless://` 分享链接 |
-| `xm restart` | 安全测试配置并重启服务 |
+| `xm` | 打开交互式管理控制台菜单（含第 15 项 WARP 管理、第 16 项更新管理脚本、第 17 项保持参数一键重装） |
+| `xm info` | 查看节点配置与一键 `vless://` / `hysteria2://` 分享链接 |
+| `xm sub [base64\|raw]` | 一键导出当前全部活跃节点的合并 Base64 订阅串（客户端粘贴一次即可导入全部节点） |
+| `xm restart` / `xm reload` | 安全校验配置并重启全部服务（`xm reload` 仅无损重载 Xray，不中断 Cloudflare Tunnel） |
 | `xm status` | 查看 Xray 及隧道运行状态 |
 | `xm log` | 实时查看日志（默认 `loglevel` 为 `error` 仅记录错误，需看连接明细请先调为 `info`） |
 | `xm loglevel <级别>` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
 | `xm uuid [UUID]` | 更换或自定义指定用户 UUID（无参数时支持回车随机新建或输入旧 UUID 复用） |
 | `xm tunnel` | （原生 VPS 模式）可选开启、更新、查看或关闭附加 Cloudflare Tunnel 隧道 |
 | `xm hy2` | （原生 VPS 模式）可选开启、更新、查看或关闭 Hysteria2 协议节点（默认 `18443/udp`，支持自定义端口 / Salamander 混淆 / Brutal 带宽） |
-| `xm ech` | TLS ECH (加密 SNI) 三开关独立管理：直连 `xm ech direct on\|off`、Hy2 单独 `xm ech hy2 on\|off`、优选订阅 `xm ech cdn on\|off`，支持 `rotate` 轮换与 `test` 沙箱自检；开启后 `xm info` 自动附带 `&ech=` |
+| `xm ech` | TLS ECH (加密 SNI) 三开关独立管理（**默认全开**，订阅自动附带 `&ech=`；可随时按需控制直连 `xm ech direct on\|off`、Hy2 `xm ech hy2 on\|off`、优选 `xm ech cdn on\|off`，支持 `rotate` 轮换与 `test` 沙箱自检） |
 | `xm token` | 更新 Cloudflare Tunnel Token 密钥与域名（纯隧道模式 / 已开启附加隧道时） |
 | `xm cert` | 证书管理（`xm cert status` 查看、`xm cert issue` 申请/更换并应用、`xm cert renew` 强制续期） |
 | `xm bbr` | 一键开启/检查系统 TCP BBR 拥塞控制加速 |
 | `xm ssh [端口]` | 修改 SSH 端口（默认 `38291`）、放行本机防火墙并开启仅密钥登录（无公钥时支持自动生成 Ed25519 密钥对或粘贴公钥） |
-| `xm route` | 管理 Xray 多模式分流与 WARP 三出口（`v6v4` IPv6优先回退IPv4 / `v6` 严格纯IPv6 / `v4` 纯IPv4 / `direct` / `block`，支持 `ensure` 补全与 `dns-sync` 同步本机栈 DNS、组合规则 `combo`、优先级 `move` 及解析策略） |
-| `xm update-core` | 比对版本并校验 SHA256 升级 Xray 官方最新核心 |
+| `xm route` | 管理 Xray 多模式分流与 WARP 三出口（`v6v4` IPv6优先回退IPv4 / `v6` 严格纯IPv6 / `v4` 纯IPv4 / `direct` / `block`，支持组合规则 `combo`、优先级 `move` 及解析策略） |
+| `xm update-core` | 比对版本并校验 SHA256 升级 Xray 官方最新核心（已安装 `cloudflared` 时同步检查升级） |
+| `xm update-cloudflared` | 单独比对版本并校验官方 SHA256 升级 `cloudflared` 隧道客户端 |
 | `xm update-geo` | 从 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 校验 SHA256 增量升级 `geosite.dat` / `geoip.dat` |
 | `xm geo-cron` | 设置/查看/关闭规则库定时自动更新（`daily` / `weekly` / `days <N>` / `off`） |
 | `xm update-script` | 从 GitHub 在线更新 `xm`（含 `warp` 兼容入口）管理脚本自身，不影响运行中配置 |
+| `xm reinstall [-y]` | 拉取最新全套脚本，保持当前 UUID、端口、证书、隧道、WARP、Hy2、ECH 与自定义路由参数不变，一键重建同步最新配置结构 |
 | `xm test` | 校验 `/etc/xray/config.json` 语法正确性 |
 | `xm uninstall` | 彻底卸载服务与清理配置 |
 
@@ -144,10 +153,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | :--- | :--- |
 | `xm warp` | 打开交互式 WARP 管理菜单（兼容命令 `warp` 打印 CLI 用法） |
 | `xm warp status` | 查看当前连接状态与接入点（兼容 `warp status`） |
-| `xm warp test [端口]` | 测试本地 SOCKS5 代理的 IPv4 与 IPv6 双栈 WARP 出口状态（兼容 `warp test`） |
-| `xm warp restart` | 重启官方 WARP 隧道连接（兼容 `warp restart`） |
-| `xm warp port <端口>` | 修改 WARP SOCKS5 监听端口并同步更新 `/etc/xray/config.json` |
-| `xm warp register` | 重新向 Cloudflare 注册客户端 |
+| `xm warp test [端口]` | 测试双栈 WARP 出口状态（原生测 SOCKS5，容器模式自动启动轻量沙箱实测内置 WireGuard） |
+| `xm warp endpoint [地址]` | （容器/穿透模式）一键切换内置 WireGuard WARP Endpoint 端口（如 `500`/`1701`/`4500` 绕过 UDP 2408 封锁） |
+| `xm warp restart` | 重启官方 WARP 隧道连接或重载内置 WireGuard（兼容 `warp restart`） |
+| `xm warp port <端口>` | （原生模式）修改 WARP SOCKS5 监听端口并同步更新 `/etc/xray/config.json` |
+| `xm warp register` | 重新向 Cloudflare 注册客户端或刷新容器内置 WireGuard 凭据 |
 | `xm warp logs [行数]` | 查看 WARP 官方后台日志 |
 | `xm warp update` | 以无 GUI 白名单精简方式升级官方 `cloudflare-warp` 客户端包（兼容 `warp update`） |
 

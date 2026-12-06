@@ -49,8 +49,26 @@ fi
 if ! command -v warp-cli >/dev/null 2>&1 || ! systemctl is-active --quiet warp-svc 2>/dev/null; then
     log_warn "⚠️ 未检测到运行中的 WARP SOCKS5 服务 (127.0.0.1:${SOCKS_PORT})，OpenAI/Gemini 分流需先运行 install.sh warp 安装并启动 WARP。"
 fi
-PORT_H3=8443
-PORT_XC=443
+PORT_H3=""
+PORT_XC=""
+SAVED_PATH_H3=""
+SAVED_PATH_XC=""
+SAVED_PATH_XT=""
+SAVED_ECH_H3=""
+SAVED_ECH_XC=""
+HAS_SAVED_XT="0"
+if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+    PORT_H3=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-h3-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    PORT_XC=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    SAVED_PATH_H3=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-h3-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    SAVED_PATH_XC=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    SAVED_PATH_XT=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-tunnel-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    SAVED_ECH_H3=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-h3-in") | .streamSettings.tlsSettings.echServerKeys // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    SAVED_ECH_XC=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .streamSettings.tlsSettings.echServerKeys // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    [ -n "$SAVED_PATH_XT" ] && HAS_SAVED_XT="1"
+fi
+[ -z "$PORT_H3" ] && PORT_H3=8443
+[ -z "$PORT_XC" ] && PORT_XC=443
 
 resolve_free_port tcp "$PORT_XC" "TCP" "如 2053/2083/2096" || exit 1
 PORT_XC="$RESOLVED_PORT"
@@ -67,17 +85,32 @@ OPT_CF_TUNNEL=false
 PREV_CF_ENABLED=""
 [ -f "$TUNNEL_CONF" ] && PREV_CF_ENABLED=$(grep -E '^CF_TUNNEL_ENABLED=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
 
-echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
-if [ "$PREV_CF_ENABLED" = "1" ]; then
-    read_tty -p "检测到此前已额外开启 Cloudflare Tunnel 隧道节点，是否继续保留/更新？[Y/n]: " cf_choice || cf_choice="y"
-    [[ "$cf_choice" != "n" && "$cf_choice" != "N" ]] && OPT_CF_TUNNEL=true
+if [ "${REINSTALL_MODE:-0}" = "1" ]; then
+    if [ "$PREV_CF_ENABLED" = "1" ] || [ "$HAS_SAVED_XT" = "1" ]; then
+        if load_saved_tunnel_params 8080; then
+            OPT_CF_TUNNEL=true
+            log_ok "✅ [一键重装] 自动保留附加 Cloudflare Tunnel (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
+        else
+            log_warn "⚠️ 检测到附加隧道标记但缺少有效 Token/域名，请补充输入："
+            OPT_CF_TUNNEL=true
+            prompt_tunnel_params 8080
+        fi
+    fi
 else
-    read_tty -p "是否在原有节点(CDN优选/TCP/H3)基础上，额外新增 Cloudflare Tunnel 隧道节点？(可选) [y/N]: " cf_choice || cf_choice="n"
-    [[ "$cf_choice" == "y" || "$cf_choice" == "Y" ]] && OPT_CF_TUNNEL=true
+    echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
+    if [ "$PREV_CF_ENABLED" = "1" ]; then
+        read_tty -p "检测到此前已额外开启 Cloudflare Tunnel 隧道节点，是否继续保留/更新？[Y/n]: " cf_choice || cf_choice="y"
+        [[ "$cf_choice" != "n" && "$cf_choice" != "N" ]] && OPT_CF_TUNNEL=true
+    else
+        read_tty -p "是否在原有节点(CDN优选/TCP/H3)基础上，额外新增 Cloudflare Tunnel 隧道节点？(可选) [y/N]: " cf_choice || cf_choice="n"
+        [[ "$cf_choice" == "y" || "$cf_choice" == "Y" ]] && OPT_CF_TUNNEL=true
+    fi
+    if [ "$OPT_CF_TUNNEL" = "true" ]; then
+        prompt_tunnel_params 8080
+    fi
 fi
 
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
-    prompt_tunnel_params 8080
     while true; do
         if [[ ! "$LOCAL_PORT" =~ ^[0-9]+$ ]] || [ "$LOCAL_PORT" -lt 1 ] || [ "$LOCAL_PORT" -gt 65535 ]; then
             log_warn "⚠️ 隧道本地端口无效 (${LOCAL_PORT})，必须是 1-65535 之间的数字！"
@@ -89,7 +122,7 @@ if [ "$OPT_CF_TUNNEL" = "true" ]; then
         read_tty -p "请输入空闲本地监听端口 [如 8080/18080]: " LOCAL_PORT
         LOCAL_PORT=$(echo "$LOCAL_PORT" | tr -d ' \r\n')
     done
-    log_info ">>> 下载并安装 Cloudflare 官方 cloudflared 客户端..."
+    log_info ">>> 下载并校验安装 Cloudflare 官方 cloudflared 客户端..."
     install_cloudflared
 fi
 
@@ -104,9 +137,28 @@ ensure_dat
 
 [ -z "$UUID" ] && UUID=$(generate_uuid)
 
-PATH_H3="/${UUID}-xu"
-PATH_XC="/${UUID}-xc"
-PATH_XT="/${UUID}-xt"
+PATH_H3="${SAVED_PATH_H3:-/${UUID}-xu}"
+PATH_XC="${SAVED_PATH_XC:-/${UUID}-xc}"
+PATH_XT="${SAVED_PATH_XT:-/${UUID}-xt}"
+
+ECH_H3_JSON=""
+ECH_XC_JSON=""
+if ! is_ech_explicitly_disabled direct; then
+    ECH_KEYS_H3="${SAVED_ECH_H3:-}"
+    ECH_KEYS_XC="${SAVED_ECH_XC:-}"
+    if [ -z "$ECH_KEYS_H3" ] && [ -z "$ECH_KEYS_XC" ]; then
+        GEN_ECH_KEYS=$(generate_ech_server_keys || true)
+        ECH_KEYS_H3="$GEN_ECH_KEYS"
+        ECH_KEYS_XC="$GEN_ECH_KEYS"
+    else
+        ECH_KEYS_H3="${ECH_KEYS_H3:-$ECH_KEYS_XC}"
+        ECH_KEYS_XC="${ECH_KEYS_XC:-$ECH_KEYS_H3}"
+    fi
+    [ -n "$ECH_KEYS_H3" ] && ECH_H3_JSON=",
+          \"echServerKeys\": \"${ECH_KEYS_H3}\""
+    [ -n "$ECH_KEYS_XC" ] && ECH_XC_JSON=",
+          \"echServerKeys\": \"${ECH_KEYS_XC}\""
+fi
 
 TUNNEL_INBOUND_JSON=""
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
@@ -195,7 +247,7 @@ cat > "$TMP_CFG" << JSON
               "certificateFile": "${CERT}",
               "keyFile": "${KEY}"
             }
-          ]
+          ]${ECH_H3_JSON}
         }
       },
       "sniffing": {
@@ -240,7 +292,7 @@ cat > "$TMP_CFG" << JSON
               "certificateFile": "${CERT}",
               "keyFile": "${KEY}"
             }
-          ]
+          ]${ECH_XC_JSON}
         }
       },
       "sniffing": {
@@ -330,7 +382,9 @@ cat > "$TMP_CFG" << JSON
 }
 JSON
 
+merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "native" "$PORT_H3" "$CERT" "$KEY"
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
+ensure_default_ech_conf
 
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
     cat > "$TUNNEL_CONF" << EOF
@@ -397,6 +451,10 @@ fi
 # 放行端口 (兼容 ufw / firewalld / iptables)
 open_firewall_port tcp "$PORT_XC"
 open_firewall_port udp "$PORT_H3"
+if command -v jq >/dev/null 2>&1; then
+    _PRESERVED_HY2_PORT=$(jq -r '(.inbounds // [])[] | select(.tag=="hysteria2-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    [ -n "$_PRESERVED_HY2_PORT" ] && open_firewall_port udp "$_PRESERVED_HY2_PORT"
+fi
 
 # 安装 xm 统一管理命令并建立全局软链接（含 warp 兼容入口）
 install_unified_xm_ctl "$SCRIPT_DIR"

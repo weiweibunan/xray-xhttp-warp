@@ -49,7 +49,7 @@ setup_cloudflare_warp_repo
 log_ok ">>> [WARP 3/5] 安装官方 cloudflare-warp 无 GUI 精简客户端..."
 install_cloudflare_warp_headless
 
-log_ok ">>> [WARP 4/5] 启动官方服务并配置 SOCKS5 模式 (MASQUE / 40000 端口)..."
+log_ok ">>> [WARP 4/5] 启动官方服务并配置 SOCKS5 模式 (MASQUE)..."
 systemctl enable --now warp-svc
 
 # 轮询等待 warp-svc IPC 就绪（最多 15 秒）
@@ -65,6 +65,12 @@ if [ "$WARP_READY" != "true" ]; then
     log_warn "⚠️ 等待 warp-svc 响应超时，将继续尝试注册与配置..."
 fi
 
+SOCKS_PORT=$(warp-cli --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+if [ -z "$SOCKS_PORT" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
+    SOCKS_PORT=$(jq -r '.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+fi
+[ -z "$SOCKS_PORT" ] && SOCKS_PORT=40000
+
 # 注册 WARP（若已注册则跳过）
 warp-cli --accept-tos registration show >/dev/null 2>&1 || warp-cli --accept-tos registration new
 
@@ -75,9 +81,9 @@ if ! warp-cli --accept-tos tunnel protocol set MASQUE 2>/dev/null; then
     log_warn "⚠️ 设置 MASQUE 协议失败，将使用客户端默认隧道协议。"
 fi
 
-# 设置为 SOCKS5 代理模式并固定 40000 端口
+# 设置为 SOCKS5 代理模式并保持/设置端口
 warp-cli --accept-tos mode proxy
-warp-cli --accept-tos proxy port 40000
+warp-cli --accept-tos proxy port "${SOCKS_PORT}"
 warp-cli --accept-tos connect
 
 # 创建开机自动连接服务
@@ -106,15 +112,15 @@ systemctl restart warp-proxy-autoconnect.service
 # 安装统一管理命令 xm（含 warp 兼容软链接）
 install_unified_xm_ctl "$SCRIPT_DIR"
 
-log_ok ">>> [WARP 5/5] 验证 SOCKS5 (127.0.0.1:40000) 连通性..."
+log_ok ">>> [WARP 5/5] 验证 SOCKS5 (127.0.0.1:${SOCKS_PORT}) 连通性..."
 WARP_V4_OK=false
 WARP_V6_OK=false
 for _try in 1 2 3; do
     sleep 2
-    if [ "$WARP_V4_OK" != "true" ] && curl -fsS -x "socks5h://127.0.0.1:40000" --max-time 8 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -q "warp=on"; then
+    if [ "$WARP_V4_OK" != "true" ] && curl -fsS -x "socks5h://127.0.0.1:${SOCKS_PORT}" --max-time 8 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | grep -q "warp=on"; then
         WARP_V4_OK=true
     fi
-    if [ "$WARP_V6_OK" != "true" ] && curl -fsS -x "socks5h://127.0.0.1:40000" --max-time 8 "https://[2606:4700:4700::1111]/cdn-cgi/trace" 2>/dev/null | grep -q "warp=on"; then
+    if [ "$WARP_V6_OK" != "true" ] && curl -fsS -x "socks5h://127.0.0.1:${SOCKS_PORT}" --max-time 8 "https://[2606:4700:4700::1111]/cdn-cgi/trace" 2>/dev/null | grep -q "warp=on"; then
         WARP_V6_OK=true
     fi
     if [ "$WARP_V4_OK" = "true" ] && [ "$WARP_V6_OK" = "true" ]; then
@@ -125,7 +131,7 @@ done
 if [ "$WARP_V6_OK" = "true" ] || [ "$WARP_V4_OK" = "true" ]; then
     echo -e "${GREEN}==================================================${PLAIN}"
     echo -e "${GREEN}🎉 Cloudflare 官方 WARP SOCKS5 部署成功！${PLAIN}"
-    echo -e "监听地址 : 127.0.0.1:40000"
+    echo -e "监听地址 : 127.0.0.1:${SOCKS_PORT}"
     echo -e "隧道协议 : ${PROTO_ACTUAL}"
     echo -e "IPv4出口 : $([ "$WARP_V4_OK" = "true" ] && echo "${GREEN}正常 (warp=on)${PLAIN}" || echo "${YELLOW}暂未通${PLAIN}")"
     echo -e "IPv6出口 : $([ "$WARP_V6_OK" = "true" ] && echo "${GREEN}正常 (warp=on)${PLAIN}" || echo "${YELLOW}暂未通${PLAIN}")"

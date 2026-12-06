@@ -22,6 +22,7 @@ CONFIG="/etc/xray/config.json"
 TUNNEL_CONF="/etc/xray/tunnel.conf"
 TUNNEL_ENV="/etc/xray/tunnel.env"
 ECH_CONF="/etc/xray/ech.conf"
+WARP_CACHE_FILE="/etc/xray/warp-tunnel.json"
 ECH_DEFAULT_OUTER_SNI="cloudflare-ech.com"
 ECH_DEFAULT_CF_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
 CDN_HOST="www.shopify.com"
@@ -34,11 +35,13 @@ GEO_CRON_TAG="# xray-xhttp-warp-geo-update"
 _NEEDS_ROOT=1
 if [ "$_CALLER_NAME" = "warp" ]; then
     case "${1:-}" in
-        ""|help|-h|--help|status|info|test|logs) _NEEDS_ROOT=0 ;;
+        help|-h|--help) _NEEDS_ROOT=0 ;;
+        ""|status|info|test|logs) command -v warp-cli >/dev/null 2>&1 && _NEEDS_ROOT=0 ;;
     esac
 elif [ "${1:-}" = "warp" ]; then
     case "${2:-}" in
-        help|-h|--help|status|info|test|logs) _NEEDS_ROOT=0 ;;
+        help|-h|--help) _NEEDS_ROOT=0 ;;
+        status|info|test|logs) command -v warp-cli >/dev/null 2>&1 && _NEEDS_ROOT=0 ;;
     esac
 fi
 
@@ -134,16 +137,24 @@ is_tunnel_active() {
 load_tunnel_meta
 
 load_ech_meta() {
-    CF_ECH_ENABLED="0"
+    CF_ECH_ENABLED="1"
     CF_ECH_CONFIG="$ECH_DEFAULT_CF_CONFIG"
+    DIRECT_ECH_DISABLED="0"
+    HY2_ECH_DISABLED="0"
     if [ -f "$ECH_CONF" ]; then
-        local en cfg
+        local en cfg d_dis h_dis
         en=$(grep -E '^CF_ECH_ENABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
         cfg=$(grep -E '^CF_ECH_CONFIG=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
+        d_dis=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
+        h_dis=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
         [ -n "$en" ] && CF_ECH_ENABLED="$en"
         [ -n "$cfg" ] && CF_ECH_CONFIG="$cfg"
+        [ -n "$d_dis" ] && DIRECT_ECH_DISABLED="$d_dis"
+        [ -n "$h_dis" ] && HY2_ECH_DISABLED="$h_dis"
     fi
-    [ "$CF_ECH_ENABLED" = "1" ] || CF_ECH_ENABLED="0"
+    [ "$CF_ECH_ENABLED" = "0" ] || CF_ECH_ENABLED="1"
+    [ "$DIRECT_ECH_DISABLED" = "1" ] || DIRECT_ECH_DISABLED="0"
+    [ "$HY2_ECH_DISABLED" = "1" ] || HY2_ECH_DISABLED="0"
     [ -z "$CF_ECH_CONFIG" ] && CF_ECH_CONFIG="$ECH_DEFAULT_CF_CONFIG"
 }
 
@@ -152,8 +163,10 @@ save_ech_meta() {
     local tmp_ech
     tmp_ech=$(mktemp "$(dirname "$ECH_CONF")/.ech.XXXXXX.conf")
     {
-        printf 'CF_ECH_ENABLED="%s"\n' "${CF_ECH_ENABLED:-0}"
+        printf 'CF_ECH_ENABLED="%s"\n' "${CF_ECH_ENABLED:-1}"
         printf 'CF_ECH_CONFIG="%s"\n' "${CF_ECH_CONFIG:-$ECH_DEFAULT_CF_CONFIG}"
+        printf 'DIRECT_ECH_DISABLED="%s"\n' "${DIRECT_ECH_DISABLED:-0}"
+        printf 'HY2_ECH_DISABLED="%s"\n' "${HY2_ECH_DISABLED:-0}"
     } > "$tmp_ech"
     chmod 600 "$tmp_ech"
     mv -f "$tmp_ech" "$ECH_CONF"
@@ -211,16 +224,40 @@ get_inbound_field() {
     fi
 }
 
+_CACHED_PUBLIC_IP=""
 fetch_public_ip() {
-    local ip
-    ip=$(curl -fsS4 --connect-timeout 3 --max-time 5 https://icanhazip.com 2>/dev/null || \
-         curl -fsS4 --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true)
+    if [ -n "$_CACHED_PUBLIC_IP" ]; then
+        echo "$_CACHED_PUBLIC_IP"
+        return 0
+    fi
+    local cache_file="${TMPDIR:-/tmp}/.xm-pubip-${EUID:-0}" now=0 mtime=0 ip=""
+    if [ -s "$cache_file" ]; then
+        now=$(date +%s 2>/dev/null || echo 0)
+        mtime=$(date -r "$cache_file" +%s 2>/dev/null || stat -c %Y "$cache_file" 2>/dev/null || echo 0)
+        if [ "$now" -gt 0 ] && [ "$mtime" -gt 0 ] && [ $((now - mtime)) -ge 0 ] && [ $((now - mtime)) -lt 120 ]; then
+            ip=$(head -n1 "$cache_file" 2>/dev/null | tr -d ' \r\n')
+            if [ -n "$ip" ]; then
+                _CACHED_PUBLIC_IP="$ip"
+                echo "$ip"
+                return 0
+            fi
+        fi
+    fi
+    if ! command -v ip >/dev/null 2>&1 || ip -4 route show default 2>/dev/null | grep -q .; then
+        ip=$(curl -fsS4 --connect-timeout 3 --max-time 5 https://icanhazip.com 2>/dev/null || \
+             curl -fsS4 --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null || true)
+    fi
     if [ -z "$ip" ]; then
         ip=$(curl -fsS6 --connect-timeout 3 --max-time 5 https://icanhazip.com 2>/dev/null || \
              curl -fsS6 --connect-timeout 3 --max-time 5 https://api64.ipify.org 2>/dev/null || true)
     fi
     ip=$(echo "$ip" | tr -d ' \r\n')
-    [ -z "$ip" ] && ip="127.0.0.1"
+    if [ -n "$ip" ]; then
+        ( umask 077 && printf '%s\n' "$ip" > "$cache_file" ) 2>/dev/null || true
+    else
+        ip="127.0.0.1"
+    fi
+    _CACHED_PUBLIC_IP="$ip"
     echo "$ip"
 }
 
@@ -433,6 +470,124 @@ show_info() {
         echo -e "${YELLOW}${hy2_uri}${PLAIN}"
     fi
     echo -e "${BLUE}==================================================${PLAIN}"
+    echo -e "💡 一键导入全部节点: 执行 ${GREEN}xm sub${PLAIN} 获取合并 Base64 订阅串（粘贴一次导入全部节点）"
+}
+
+collect_share_uris() {
+    [ -f "$CONFIG" ] || return 1
+    load_tunnel_meta
+    load_ech_meta
+
+    local uuid cf_ech_qs=""
+    uuid=$(get_inbound_field "" "uuid")
+    [ -n "$uuid" ] || return 1
+    if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
+        cf_ech_qs="&ech=$(ech_uri_encode "$CF_ECH_CONFIG")"
+    fi
+
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        local path_xc domain
+        path_xc=$(get_inbound_field "xhttp-tunnel-in" "path")
+        [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
+        if [ -n "$CF_TUNNEL_DOMAIN" ]; then
+            domain="$CF_TUNNEL_DOMAIN"
+        else
+            domain=$(fetch_public_ip)
+        fi
+        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${domain}&host=${domain}&type=xhttp&path=${path_xc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
+        return 0
+    fi
+
+    local cert_file ip sni node_addr path_h3 path_xc port_h3 port_xc path_xt
+    cert_file=$(get_inbound_field "xhttp-cdn-443-in" "cert")
+    [ -z "$cert_file" ] && [ -f "/etc/xray/cert/cert.crt" ] && cert_file="/etc/xray/cert/cert.crt"
+    ip=$(fetch_public_ip)
+    sni=$(extract_sni_from_cert "$cert_file")
+    if [ -z "$sni" ]; then
+        sni="$ip"
+        node_addr=$(format_host_for_url "$ip")
+    elif [[ "$sni" == \*.* ]]; then
+        node_addr=$(format_host_for_url "$ip")
+    else
+        node_addr=$(format_host_for_url "$sni")
+    fi
+
+    path_h3=$(get_inbound_field "xhttp-h3-in" "path"); [ -z "$path_h3" ] && path_h3="/${uuid}-xu"
+    path_xc=$(get_inbound_field "xhttp-cdn-443-in" "path"); [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
+    port_h3=$(get_inbound_field "xhttp-h3-in" "port"); [ -z "$port_h3" ] && port_h3=8443
+    port_xc=$(get_inbound_field "xhttp-cdn-443-in" "port"); [ -z "$port_xc" ] && port_xc=443
+    path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
+
+    local tcp_ech_keys h3_ech_keys tcp_ech_cfg="" h3_ech_cfg="" direct_tcp_ech_qs="" direct_h3_ech_qs=""
+    tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
+    h3_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
+    if [ -n "$tcp_ech_keys" ]; then
+        tcp_ech_cfg=$(ech_derive_config_list "$tcp_ech_keys" 2>/dev/null || true)
+        [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(ech_uri_encode "$tcp_ech_cfg")"
+    fi
+    if [ -n "$h3_ech_keys" ]; then
+        if [ "$h3_ech_keys" = "$tcp_ech_keys" ] && [ -n "$tcp_ech_cfg" ]; then
+            h3_ech_cfg="$tcp_ech_cfg"
+        else
+            h3_ech_cfg=$(ech_derive_config_list "$h3_ech_keys" 2>/dev/null || true)
+        fi
+        [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
+    fi
+
+    echo "vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify"
+    echo "vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}"
+    echo "vless://${uuid}@${node_addr}:${port_h3}?encryption=none&security=tls&sni=${sni}&host=${sni}&alpn=h3&type=xhttp&path=${path_h3}&mode=auto${direct_h3_ech_qs}#XHTTP-H3-Direct-${port_h3}"
+    if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ -n "$path_xt" ]; then
+        [ -z "$path_xt" ] && path_xt="/${uuid}-xt"
+        local tun_dom="${CF_TUNNEL_DOMAIN:-${sni}}"
+        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${tun_dom}&host=${tun_dom}&type=xhttp&path=${path_xt}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
+    fi
+    local hy2_uri
+    hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
+    [ -n "$hy2_uri" ] && echo "$hy2_uri"
+    return 0
+}
+
+show_sub() {
+    local fmt="${1:-}"
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先安装 Xray！${PLAIN}" >&2
+        return 1
+    fi
+    local uris count b64
+    if ! uris=$(collect_share_uris) || [ -z "$uris" ]; then
+        echo -e "${RED}❌ 未能从 $CONFIG 提取有效节点分享链接！${PLAIN}" >&2
+        return 1
+    fi
+    b64=$(printf '%s\n' "$uris" | base64 | tr -d ' \r\n')
+    case "$fmt" in
+        raw|--raw|plain)
+            printf '%s\n' "$uris"
+            return 0
+            ;;
+        base64|b64|--b64|-q)
+            printf '%s\n' "$b64"
+            return 0
+            ;;
+        ""|info|show)
+            count=$(printf '%s\n' "$uris" | grep -c . || echo 0)
+            echo -e "${BLUE}====================================================================${PLAIN}"
+            echo -e "${GREEN}          Xray 全节点聚合订阅导出 (共 ${count} 个活跃节点)          ${PLAIN}"
+            echo -e "${BLUE}====================================================================${PLAIN}"
+            echo -e "${CYAN}[1] 原始节点链接列表 (每行一条):${PLAIN}"
+            echo -e "${YELLOW}${uris}${PLAIN}"
+            echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+            echo -e "${CYAN}[2] 一键聚合 Base64 订阅串 (整段复制后在客户端粘贴即可一次导入全部节点):${PLAIN}"
+            echo -e "${GREEN}${b64}${PLAIN}"
+            echo -e "${BLUE}====================================================================${PLAIN}"
+            echo -e "💡 纯文本输出参数: ${CYAN}xm sub base64${PLAIN} (仅输出 Base64) | ${CYAN}xm sub raw${PLAIN} (仅输出原始链接)"
+            return 0
+            ;;
+        *)
+            echo "用法: xm sub [base64|raw]"
+            return 1
+            ;;
+    esac
 }
 
 ensure_tunnel_env_file() {
@@ -668,7 +823,7 @@ set_loglevel() {
         chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
-        restart_xray
+        restart_xray_only
         echo -e "${GREEN}✅ 日志级别已切换为: ${target}${PLAIN}"
     else
         rm -rf "$tmp_dir"
@@ -764,7 +919,18 @@ reset_uuid() {
         local tmp_dir tmp_cfg
         tmp_dir=$(mktemp -d)
         tmp_cfg="${tmp_dir}/config.json"
-        if [ "$old_lower" != "$old_uuid" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            jq --arg old "$old_uuid" --arg old_l "$old_lower" --arg new "$new_uuid" '
+                (.inbounds // []) |= map(
+                    (if (.settings.clients? | type) == "array" then
+                        .settings.clients |= map(if ((.id // "") | ascii_downcase) == $old_l then .id = $new else . end)
+                     else . end)
+                    | (if (.streamSettings.xhttpSettings.path? | type) == "string" then
+                        .streamSettings.xhttpSettings.path |= (gsub($old; $new) | gsub($old_l; $new))
+                     else . end)
+                )
+            ' "$CONFIG" > "$tmp_cfg"
+        elif [ "$old_lower" != "$old_uuid" ]; then
             sed -e "s/${old_uuid}/${new_uuid}/g" -e "s/${old_lower}/${new_uuid}/g" "$CONFIG" > "$tmp_cfg"
         else
             sed "s/${old_uuid}/${new_uuid}/g" "$CONFIG" > "$tmp_cfg"
@@ -777,7 +943,7 @@ reset_uuid() {
         chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
-        restart_xray
+        restart_xray_only
         echo -e "${GREEN}✅ UUID 更换成功！新节点信息如下：${PLAIN}"
         show_info
     else
@@ -799,35 +965,101 @@ EnvironmentFile=/etc/xray/tunnel.env
 ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
 Restart=on-failure
 RestartSec=5s
+LimitNOFILE=1000000
 
 [Install]
 WantedBy=multi-user.target
 SERVICE
 }
 
-install_cloudflared_local() {
-    local arch cf_arch cf_url tmp_cf
+detect_cf_arch_local() {
+    local arch
     arch=$(uname -m)
     case "$arch" in
-        x86_64|amd64) cf_arch="amd64" ;;
-        aarch64|arm64) cf_arch="arm64" ;;
-        armv7l|armv7) cf_arch="arm" ;;
-        i386|i686) cf_arch="386" ;;
-        *)
-            echo -e "${RED}❌ 不支持的系统架构 (${arch})，无法自动安装 cloudflared！${PLAIN}"
-            return 1
-            ;;
+        x86_64|amd64) echo "amd64" ;;
+        aarch64|arm64) echo "arm64" ;;
+        armv7l|armv7) echo "arm" ;;
+        i386|i686) echo "386" ;;
+        *) return 1 ;;
     esac
-    cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}"
-    echo -e "${CYAN}>>> 正在下载官方 cloudflared (${cf_arch})...${PLAIN}"
+}
+
+install_cloudflared_local() {
+    local cf_arch asset_name cf_url tmp_cf expected="" actual="" sz=0
+    if ! cf_arch=$(detect_cf_arch_local); then
+        echo -e "${RED}❌ 不支持的系统架构 ($(uname -m))，无法自动安装 cloudflared！${PLAIN}"
+        return 1
+    fi
+    asset_name="cloudflared-linux-${cf_arch}"
+    cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/${asset_name}"
+    echo -e "${CYAN}>>> 正在下载并校验官方 cloudflared (${cf_arch})...${PLAIN}"
     tmp_cf=$(mktemp)
     if ! curl -fsSL --connect-timeout 15 --retry 3 "$cf_url" -o "$tmp_cf"; then
         rm -f "$tmp_cf"
         echo -e "${RED}❌ 下载 cloudflared 失败！${PLAIN}"
         return 1
     fi
+    if command -v jq >/dev/null 2>&1; then
+        expected=$(curl -fsSL --connect-timeout 8 --max-time 12 "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" 2>/dev/null \
+            | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .digest // empty' 2>/dev/null \
+            | sed 's/^sha256://' | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n' | head -n1 || true)
+    fi
+    if [ -n "$expected" ]; then
+        actual=$(compute_sha256 "$tmp_cf")
+        if [ -n "$actual" ] && [ "$expected" != "$actual" ]; then
+            rm -f "$tmp_cf"
+            echo -e "${RED}❌ cloudflared SHA256 校验失败 (期望: ${expected}, 实际: ${actual})！${PLAIN}"
+            return 1
+        fi
+    else
+        sz=$(wc -c < "$tmp_cf" 2>/dev/null || echo 0)
+        if [ "$sz" -lt 10000000 ]; then
+            rm -f "$tmp_cf"
+            echo -e "${RED}❌ cloudflared 文件大小异常 (${sz} bytes)！${PLAIN}"
+            return 1
+        fi
+    fi
+    chmod 755 "$tmp_cf"
+    if ! "$tmp_cf" --version >/dev/null 2>&1; then
+        rm -f "$tmp_cf"
+        echo -e "${RED}❌ cloudflared 二进制可执行性校验失败！${PLAIN}"
+        return 1
+    fi
     install -m 755 "$tmp_cf" "$CF_BIN"
     rm -f "$tmp_cf"
+}
+
+upgrade_cloudflared() {
+    echo -e "${CYAN}>>> 正在检查官方最新 cloudflared 版本...${PLAIN}"
+    local cf_arch cur_ver="" latest_tag=""
+    if ! cf_arch=$(detect_cf_arch_local); then
+        echo -e "${RED}❌ 不支持的系统架构: $(uname -m)${PLAIN}"
+        return 1
+    fi
+    if [ -x "$CF_BIN" ]; then
+        cur_ver=$("$CF_BIN" --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n1 || true)
+    fi
+    latest_tag=$(curl -fsSL --connect-timeout 10 "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" 2>/dev/null | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | cut -d'"' -f4 || true)
+    if [ -z "$latest_tag" ]; then
+        latest_tag=$(curl -fsSI -o /dev/null -w '%{url_effective}' -L --connect-timeout 10 "https://github.com/cloudflare/cloudflared/releases/latest" 2>/dev/null | sed -nE 's#.*/tag/([^/?#]+).*#\1#p' || true)
+    fi
+    if [ -n "$cur_ver" ] && [ -n "$latest_tag" ] && [ "${cur_ver#v}" = "${latest_tag#v}" ]; then
+        echo -e "${GREEN}✅ 当前已是最新版 cloudflared (${cur_ver})，无需重复升级！${PLAIN}"
+        return 0
+    fi
+    if ! install_cloudflared_local; then
+        return 1
+    fi
+    load_tunnel_meta
+    if is_tunnel_active; then
+        if is_systemd; then
+            systemctl restart cloudflared 2>/dev/null || true
+        else
+            stop_proc_graceful cloudflared
+            start_cloudflared_container
+        fi
+    fi
+    echo -e "${GREEN}✅ cloudflared 升级完成！当前版本：$("$CF_BIN" --version 2>/dev/null | head -n1)${PLAIN}"
 }
 
 is_tcp_port_occupied_by_other() {
@@ -965,6 +1197,9 @@ manage_native_tunnel() {
     if [ "$TUNNEL_MODE" = "1" ]; then
         if [ "$sub" = "status" ]; then
             status_xray
+            return $?
+        elif [ "$sub" = "update-core" ] || [ "$sub" = "upgrade" ]; then
+            upgrade_cloudflared
             return $?
         fi
         echo -e "${YELLOW}💡 当前处于纯容器/NAT 穿透模式，隧道为基础入栈不可关闭；如需更新 Token/域名请使用 xm token。${PLAIN}"
@@ -1154,8 +1389,11 @@ manage_native_tunnel() {
             echo -e "${GREEN}✅ 已关闭并移除 Cloudflare Tunnel 附加隧道，恢复纯标准原生 VPS 模式！${PLAIN}"
             show_info
             ;;
+        update-core|upgrade)
+            upgrade_cloudflared
+            ;;
         *)
-            echo "用法: xm tunnel [enable|status|disable]"
+            echo "用法: xm tunnel [enable|status|disable|update-core]"
             return 1
             ;;
     esac
@@ -1452,6 +1690,12 @@ hy2_enable() {
     cur_up=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
     cur_down=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
     cur_ech_keys=$(echo "$cur_hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty' 2>/dev/null || true)
+    if [ -z "$cur_hy2_json" ] && [ -z "$cur_ech_keys" ]; then
+        load_ech_meta
+        if [ "$HY2_ECH_DISABLED" != "1" ] && ech_generate_pair "$ECH_DEFAULT_OUTER_SNI" >/dev/null 2>&1; then
+            cur_ech_keys="$_ECH_GEN_KEYS"
+        fi
+    fi
     h3_port=$(get_inbound_field "xhttp-h3-in" "port")
     xc_port=$(get_inbound_field "xhttp-cdn-443-in" "port")
     xt_port=$(get_inbound_field "xhttp-tunnel-in" "port")
@@ -1675,7 +1919,7 @@ hy2_enable() {
     rm -rf "$tmp_dir"
 
     open_firewall_port_xm udp "$hy2_port"
-    restart_xray
+    restart_xray_only
     echo -e "${GREEN}✅ Hysteria2 节点配置已生效（自动共享当前 WARP AI / xm route 分流规则）！${PLAIN}"
     hy2_show_status
     echo -e "${YELLOW}💡 云服务器请确认安全组/外层防火墙已放行 UDP 端口: ${hy2_port}/udp${PLAIN}"
@@ -1714,7 +1958,7 @@ hy2_disable() {
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
     rm -f /etc/xray/cert/hy2_self.crt /etc/xray/cert/hy2_self.key
-    restart_xray
+    restart_xray_only
     echo -e "${GREEN}✅ 已关闭并移除 Hysteria2 节点（原有 XHTTP 与分流规则不受影响）！${PLAIN}"
 }
 
@@ -1960,6 +2204,13 @@ ech_apply_inbound_keys() {
     chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
+    load_ech_meta
+    if [ "$mode" = "direct" ]; then
+        [ "$action" = "on" ] && DIRECT_ECH_DISABLED="0" || DIRECT_ECH_DISABLED="1"
+    elif [ "$mode" = "hy2" ]; then
+        [ "$action" = "on" ] && HY2_ECH_DISABLED="0" || HY2_ECH_DISABLED="1"
+    fi
+    save_ech_meta
     restart_xray_only
 
     if [ "$action" = "on" ]; then
@@ -2650,6 +2901,7 @@ upgrade_core() {
     fi
     if [ -n "$cur_ver" ] && [ -n "$latest_tag" ] && [ "v${cur_ver#v}" = "v${latest_tag#v}" ]; then
         echo -e "${GREEN}✅ 当前已是最新版 Xray (${cur_ver})，无需重复升级！${PLAIN}"
+        [ -x "$CF_BIN" ] && upgrade_cloudflared || true
         return 0
     fi
 
@@ -2692,9 +2944,10 @@ upgrade_core() {
 
     install -m 755 "${tmp_dir}/xray" "$XRAY_BIN"
     rm -rf "$tmp_dir"
-    restart_xray
+    restart_xray_only
     echo -e "${GREEN}✅ Xray 内核升级完成！当前版本：${PLAIN}"
     "$XRAY_BIN" version | head -n1
+    [ -x "$CF_BIN" ] && upgrade_cloudflared || true
 }
 
 upgrade_geo() {
@@ -3054,7 +3307,14 @@ route_apply_jq() {
     chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
-    restart_xray
+    load_ech_meta
+    if [ "$mode" = "direct" ]; then
+        [ "$action" = "on" ] && DIRECT_ECH_DISABLED="0" || DIRECT_ECH_DISABLED="1"
+    elif [ "$mode" = "hy2" ]; then
+        [ "$action" = "on" ] && HY2_ECH_DISABLED="0" || HY2_ECH_DISABLED="1"
+    fi
+    save_ech_meta
+    restart_xray_only
     return 0
 }
 
@@ -3084,174 +3344,7 @@ def sync_ip_catchall:
   else
     .
   end;
-def sync_dns_servers($v4; $v6):
-  ["https+local://1.1.1.1/dns-query", "https+local://8.8.8.8/dns-query"] as $v4_doh
-  | ["https+local://[2606:4700:4700::1111]/dns-query", "https+local://[2001:4860:4860::8888]/dns-query"] as $v6_doh
-  | .dns = (.dns // {})
-  | .dns.queryStrategy = (.dns.queryStrategy // "UseIP")
-  | .dns.servers = (
-      (.dns.servers // ["localhost"])
-      | map(
-          . as $s
-          | select(
-              ($v6 == 1 or (($s | type) != "string") or (($v6_doh | index($s)) == null))
-              and
-              ($v4 == 1 or (($s | type) != "string") or (($v4_doh | index($s)) == null))
-            )
-        )
-      | if ([.[] | select(. != "localhost")] | length) == 0 then
-          (if $v4 == 1 then $v4_doh else [] end)
-          + (if $v6 == 1 then $v6_doh else [] end)
-          + (if (index("localhost") != null) then ["localhost"] else [] end)
-          | if length == 0 then ["localhost"] else . end
-        else
-          .
-        end
-      | uniq_keep
-    );
-def ensure_warp_outbounds:
-  if ([.outbounds[]? | select(.tag == "socks-warp")] | length) > 0 then
-    ([.outbounds[]? | select(.tag == "warp-ipv6-out" and .protocol == "freedom")] | length > 0) as $has_v6
-    | ([.outbounds[]? | select(.tag == "warp-v6v4-out" and .protocol == "freedom")] | length > 0) as $has_v6v4
-    | ([.outbounds[]? | select(.tag == "warp-ipv4-out" and .protocol == "freedom")] | length > 0) as $has_v4
-    | ((if $has_v6 then [] else [{
-        "tag": "warp-ipv6-out",
-        "protocol": "freedom",
-        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": "socks-warp"}}
-      }] end) + (if $has_v6v4 then [] else [{
-        "tag": "warp-v6v4-out",
-        "protocol": "freedom",
-        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6v4", "dialerProxy": "socks-warp"}}
-      }] end) + (if $has_v4 then [] else [{
-        "tag": "warp-ipv4-out",
-        "protocol": "freedom",
-        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": "socks-warp"}}
-      }] end)) as $missing
-    | if ($missing | length) == 0 then
-        .
-      elif $has_v6 then
-        .outbounds |= reduce .[] as $o ([]; . + [$o] + (if $o.tag == "warp-ipv6-out" then $missing else [] end))
-      else
-        .outbounds |= reduce .[] as $o ([]; if $o.tag == "socks-warp" then . + $missing + [$o] else . + [$o] end)
-      end
-  elif ([.outbounds[]? | select(.protocol == "wireguard")] | length) > 0 then
-    ([.outbounds[]? | select(.protocol == "wireguard") | .tag] | .[0]) as $wg_old
-    | (if $wg_old == "warp-ipv6-out" then "warp-out" else $wg_old end) as $wg_tag
-    | ([.outbounds[]? | select(.tag == "warp-ipv6-out" and .protocol == "freedom")] | length > 0) as $has_v6
-    | ([.outbounds[]? | select(.tag == "warp-v6v4-out" and .protocol == "freedom")] | length > 0) as $has_v6v4
-    | ([.outbounds[]? | select(.tag == "warp-ipv4-out" and .protocol == "freedom")] | length > 0) as $has_v4
-    | ((if $has_v6 then [] else [{
-        "tag": "warp-ipv6-out",
-        "protocol": "freedom",
-        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6", "dialerProxy": $wg_tag}}
-      }] end) + (if $has_v6v4 then [] else [{
-        "tag": "warp-v6v4-out",
-        "protocol": "freedom",
-        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv6v4", "dialerProxy": $wg_tag}}
-      }] end) + (if $has_v4 then [] else [{
-        "tag": "warp-ipv4-out",
-        "protocol": "freedom",
-        "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4", "dialerProxy": $wg_tag}}
-      }] end)) as $missing
-    | if ($missing | length) == 0 and ($wg_old == $wg_tag) then
-        .
-      elif ($wg_old == $wg_tag) and $has_v6 then
-        .outbounds |= reduce .[] as $o ([]; . + [$o] + (if $o.tag == "warp-ipv6-out" then $missing else [] end))
-      else
-        .outbounds |= reduce .[] as $o ([];
-          if $o.protocol == "wireguard" and $o.tag == $wg_old then
-            ($o
-              | .tag = $wg_tag
-              | if .streamSettings.sockopt? then (.streamSettings.sockopt |= del(.domainStrategy)) else . end
-              | if (.streamSettings.sockopt? == {}) then (.streamSettings |= del(.sockopt)) else . end
-              | if (.streamSettings? == {}) then del(.streamSettings) else . end
-            ) as $wg_clean
-            | . + $missing + [$wg_clean]
-          else
-            . + [$o]
-          end
-        )
-        | .routing.rules |= map(if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
-      end
-  else
-    .
-  end;
-def ensure_warp_ipv4: ensure_warp_outbounds;
 JQ
-}
-
-route_sync_dns() {
-    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
-    if ! command -v jq >/dev/null 2>&1; then
-        echo -e "${RED}❌ 当前系统缺少 jq，无法同步 DNS 配置！${PLAIN}"
-        return 1
-    fi
-    local host_v4 host_v6 stack_desc qs
-    read -r host_v4 host_v6 <<< "$(xm_detect_host_ip_stack)"
-    if [ "$host_v4" -eq 1 ] && [ "$host_v6" -eq 1 ]; then
-        stack_desc="IPv4 + IPv6 双栈"
-    elif [ "$host_v6" -eq 1 ]; then
-        stack_desc="仅 IPv6"
-    else
-        stack_desc="仅 IPv4"
-    fi
-    echo -e "${CYAN}>>> 宿主机网络栈检测结果: ${YELLOW}${stack_desc}${PLAIN}"
-
-    local prelude jq_prog changed=0
-    prelude=$(route_jq_prelude)
-    jq_prog="${prelude} sync_dns_servers(\$v4; \$v6)"
-    if jq -e --argjson v4 "$host_v4" --argjson v6 "$host_v6" "${prelude} . as \$orig | sync_dns_servers(\$v4; \$v6) | .dns != \$orig.dns" "$CONFIG" >/dev/null 2>&1; then
-        changed=1
-    fi
-    if [ "$changed" -eq 0 ]; then
-        echo -e "${GREEN}✅ 当前 dns.servers 已匹配宿主机网络栈 (${stack_desc})，无需修改。${PLAIN}"
-    elif route_apply_jq "$jq_prog" --argjson v4 "$host_v4" --argjson v6 "$host_v6"; then
-        echo -e "${GREEN}✅ 已按宿主机网络栈 (${stack_desc}) 同步 dns.servers 并重载 Xray！${PLAIN}"
-    fi
-    qs=$(jq -r '.dns.queryStrategy // "UseIP"' "$CONFIG" 2>/dev/null || echo "UseIP")
-    if [ "$qs" = "UseIPv4" ]; then
-        echo -e "${YELLOW}⚠️ 检测到 dns.queryStrategy 为 UseIPv4，这会导致 warp-ipv6-out / warp-v6v4-out 无法解析 IPv6 (AAAA) 记录，建议保持 UseIP！${PLAIN}"
-    fi
-}
-
-route_ensure_warp_v4() {
-    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
-    if ! command -v jq >/dev/null 2>&1; then
-        echo -e "${RED}❌ 当前系统缺少 jq，无法补全 WARP 出站与同步 DNS！${PLAIN}"
-        return 1
-    fi
-    local has_warp_base=0 host_v4 host_v6 stack_desc
-    jq -e '.outbounds[]? | select(.tag == "socks-warp" or .protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1 && has_warp_base=1
-    read -r host_v4 host_v6 <<< "$(xm_detect_host_ip_stack)"
-    if [ "$host_v4" -eq 1 ] && [ "$host_v6" -eq 1 ]; then
-        stack_desc="IPv4 + IPv6 双栈"
-    elif [ "$host_v6" -eq 1 ]; then
-        stack_desc="仅 IPv6"
-    else
-        stack_desc="仅 IPv4"
-    fi
-
-    local prelude jq_prog out_changed=0 dns_changed=0 qs
-    prelude=$(route_jq_prelude)
-    jq_prog="${prelude} ensure_warp_outbounds | sync_dns_servers(\$v4; \$v6)"
-    jq -e --argjson v4 "$host_v4" --argjson v6 "$host_v6" "${prelude} . as \$orig | ensure_warp_outbounds | .outbounds != \$orig.outbounds" "$CONFIG" >/dev/null 2>&1 && out_changed=1
-    jq -e --argjson v4 "$host_v4" --argjson v6 "$host_v6" "${prelude} . as \$orig | sync_dns_servers(\$v4; \$v6) | .dns != \$orig.dns" "$CONFIG" >/dev/null 2>&1 && dns_changed=1
-
-    if [ "$out_changed" -eq 0 ] && [ "$dns_changed" -eq 0 ]; then
-        if [ "$has_warp_base" -eq 1 ]; then
-            echo -e "${GREEN}✅ 当前 WARP 三出站 (warp-ipv6-out / warp-v6v4-out / warp-ipv4-out) 与 DNS 上游 (${stack_desc}) 均已就绪，无需修改。${PLAIN}"
-        else
-            echo -e "${YELLOW}⚠️ 未检测到 socks-warp 或 WireGuard WARP 基础出站（已跳过 WARP 出站补全）；当前 DNS 上游 (${stack_desc}) 无需修改。${PLAIN}"
-        fi
-    elif route_apply_jq "$jq_prog" --argjson v4 "$host_v4" --argjson v6 "$host_v6"; then
-        [ "$out_changed" -eq 1 ] && echo -e "${GREEN}✅ 已自动补全 WARP 三出站 (warp-ipv6-out / warp-v6v4-out / warp-ipv4-out)！${PLAIN}"
-        [ "$dns_changed" -eq 1 ] && echo -e "${GREEN}✅ 已按宿主机网络栈 (${stack_desc}) 清理/同步不可达 DNS 上游！${PLAIN}"
-        [ "$has_warp_base" -eq 0 ] && echo -e "${YELLOW}ℹ️ 提示: 当前配置未包含 socks-warp 或 WireGuard 出站，仅完成了 DNS 同步。${PLAIN}"
-    fi
-    qs=$(jq -r '.dns.queryStrategy // "UseIP"' "$CONFIG" 2>/dev/null || echo "UseIP")
-    if [ "$qs" = "UseIPv4" ]; then
-        echo -e "${YELLOW}⚠️ 检测到 dns.queryStrategy 为 UseIPv4，这会导致 warp-ipv6-out / warp-v6v4-out 无法解析 IPv6 (AAAA) 记录，建议保持 UseIP！${PLAIN}"
-    fi
 }
 
 route_list() {
@@ -3522,15 +3615,18 @@ route_add() {
         [ "$cli_mode" -eq 1 ] && return 1
     done
 
-    local outbound_ready=1
-    if [ "$target" = "warp-ipv4-out" ] || [ "$target" = "warp-ipv6-out" ] || [ "$target" = "warp-v6v4-out" ]; then
-        jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag and .protocol == "freedom")' "$CONFIG" >/dev/null 2>&1 || outbound_ready=0
+    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        if ! jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag)' "$CONFIG" >/dev/null 2>&1; then
+            echo -e "${RED}❌ 当前配置缺少出站 [${target}]！${PLAIN}"
+            echo -e "${YELLOW}💡 若当前为旧版配置文件，请执行 'xm reinstall' 一键保持参数重装，即可自动升级为最新配置结构。${PLAIN}"
+            return 1
+        fi
     fi
 
     ROUTE_NEW_STRATEGY=""
     route_maybe_prompt_ip_strategy "$((1 - cli_mode))" "$spec_json"
 
-    if [ "$outbound_ready" -eq 1 ] && [ -z "$ROUTE_NEW_STRATEGY" ] && jq -e --arg tag "$target" --argjson spec "$spec_json" '
+    if [ -z "$ROUTE_NEW_STRATEGY" ] && jq -e --arg tag "$target" --argjson spec "$spec_json" '
         . as $root
         | ($spec | to_entries) | all(. as $e |
           if ($e.value | type == "array") then
@@ -3554,8 +3650,7 @@ route_add() {
       else
         ([to_entries[] | select(.value.outboundTag == "direct" and (.value.domain == null) and (.value.ip == null) and (.value.port == null) and (.value.sourcePort == null) and (.value.protocol == null) and (.value.inboundTag == null) and (.value.source == null)) | .key] | .[0])
       end;
-    (if ($tag == "warp-ipv4-out" or $tag == "warp-ipv6-out" or $tag == "warp-v6v4-out") then ensure_warp_outbounds else . end)
-    | (if $new_strategy != "" then .routing.domainStrategy = $new_strategy else . end)
+    (if $new_strategy != "" then .routing.domainStrategy = $new_strategy else . end)
     | .routing.rules |= (
         reduce ($spec | to_entries[]) as $item (. // [];
           ($item.key) as $k
@@ -3661,9 +3756,12 @@ route_combo() {
         [ "$cli_mode" -eq 1 ] && return 1
     done
 
-    local outbound_ready=1
-    if [ "$target" = "warp-ipv4-out" ] || [ "$target" = "warp-ipv6-out" ] || [ "$target" = "warp-v6v4-out" ]; then
-        jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag and .protocol == "freedom")' "$CONFIG" >/dev/null 2>&1 || outbound_ready=0
+    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        if ! jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag)' "$CONFIG" >/dev/null 2>&1; then
+            echo -e "${RED}❌ 当前配置缺少出站 [${target}]！${PLAIN}"
+            echo -e "${YELLOW}💡 若当前为旧版配置文件，请执行 'xm reinstall' 一键保持参数重装，即可自动升级为最新配置结构。${PLAIN}"
+            return 1
+        fi
     fi
 
     ROUTE_NEW_STRATEGY=""
@@ -3671,7 +3769,7 @@ route_combo() {
 
     local new_rule_json
     new_rule_json=$(jq -cn --arg tag "$target" --argjson spec "$spec_json" '{"type":"field","outboundTag":$tag} + $spec')
-    if [ "$outbound_ready" -eq 1 ] && [ -z "$ROUTE_NEW_STRATEGY" ] && jq -e --argjson nr "$new_rule_json" 'any(.routing.rules[]?; . == $nr)' "$CONFIG" >/dev/null 2>&1; then
+    if [ -z "$ROUTE_NEW_STRATEGY" ] && jq -e --argjson nr "$new_rule_json" 'any(.routing.rules[]?; . == $nr)' "$CONFIG" >/dev/null 2>&1; then
         echo -e "${YELLOW}ℹ️ 该组合规则已存在，无需重复添加。${PLAIN}"
         return 0
     fi
@@ -3683,8 +3781,7 @@ route_combo() {
     jq_prog=$(
         route_jq_prelude
         cat << 'JQ'
-    (if ($tag == "warp-ipv4-out" or $tag == "warp-ipv6-out" or $tag == "warp-v6v4-out") then ensure_warp_outbounds else . end)
-    | (if $new_strategy != "" then .routing.domainStrategy = $new_strategy else . end)
+    (if $new_strategy != "" then .routing.domainStrategy = $new_strategy else . end)
     | .routing.rules |= (
         (. // [])
         | if any(.[]; . == $nr) then . else
@@ -3968,9 +4065,6 @@ manage_routes() {
         list|ls|show)
             route_list
             ;;
-        ensure|init|upgrade)
-            route_ensure_warp_v4
-            ;;
         add)
             route_add "$@"
             ;;
@@ -3985,9 +4079,6 @@ manage_routes() {
             ;;
         strategy|dns)
             route_set_strategy "${1:-}"
-            ;;
-        dns-sync|sync-dns|fix-dns)
-            route_sync_dns
             ;;
         "")
             while true; do
@@ -4005,16 +4096,10 @@ manage_routes() {
                 echo -e "  ${GREEN}6.${PLAIN} 添加组合条件规则 (多条件 AND，如 net:udp port:443 屏蔽 QUIC)"
                 echo -e "  ${GREEN}7.${PLAIN} 移除分流规则（支持序号/规则内容）"
                 echo -e "  ${GREEN}8.${PLAIN} 切换域名解析策略 (当前: ${YELLOW}${cur_st}${PLAIN})"
-                if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && \
-                   jq -e '([.outbounds[]? | select(.tag == "warp-v6v4-out")] | length > 0) and ([.outbounds[]? | select(.tag == "warp-ipv4-out")] | length > 0)' "$CONFIG" >/dev/null 2>&1; then
-                    echo -e "  ${GREEN}9.${PLAIN} 补全 WARP 三出站并按本机网络栈同步 DNS ${GREEN}[三出站已就绪]${PLAIN}"
-                else
-                    echo -e "  ${GREEN}9.${PLAIN} 补全 WARP 三出站并按本机网络栈同步 DNS ${YELLOW}[待补全]${PLAIN}"
-                fi
-                echo -e "  ${GREEN}10.${PLAIN} 调整分流规则优先级顺序 (move)"
+                echo -e "  ${GREEN}9.${PLAIN} 调整分流规则优先级顺序 (move)"
                 echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
                 local choice=""
-                read_tty -p "请选择 [0-10]: " choice || return 0
+                read_tty -p "请选择 [0-9]: " choice || return 0
                 choice=$(echo "$choice" | tr -d ' \t\r\n')
                 case "$choice" in
                     1) route_add "v6v4" || true ;;
@@ -4025,8 +4110,7 @@ manage_routes() {
                     6) route_combo || true ;;
                     7) route_del || true ;;
                     8) route_set_strategy || true ;;
-                    9) route_ensure_warp_v4 || true ;;
-                    10) route_move || true ;;
+                    9) route_move || true ;;
                     0|"") return 0 ;;
                     *) echo -e "${RED}无效选项，请重新输入！${PLAIN}" ;;
                 esac
@@ -4035,8 +4119,6 @@ manage_routes() {
         *)
             echo "用法:"
             echo "  xm route list                                          查看出站、解析策略与所有分流规则"
-            echo "  xm route ensure                                        补全 WARP 三出站并按本机网络栈同步 DNS"
-            echo "  xm route dns-sync                                      仅按宿主机 IPv4/IPv6 栈清理/同步 dns.servers"
             echo "  xm route add <v6v4|v6|v4|direct|block> <规则...>       添加独立条件 (如: geosite:google 1.2.3.4 geoip:cn)"
             echo "  xm route combo <v6v4|v6|v4|direct|block> <条件...>     添加组合条件 AND 规则 (如: block net:udp port:443)"
             echo "  xm route del [出口] <规则...|rule:序号>                移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
@@ -4382,6 +4464,19 @@ cleanup_autostart_hooks() {
         ' "$rc" > "$tmp_rc" && cat "$tmp_rc" > "$rc"
         rm -f "$tmp_rc"
     done
+    if command -v crontab >/dev/null 2>&1; then
+        local existing filtered
+        existing=$(crontab -l 2>/dev/null || true)
+        if echo "$existing" | grep -qF "# xray-xhttp-warp-autostart"; then
+            filtered=$(echo "$existing" | grep -vF "# xray-xhttp-warp-autostart" || true)
+            if [ -n "$filtered" ]; then
+                printf '%s\n' "$filtered" | crontab - 2>/dev/null || true
+            else
+                crontab -r 2>/dev/null || true
+            fi
+        fi
+    fi
+    rm -f /etc/xray/container-watchdog.sh
 }
 
 uninstall_xray() {
@@ -4536,7 +4631,7 @@ warp_sync_xray_socks_port() {
         chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
-        restart_xray
+        restart_xray_only
         echo -e "${GREEN}✅ 已同步更新 Xray socks-warp 出站端口为 ${new_port} 并重载服务。${PLAIN}"
     else
         rm -rf "$tmp_dir"
@@ -4586,19 +4681,391 @@ warp_upgrade_pkg() {
     "$cli" --accept-tos connect 2>/dev/null || true
 }
 
+warp_wg_decode_reserved() {
+    local b64="$1"
+    [ -z "$b64" ] && return 0
+    local bytes
+    bytes=$(printf '%s' "$b64" | base64 -d 2>/dev/null | od -An -tu1 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' || true)
+    set -- $bytes
+    if [ "$#" -eq 3 ]; then
+        echo "[${1}, ${2}, ${3}]"
+    fi
+}
+
 warp_show_container_wireguard() {
     echo -e "${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}    WARP 内置 WireGuard 出站状态 (容器/穿透模式)  ${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
-    echo -e "  运行方式 : ${CYAN}Xray 内置 WireGuard (ForceIPv6 / ForceIPv6v4 / ForceIPv4)${PLAIN} — 未依赖 warp-svc"
-    if [ -f /etc/xray/warp-tunnel.json ] && command -v jq >/dev/null 2>&1; then
-        echo -e "  WARP IPv6: ${CYAN}$(jq -r '.v6 // "未知"' /etc/xray/warp-tunnel.json 2>/dev/null)${PLAIN}"
-        echo -e "  Endpoint : ${CYAN}$(jq -r '.endpoint_v4 // .endpoint_v6 // "未知"' /etc/xray/warp-tunnel.json 2>/dev/null)${PLAIN}"
-    elif [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
-        echo -e "  Endpoint : ${CYAN}$(jq -r '.outbounds[]? | select(.protocol=="wireguard" or .tag=="warp-ipv6-out") | .settings.peers[0].endpoint // "未知"' "$CONFIG" 2>/dev/null | head -n 1)${PLAIN}"
+    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '.outbounds[]? | select(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1; then
+        local wg_ep wg_addrs wg_outs wg_rules
+        wg_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // "未知"' "$CONFIG" 2>/dev/null)
+        wg_addrs=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | (.settings.address // []) | join(", ")][0]) // "未知"' "$CONFIG" 2>/dev/null)
+        wg_outs=$(jq -r '[.outbounds[]? | select(.tag=="warp-ipv6-out" or .tag=="warp-v6v4-out" or .tag=="warp-ipv4-out") | "\(.tag)(\(.streamSettings.sockopt.domainStrategy // "AsIs"))"] | join(", ")' "$CONFIG" 2>/dev/null)
+        wg_rules=$(jq -r '[(.routing.rules // [])[] | select(.outboundTag | startswith("warp-")) | "\(.outboundTag): \((.domain // .ip // ["custom"]) | join(","))"] | join(" | ")' "$CONFIG" 2>/dev/null)
+        echo -e "  运行方式 : ${CYAN}Xray 内置用户态 WireGuard (noKernelTun)${PLAIN} — 免 warp-svc"
+        echo -e "  隧道地址 : ${CYAN}${wg_addrs}${PLAIN}"
+        echo -e "  Endpoint : ${CYAN}${wg_ep}${PLAIN}"
+        echo -e "  可用出口 : ${GREEN}${wg_outs:-warp-out}${PLAIN}"
+        echo -e "  当前分流 : ${YELLOW}${wg_rules:-未配置}${PLAIN}"
+    else
+        echo -e "  当前状态 : ${YELLOW}未启用内置 WireGuard WARP 出站${PLAIN}"
+        echo -e "  启用方式 : 执行 ${GREEN}xm warp register${PLAIN} 可一键向 Cloudflare 注册并启用 WARP 分流！"
     fi
-    echo -e "  分流规则 : ${GREEN}geosite:openai, geosite:google-deepmind -> warp-ipv6-out${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
+}
+
+warp_wg_test() {
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
+    local wg_out
+    wg_out=$(jq -c '([.outbounds[]? | select(.protocol=="wireguard")][0]) // empty' "$CONFIG" 2>/dev/null || true)
+    if [ -z "$wg_out" ]; then
+        echo -e "${RED}❌ 当前配置未包含 WireGuard WARP 出站，请先执行 'xm warp register' 注册启用！${PLAIN}"
+        return 1
+    fi
+    local ep
+    ep=$(echo "$wg_out" | jq -r '.settings.peers[0].endpoint // "未知"')
+    echo -e "${CYAN}>>> 正在启动轻量沙箱测试内置 WireGuard WARP (Endpoint: ${ep}) 双栈连通性...${PLAIN}"
+    (
+        set +e
+        local tmp_dir tmp_cfg tmp_log tmp_pid="" p_test v4_out="" v6_out="" rc_test=0
+        tmp_dir=$(mktemp -d /tmp/xm-wg-test.XXXXXX)
+        tmp_cfg="${tmp_dir}/wg_test.json"
+        tmp_log="${tmp_dir}/wg_test.log"
+        _wg_test_cleanup() {
+            if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
+                kill "$tmp_pid" 2>/dev/null || true
+                wait "$tmp_pid" 2>/dev/null || true
+            fi
+            rm -rf "$tmp_dir"
+        }
+        trap _wg_test_cleanup EXIT
+
+        p_test=$(ech_pick_free_local_port "")
+        jq -cn --argjson p "$p_test" --argjson wg "$wg_out" '
+            ($wg | .tag = "wg-test-out") as $wgo
+            | {
+                log: {loglevel: "warning"},
+                inbounds: [{tag: "socks-in", listen: "127.0.0.1", port: $p, protocol: "socks", settings: {udp: true}}],
+                outbounds: [$wgo],
+                routing: {domainStrategy: "AsIs", rules: [{type: "field", inboundTag: ["socks-in"], outboundTag: "wg-test-out"}]}
+              }
+        ' > "$tmp_cfg"
+
+        if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+            echo -e "${RED}❌ WireGuard 沙箱配置校验失败！${PLAIN}"
+            exit 1
+        fi
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
+        tmp_pid=$!
+
+        local _i
+        for _i in $(seq 1 20); do
+            kill -0 "$tmp_pid" 2>/dev/null || break
+            if (command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${p_test}[[:space:]]") || \
+               (command -v netstat >/dev/null 2>&1 && netstat -tln 2>/dev/null | grep -qE ":${p_test}[[:space:]]"); then
+                break
+            fi
+            sleep 0.15
+        done
+
+        echo "--- IPv4 检测 ---"
+        v4_out=$(curl -fsS --connect-timeout 6 --max-time 10 -x "socks5h://127.0.0.1:${p_test}" "https://1.1.1.1/cdn-cgi/trace" 2>/dev/null | grep -E '^(ip|loc|warp)=' || true)
+        if [ -n "$v4_out" ]; then
+            echo "$v4_out"
+        else
+            echo -e "${YELLOW}IPv4 检测超时或未通${PLAIN}"
+            rc_test=1
+        fi
+
+        echo "--- IPv6 检测 (AI 分流核心通道) ---"
+        v6_out=$(curl -fsS --connect-timeout 6 --max-time 10 -x "socks5h://127.0.0.1:${p_test}" "https://[2606:4700:4700::1111]/cdn-cgi/trace" 2>/dev/null | grep -E '^(ip|loc|warp)=' || true)
+        if [ -n "$v6_out" ]; then
+            echo "$v6_out"
+        else
+            echo -e "${YELLOW}IPv6 检测超时或未通${PLAIN}"
+            rc_test=1
+        fi
+
+        if [ -z "$v4_out" ] && [ -z "$v6_out" ]; then
+            echo -e "${YELLOW}💡 提示: 若双栈均超时，常见原因是容器宿主机封禁了默认 UDP 2408 端口；可执行 'xm warp endpoint' 切换为 500 / 1701 / 4500 端口重试！${PLAIN}"
+            exit 1
+        fi
+        exit 0
+    )
+}
+
+warp_wg_validate_endpoint() {
+    local ep
+    ep=$(echo "${1:-}" | tr -d ' \t\r\n"'\''')
+    [ -n "$ep" ] || return 1
+    local host="" port=""
+    if [[ "$ep" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+        host="[${BASH_REMATCH[1]}]"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "$ep" =~ ^([a-zA-Z0-9._-]+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    else
+        return 1
+    fi
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    echo "${host}:${port}"
+}
+
+warp_wg_set_endpoint() {
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
+    if ! jq -e '.outbounds[]? | select(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前配置未包含 WireGuard WARP 出站，请先执行 'xm warp register'！${PLAIN}"
+        return 1
+    fi
+    local input_ep="${1:-}" chosen="" cur_ep
+    cur_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // "未知"' "$CONFIG" 2>/dev/null)
+
+    if [ -n "$input_ep" ]; then
+        if ! chosen=$(warp_wg_validate_endpoint "$input_ep"); then
+            echo -e "${RED}❌ Endpoint 格式无效: ${input_ep}（示例: 162.159.192.1:500 或 [2606:4700:d0::a29f:c001]:2408）${PLAIN}"
+            return 1
+        fi
+    else
+        echo -e "${BLUE}--------------------------------------------------${PLAIN}"
+        echo -e "当前 WireGuard Endpoint: ${CYAN}${cur_ep}${PLAIN}"
+        echo -e "请选择 Cloudflare WARP 官方接入点 (UDP 2408 被阻断时推荐切 500/1701/4500)："
+        echo -e "  ${GREEN}1.${PLAIN} 162.159.192.1:2408                 ${CYAN}[IPv4 默认端口]${PLAIN}"
+        echo -e "  ${GREEN}2.${PLAIN} 162.159.192.1:500                  ${CYAN}[IPv4 防封推荐 - IKEv2 端口]${PLAIN}"
+        echo -e "  ${GREEN}3.${PLAIN} 162.159.192.1:1701                 ${CYAN}[IPv4 备选 - L2TP 端口]${PLAIN}"
+        echo -e "  ${GREEN}4.${PLAIN} 162.159.192.1:4500                 ${CYAN}[IPv4 备选 - NAT-T 端口]${PLAIN}"
+        echo -e "  ${GREEN}5.${PLAIN} [2606:4700:d0::a29f:c001]:2408     ${CYAN}[纯 IPv6 容器默认]${PLAIN}"
+        echo -e "  ${GREEN}6.${PLAIN} [2606:4700:d0::a29f:c001]:500      ${CYAN}[纯 IPv6 容器 500 端口]${PLAIN}"
+        echo -e "  ${GREEN}7.${PLAIN} 手动输入自定义优选 WARP Endpoint (IP:端口 或 域名:端口)"
+        echo -e "  ${GREEN}0.${PLAIN} 取消"
+        local c="" raw_ep=""
+        read_tty -p "请选择 [0-7，默认 2]: " c || return 0
+        c=$(echo "$c" | tr -d ' \t\r\n')
+        [ -z "$c" ] && c="2"
+        case "$c" in
+            1) chosen="162.159.192.1:2408" ;;
+            2) chosen="162.159.192.1:500" ;;
+            3) chosen="162.159.192.1:1701" ;;
+            4) chosen="162.159.192.1:4500" ;;
+            5) chosen="[2606:4700:d0::a29f:c001]:2408" ;;
+            6) chosen="[2606:4700:d0::a29f:c001]:500" ;;
+            7)
+                read_tty -p "请输入 Endpoint (如 162.159.193.10:2408): " raw_ep || return 0
+                if ! chosen=$(warp_wg_validate_endpoint "$raw_ep"); then
+                    echo -e "${RED}❌ Endpoint 格式无效！${PLAIN}"
+                    return 1
+                fi
+                ;;
+            0) return 0 ;;
+            *) echo -e "${RED}❌ 无效选项！${PLAIN}"; return 1 ;;
+        esac
+    fi
+
+    if route_apply_jq '(.outbounds // []) |= map(if .protocol == "wireguard" and (.settings.peers | length) > 0 then .settings.peers[0].endpoint = $ep else . end)' --arg ep "$chosen"; then
+        if [ -f "$WARP_CACHE_FILE" ]; then
+            local tmp_cache
+            tmp_cache=$(mktemp)
+            if [[ "$chosen" == \[* ]]; then
+                jq --arg ep "$chosen" '.endpoint_v6 = $ep' "$WARP_CACHE_FILE" > "$tmp_cache" 2>/dev/null && chmod 600 "$tmp_cache" && mv -f "$tmp_cache" "$WARP_CACHE_FILE" || rm -f "$tmp_cache"
+            else
+                jq --arg ep "$chosen" '.endpoint_v4 = $ep' "$WARP_CACHE_FILE" > "$tmp_cache" 2>/dev/null && chmod 600 "$tmp_cache" && mv -f "$tmp_cache" "$WARP_CACHE_FILE" || rm -f "$tmp_cache"
+            fi
+        fi
+        echo -e "${GREEN}✅ WireGuard Endpoint 已切换为 ${chosen} 并重载 Xray！可执行 'xm warp test' 验证连通性。${PLAIN}"
+    fi
+}
+
+warp_wg_register() {
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
+    [ -x "$XRAY_BIN" ] || { echo -e "${RED}❌ 未找到 Xray 内核 ($XRAY_BIN)！${PLAIN}"; return 1; }
+
+    echo -e "${CYAN}>>> 正在生成 Curve25519 密钥对并向 Cloudflare 官方接口申请新 WARP WireGuard 凭据...${PLAIN}"
+    local wg_out priv_key pub_key install_id tos payload resp
+    wg_out=$("$XRAY_BIN" wg 2>/dev/null || true)
+    priv_key=$(echo "$wg_out" | awk '/^(Private|PrivateKey)/{print $NF}' | head -n1 | tr -d '\r')
+    pub_key=$(echo "$wg_out" | awk '/^(Public|Password)/{print $NF}' | head -n1 | tr -d '\r')
+    if [ -z "$priv_key" ] || [ -z "$pub_key" ]; then
+        echo -e "${RED}❌ 调用 'xray wg' 生成密钥对失败！${PLAIN}"
+        return 1
+    fi
+
+    install_id=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 22)
+    tos=$(date -u +%Y-%m-%dT%H:%M:%S.000+00:00)
+    payload=$(jq -n --arg key "$pub_key" --arg iid "$install_id" --arg fcm "${install_id}:APA91b${install_id}" --arg tos "$tos" \
+        '{key:$key, install_id:$iid, fcm_token:$fcm, warp_enabled:true, tos:$tos, type:"Android", locale:"en_US"}')
+
+    resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
+        -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "User-Agent: okhttp/3.12.1" \
+        --data "$payload" 2>/dev/null || true)
+    if [ -z "$resp" ]; then
+        echo -e "${RED}❌ 请求 Cloudflare 官方注册接口失败，请检查容器出站网络！${PLAIN}"
+        return 1
+    fi
+
+    local v4 v6 srv_pub ep4 ep6 cid res_json
+    v4=$(echo "$resp" | jq -r '.config.interface.addresses.v4 // empty' 2>/dev/null || true)
+    v6=$(echo "$resp" | jq -r '.config.interface.addresses.v6 // empty' 2>/dev/null || true)
+    srv_pub=$(echo "$resp" | jq -r '.config.peers[0].public_key // empty' 2>/dev/null || true)
+    ep4=$(echo "$resp" | jq -r '.config.peers[0].endpoint.v4 // empty' 2>/dev/null || true)
+    ep6=$(echo "$resp" | jq -r '.config.peers[0].endpoint.v6 // empty' 2>/dev/null || true)
+    cid=$(echo "$resp" | jq -r '.config.client_id // empty' 2>/dev/null || true)
+
+    [ -z "$srv_pub" ] && srv_pub="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    [ -z "$v4" ] && v4="172.16.0.2"
+    if [[ "$v6" != *:* ]]; then
+        echo -e "${RED}❌ 注册响应未返回有效 WARP IPv6 地址！${PLAIN}"
+        return 1
+    fi
+    if [ -n "$ep4" ]; then
+        ep4="${ep4%:0}"
+        [[ "$ep4" == *:* ]] || ep4="${ep4}:2408"
+    else
+        ep4="162.159.192.1:2408"
+    fi
+    if [ -n "$ep6" ]; then
+        ep6="${ep6%:0}"
+        [[ "$ep6" == \[* ]] || ep6="[${ep6}]:2408"
+        [[ "$ep6" == *]:* ]] || ep6="${ep6}:2408"
+    else
+        ep6="[2606:4700:d0::a29f:c001]:2408"
+    fi
+    res_json=$(warp_wg_decode_reserved "$cid")
+    [ -z "$res_json" ] && res_json="null"
+
+    mkdir -p "$(dirname "$WARP_CACHE_FILE")"
+    jq -n --arg sk "$priv_key" --arg v4 "$v4" --arg v6 "$v6" --arg pk "$srv_pub" --arg ep4 "$ep4" --arg ep6 "$ep6" --arg cid "$cid" \
+        '{secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid}' > "$WARP_CACHE_FILE"
+    chmod 600 "$WARP_CACHE_FILE"
+
+    local host_v4 host_v6 chosen_ep cur_ep
+    read -r host_v4 host_v6 <<< "$(xm_detect_host_ip_stack)"
+    cur_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
+    if [ -n "$cur_ep" ]; then
+        chosen_ep="$cur_ep"
+    elif [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+        chosen_ep="$ep6"
+    else
+        chosen_ep="$ep4"
+    fi
+
+    local wg_obj jq_prog
+    wg_obj=$(jq -cn --arg sk "$priv_key" --arg v4 "${v4}/32" --arg v6 "${v6}/128" --arg pk "$srv_pub" --arg ep "$chosen_ep" --argjson res "$res_json" '
+        {
+            tag: "warp-out",
+            protocol: "wireguard",
+            settings: (
+                {
+                    noKernelTun: true,
+                    secretKey: $sk,
+                    address: [$v4, $v6],
+                    peers: [{publicKey: $pk, endpoint: $ep, keepAlive: 25}],
+                    mtu: 1280
+                } + (if $res != null then {reserved: $res} else {} end)
+            )
+        }
+    ')
+    jq_prog=$(
+        cat << 'JQ'
+    [
+      {"tag":"warp-ipv6-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6","dialerProxy":"warp-out"}}},
+      {"tag":"warp-v6v4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6v4","dialerProxy":"warp-out"}}},
+      {"tag":"warp-ipv4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4","dialerProxy":"warp-out"}}},
+      $wgo
+    ] as $warp_bundle
+    | if ([.outbounds[]? | select(.protocol == "wireguard")] | length) > 0 then
+        .outbounds |= map(if .protocol == "wireguard" then (.settings = $wgo.settings) else . end)
+      else
+        .outbounds = (
+          ((.outbounds // []) | map(select(.tag != "warp-ipv6-out" and .tag != "warp-v6v4-out" and .tag != "warp-ipv4-out" and .tag != "warp-out")))
+          | if ([.[] | select(.tag == "block")] | length) > 0 then
+              reduce .[] as $o ([]; if $o.tag == "block" then . + $warp_bundle + [$o] else . + [$o] end)
+            else
+              . + $warp_bundle
+            end
+        )
+      end
+    | if ([(.routing.rules // [])[] | select(.outboundTag | startswith("warp-"))] | length) == 0 then
+        .routing.rules = (
+          (.routing.rules // [])
+          | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
+          | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
+          | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
+        )
+      else . end
+JQ
+    )
+    if route_apply_jq "$jq_prog" --argjson wgo "$wg_obj"; then
+        if [ -f "$TUNNEL_CONF" ]; then
+            sed -i 's/^WARP_ENABLED=.*/WARP_ENABLED="1"/' "$TUNNEL_CONF" 2>/dev/null || true
+        fi
+        echo -e "${GREEN}✅ 已成功注册并启用全新 WARP WireGuard 凭据 (IPv6: ${v6}, Endpoint: ${chosen_ep})！${PLAIN}"
+    fi
+}
+
+warp_wg_print_help() {
+    echo "=================================================="
+    echo "   内置 WireGuard WARP 管理 (容器/穿透模式 xm warp)"
+    echo "=================================================="
+    echo "xm warp                    打开内置 WireGuard WARP 管理菜单"
+    echo "xm warp status             查看内置 WireGuard 状态、地址与分流"
+    echo "xm warp test               启动轻量沙箱实测 WARP IPv4/IPv6 出口"
+    echo "xm warp endpoint [地址]    切换 WARP Endpoint 端口 (如 500/1701/4500)"
+    echo "xm warp register           向 Cloudflare 重新申请并应用新 WireGuard 凭据"
+    echo "xm warp restart            重载 Xray 内置 WireGuard 隧道"
+    echo "=================================================="
+}
+
+warp_wg_menu() {
+    while true; do
+        echo ""
+        warp_show_container_wireguard
+        echo -e "${CYAN}内置 WireGuard WARP 操作菜单:${PLAIN}"
+        echo -e "  ${GREEN}1.${PLAIN} 查看内置 WireGuard 状态与凭据 (status)"
+        echo -e "  ${GREEN}2.${PLAIN} 沙箱实测 IPv4 & IPv6 双栈出口 (test)"
+        echo -e "  ${GREEN}3.${PLAIN} 切换 WARP Endpoint 接入端口 (endpoint，防 UDP 2408 被封)"
+        echo -e "  ${GREEN}4.${PLAIN} 重新向 Cloudflare 注册生成新 WireGuard 凭据 (register)"
+        echo -e "  ${GREEN}5.${PLAIN} 重载 Xray WireGuard 连接 (restart)"
+        echo -e "  ${YELLOW}0.${PLAIN} 返回"
+        local c=""
+        read_tty -p "请输入选项 [0-5]: " c || return 0
+        c=$(echo "$c" | tr -d ' \t\r\n')
+        case "$c" in
+            1) warp_show_container_wireguard ;;
+            2) warp_wg_test || true ;;
+            3) warp_wg_set_endpoint || true ;;
+            4) warp_wg_register || true ;;
+            5) restart_xray_only || true ;;
+            0|"") return 0 ;;
+            *) echo -e "${RED}输入无效！${PLAIN}" ;;
+        esac
+        echo ""
+        read_tty -p "按回车键继续..." _wgpause || break
+    done
+}
+
+manage_warp_wg() {
+    local sub="${1:-}"
+    case "$sub" in
+        "")
+            if [ "$_CALLER_NAME" = "warp" ]; then
+                warp_wg_print_help
+            else
+                warp_wg_menu
+            fi
+            ;;
+        status|info|show) warp_show_container_wireguard ;;
+        test|check) warp_wg_test ;;
+        endpoint|ep) warp_wg_set_endpoint "${2:-}" ;;
+        register|reg|renew) warp_wg_register ;;
+        restart|reload) restart_xray_only ;;
+        help|-h|--help) warp_wg_print_help ;;
+        *)
+            warp_wg_print_help
+            return 1
+            ;;
+    esac
 }
 
 warp_menu() {
@@ -4659,9 +5126,9 @@ manage_warp() {
     load_tunnel_meta
 
     if [ -z "$cli" ] || { [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; }; then
-        if [ "$TUNNEL_MODE" = "1" ] || [ -f /etc/xray/warp-tunnel.json ]; then
-            warp_show_container_wireguard
-            return 0
+        if [ "$TUNNEL_MODE" = "1" ] || [ -f "$WARP_CACHE_FILE" ] || { [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '.outbounds[]? | select(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1; }; then
+            manage_warp_wg "$@"
+            return $?
         fi
         echo -e "${RED}❌ 未检测到 warp-cli 客户端，请先安装 WARP (bash install.sh warp)！${PLAIN}"
         return 1
@@ -4827,6 +5294,102 @@ update_xm_script() {
     fi
 }
 
+reinstall_keep_params() {
+    local from_menu="${1:-0}"
+    [ $# -gt 0 ] && shift
+    local auto_yes=0 _a
+    for _a in "$@"; do
+        case "$_a" in
+            --yes|-y) auto_yes=1 ;;
+        esac
+    done
+
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未检测到现有部署配置文件 (${CONFIG})，无法执行保持参数重装！${PLAIN}"
+        return 1
+    fi
+
+    load_tunnel_meta
+    local mode_label uuid
+    uuid=$(get_inbound_field "" "uuid")
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        mode_label="容器/NAT 穿透模式 (Cloudflare Tunnel)"
+    elif [ "$CF_TUNNEL_ENABLED" = "1" ]; then
+        mode_label="标准原生 VPS + CF 隧道双模式"
+    else
+        mode_label="标准原生 VPS 模式"
+    fi
+
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "${GREEN}          一键保持当前参数重装 (同步最新脚本与配置结构)             ${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "  当前运行模式 : ${CYAN}${mode_label}${PLAIN}"
+    echo -e "  保留用户 UUID: ${CYAN}${uuid:-现有UUID}${PLAIN}"
+    echo -e "  保留配置项   : ${GREEN}端口 / 路径 / SSL 证书 / 隧道 Token / WARP / Hy2 / ECH / 自定义路由${PLAIN}"
+    echo -e "  更新内容     : ${YELLOW}拉取最新安装脚本、Xray 与规则库，按最新标准模板重建 config.json 与服务${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+
+    if [ "$auto_yes" -ne 1 ]; then
+        local confirm=""
+        read_tty -p "确认立即拉取最新脚本并保持当前参数无损重装？[Y/n]: " confirm || return 0
+        if [[ "$confirm" == "n" || "$confirm" == "N" ]]; then
+            echo -e "${YELLOW}已取消重装。${PLAIN}"
+            return 0
+        fi
+    fi
+
+    local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
+    local stage_dir rc=0 s
+    stage_dir=$(mktemp -d /tmp/xm-reinstall.XXXXXX)
+    mkdir -p "${stage_dir}/scripts"
+
+    if [ -n "${XM_REINSTALL_LOCAL_DIR:-}" ] && [ -f "${XM_REINSTALL_LOCAL_DIR}/install.sh" ]; then
+        cp -f "${XM_REINSTALL_LOCAL_DIR}/install.sh" "${stage_dir}/install.sh"
+        cp -f "${XM_REINSTALL_LOCAL_DIR}"/scripts/*.sh "${stage_dir}/scripts/"
+    else
+        echo -e "${CYAN}>>> 正在从 GitHub 拉取最新安装组件 (${repo_url})...${PLAIN}"
+        local req_scripts=("common.sh" "xm_ctl.sh")
+        if [ "$TUNNEL_MODE" = "1" ]; then
+            req_scripts+=("install_tunnel.sh")
+        else
+            req_scripts+=("install_warp.sh" "install_xray.sh" "install_cert.sh")
+        fi
+        if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/install.sh" -o "${stage_dir}/install.sh"; then
+            rm -rf "$stage_dir"
+            echo -e "${RED}❌ 下载 install.sh 失败，已中止重装（当前运行服务不受影响）！${PLAIN}"
+            return 1
+        fi
+        for s in "${req_scripts[@]}"; do
+            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/${s}" -o "${stage_dir}/scripts/${s}"; then
+                rm -rf "$stage_dir"
+                echo -e "${RED}❌ 下载 scripts/${s} 失败，已中止重装（当前运行服务不受影响）！${PLAIN}"
+                return 1
+            fi
+        done
+    fi
+
+    for s in "${stage_dir}/install.sh" "${stage_dir}"/scripts/*.sh; do
+        [ -f "$s" ] || continue
+        if ! bash -n "$s" 2>/dev/null; then
+            rm -rf "$stage_dir"
+            echo -e "${RED}❌ 脚本语法校验失败 ($(basename "$s"))，已安全中止重装！${PLAIN}"
+            return 1
+        fi
+        chmod +x "$s"
+    done
+
+    REINSTALL_MODE=1 bash "${stage_dir}/install.sh" reinstall || rc=$?
+    rm -rf "$stage_dir"
+    [ "$rc" -eq 0 ] || return "$rc"
+
+    if [ "$from_menu" = "1" ] && [ -x /usr/local/bin/xm ]; then
+        echo ""
+        read_tty -p "按回车键加载新版 xm 管理控制台..." _rpause || exit 0
+        exec /usr/local/bin/xm
+    fi
+    return 0
+}
+
 cert_show_status() {
     local active_cert=""
     [ -f "$CONFIG" ] && active_cert=$(get_inbound_field "xhttp-cdn-443-in" "cert")
@@ -4914,7 +5477,11 @@ manage_cert() {
                 return 1
             fi
             /root/.acme.sh/acme.sh --cron --force
-            is_systemd && systemctl is-active --quiet xray && restart_xray
+            if is_systemd && systemctl is-active --quiet xray; then
+                restart_xray_only
+            elif is_proc_alive xray; then
+                restart_xray_only
+            fi
             ;;
         issue|standalone|dns|ip)
             local tmp_dir
@@ -5433,7 +6000,10 @@ EOF
                 echo "[Socket]"
                 echo "ListenStream="
                 echo "ListenStream=0.0.0.0:${new_port}"
-                [ -f /proc/net/if_inet6 ] && echo "ListenStream=[::]:${new_port}"
+                if [ -f /proc/net/if_inet6 ]; then
+                    echo "BindIPv6Only=ipv6-only"
+                    echo "ListenStream=[::]:${new_port}"
+                fi
             } > /etc/systemd/system/ssh.socket.d/zz-xm-ssh.conf
             chmod 644 /etc/systemd/system/ssh.socket.d/zz-xm-ssh.conf
             systemctl daemon-reload
@@ -5627,30 +6197,32 @@ menu() {
             echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
         elif command -v warp-cli >/dev/null 2>&1; then
             echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp)"
-        elif [ -f /etc/xray/warp-tunnel.json ]; then
+        elif [ -f "$WARP_CACHE_FILE" ]; then
             echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
         else
             echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp) ${YELLOW}[未安装]${PLAIN}"
         fi
-        echo -e " ${GREEN}16.${PLAIN} 更新 xm 管理脚本到最新版 (update-script)"
-        echo -e " ${GREEN}17.${PLAIN} SSH 端口修改与仅密钥登录加固 (ssh)"
-        echo -e " ${GREEN}18.${PLAIN} 管理分流路由与 WARP 多出口 (route)"
+        echo -e " ${GREEN}16.${PLAIN} 仅更新 xm 管理脚本 (update-script)"
+        echo -e " ${GREEN}17.${PLAIN} 一键保持当前参数重装同步最新配置 (reinstall)"
+        echo -e " ${GREEN}18.${PLAIN} SSH 端口修改与仅密钥登录加固 (ssh)"
+        echo -e " ${GREEN}19.${PLAIN} 管理分流路由与 WARP 多出口 (route)"
         if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
-            echo -e " ${GREEN}19.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启]${PLAIN}"
+            echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启]${PLAIN}"
         else
-            echo -e " ${GREEN}19.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${YELLOW}[未开启]${PLAIN}"
+            echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${YELLOW}[未开启]${PLAIN}"
         fi
         load_ech_meta
         local _ech_badges=()
         ech_is_direct_enabled && _ech_badges+=("直连:开") || _ech_badges+=("直连:关")
         ech_is_hy2_enabled && _ech_badges+=("Hy2:开") || _ech_badges+=("Hy2:关")
         [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
-        echo -e " ${GREEN}20.${PLAIN} 管理 TLS ECH 加密 SNI (ech) ${CYAN}[${_ech_badges[*]}]${PLAIN}"
+        echo -e " ${GREEN}21.${PLAIN} 管理 TLS ECH 加密 SNI (ech) ${CYAN}[${_ech_badges[*]}]${PLAIN}"
+        echo -e " ${GREEN}22.${PLAIN} 导出全节点 Base64 聚合订阅 (sub)"
         echo -e "--------------------------------------------------"
-        echo -e " ${RED}21.${PLAIN} 彻底卸载清理组件 (uninstall)"
+        echo -e " ${RED}23.${PLAIN} 彻底卸载清理组件 (uninstall)"
         echo -e " ${YELLOW}0.${PLAIN} 退出菜单"
         echo -e "${BLUE}==================================================${PLAIN}"
-        read_tty -p "请输入选项 [0-21]: " choice
+        read_tty -p "请输入选项 [0-23]: " choice
         case "$choice" in
             1) show_info ;;
             2) start_xray ;;
@@ -5674,11 +6246,13 @@ menu() {
             14) manage_cert ;;
             15) manage_warp ;;
             16) update_xm_script 1 ;;
-            17) manage_ssh ;;
-            18) manage_routes; continue ;;
-            19) manage_hy2; continue ;;
-            20) manage_ech; continue ;;
-            21) uninstall_xray ;;
+            17) reinstall_keep_params 1 ;;
+            18) manage_ssh ;;
+            19) manage_routes; continue ;;
+            20) manage_hy2; continue ;;
+            21) manage_ech; continue ;;
+            22) show_sub ;;
+            23) uninstall_xray ;;
             0) exit 0 ;;
             *) echo -e "${RED}输入无效，请重新输入！${PLAIN}" ;;
         esac
@@ -5698,9 +6272,11 @@ fi
 
 case "${1:-}" in
     info) show_info ;;
+    sub|subscription) show_sub "${2:-}" ;;
     start) start_xray ;;
     stop) stop_xray ;;
     restart|res) restart_xray ;;
+    reload|reload-xray) restart_xray_only ;;
     status) status_xray ;;
     log) show_log ;;
     loglevel) set_loglevel "${2:-}" ;;
@@ -5710,8 +6286,10 @@ case "${1:-}" in
     cert) manage_cert "${2:-}" ;;
     warp) shift; manage_warp "$@" ;;
     update-core) upgrade_core ;;
+    update-cloudflared|upgrade-cloudflared) upgrade_cloudflared ;;
     update-geo) upgrade_geo ;;
     update-script|self-update|upgrade-script) update_xm_script 0 ;;
+    reinstall|rebuild) shift; reinstall_keep_params 0 "$@" ;;
     geo) shift; manage_geo "$@" ;;
     geo-cron) shift; set_geo_schedule_cli "$@" ;;
     test) test_config ;;

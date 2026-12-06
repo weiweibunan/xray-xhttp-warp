@@ -13,7 +13,7 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
         echo ">>> 检测到当前为非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
         _ELEVATE_ENV=()
-        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID; do
+        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID REINSTALL_MODE; do
             if [ "${!_v+set}" = "set" ]; then
                 _ELEVATE_ENV+=("${_v}=${!_v}")
             fi
@@ -161,6 +161,43 @@ install_all() {
     echo -e "${GREEN}==================================================${PLAIN}"
 }
 
+reinstall_existing() {
+    if [ ! -f "$XRAY_CONFIG" ]; then
+        log_err "❌ 未检测到现有部署配置文件 (${XRAY_CONFIG})，无法执行保持参数重装！请先选择模式 1 或 2 进行首次安装。"
+        exit 1
+    fi
+
+    export REINSTALL_MODE=1
+    local tun_mode="0"
+    if [ -f "$TUNNEL_CONF" ]; then
+        tun_mode=$(grep -E '^TUNNEL_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+    fi
+
+    echo -e "\n${BLUE}====================================================================${PLAIN}"
+    echo -e "${GREEN}>>> 启动一键保持当前参数无损重装 (同步最新脚本、内核与配置结构)...${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+
+    if [ "$tun_mode" = "1" ]; then
+        log_info ">>> 检测到当前为【容器/NAT 穿透模式】，正在保持现有参数重装..."
+        install_tunnel_only
+    else
+        if ! is_systemd; then
+            log_err "❌ 原生 VPS 模式需要 Systemd 环境；容器环境请检查 /etc/xray/tunnel.conf 或使用 tunnel 模式。"
+            exit 1
+        fi
+        log_info ">>> 检测到当前为【标准原生 VPS 模式】，正在保持现有参数重装..."
+        enable_bbr
+        if command -v warp-cli >/dev/null 2>&1 || [ -f /etc/systemd/system/warp-proxy-autoconnect.service ]; then
+            install_warp_only
+        fi
+        install_xray_only
+    fi
+
+    echo -e "\n${GREEN}====================================================================${PLAIN}"
+    echo -e "${GREEN}🎉 一键保持当前参数重装完成！节点参数与高级配置均已完整保留。${PLAIN}"
+    echo -e "${GREEN}====================================================================${PLAIN}"
+}
+
 uninstall_all() {
     local auto_yes=0 purge_cert=0 _arg confirm=""
     for _arg in "$@"; do
@@ -243,23 +280,25 @@ show_menu() {
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e " ${GREEN}1.${PLAIN} 一键全套安装 (证书 + BBR + WARP + 原生双栈 + 可选CF隧道) [原生VPS推荐]"
         echo -e " ${GREEN}2.${PLAIN} 容器/NAT穿透模式 (Cloudflare 隧道入栈 + 仅部署优选节点) [容器/无端口推荐]"
-        echo -e " ${GREEN}3.${PLAIN} 仅安装 Cloudflare 官方 WARP (SOCKS5 40000 端口)"
-        echo -e " ${GREEN}4.${PLAIN} 仅安装 Xray (原生双栈 + 可选CF隧道 + AI 分流网关)"
-        echo -e " ${GREEN}5.${PLAIN} 申请 / 管理 SSL 证书 (集成官方 acme.sh)"
-        echo -e " ${GREEN}6.${PLAIN} 开启/检查系统 TCP BBR 加速"
+        echo -e " ${GREEN}3.${PLAIN} 一键保持当前参数重装升级 (同步最新脚本与配置结构) [已装升级推荐]"
+        echo -e " ${GREEN}4.${PLAIN} 仅安装 Cloudflare 官方 WARP (SOCKS5 40000 端口)"
+        echo -e " ${GREEN}5.${PLAIN} 仅安装 Xray (原生双栈 + 可选CF隧道 + AI 分流网关)"
+        echo -e " ${GREEN}6.${PLAIN} 申请 / 管理 SSL 证书 (集成官方 acme.sh)"
+        echo -e " ${GREEN}7.${PLAIN} 开启/检查系统 TCP BBR 加速"
         echo -e "--------------------------------------------------------------------"
-        echo -e " ${RED}7.${PLAIN} 彻底卸载清理全套组件"
+        echo -e " ${RED}8.${PLAIN} 彻底卸载清理全套组件"
         echo -e " ${YELLOW}0.${PLAIN} 退出向导"
         echo -e "${BLUE}====================================================================${PLAIN}"
-        read_tty -p "请输入选项 [0-7]: " choice || exit 0
+        read_tty -p "请输入选项 [0-8]: " choice || exit 0
         case "$choice" in
             1) install_all; break ;;
             2) install_tunnel_only; break ;;
-            3) install_warp_only; break ;;
-            4) install_xray_only; break ;;
-            5) install_cert_only ;;
-            6) enable_bbr; echo ""; read_tty -p "按回车键返回主菜单..." _pause || break ;;
-            7) uninstall_all; break ;;
+            3) reinstall_existing; break ;;
+            4) install_warp_only; break ;;
+            5) install_xray_only; break ;;
+            6) install_cert_only ;;
+            7) enable_bbr; echo ""; read_tty -p "按回车键返回主菜单..." _pause || break ;;
+            8) uninstall_all; break ;;
             0) exit 0 ;;
             *) log_err "输入无效，请重新输入！"; sleep 1 ;;
         esac
@@ -269,6 +308,7 @@ show_menu() {
 case "${1:-}" in
     all) install_all ;;
     tunnel|container) install_tunnel_only ;;
+    reinstall|rebuild) reinstall_existing ;;
     warp) install_warp_only ;;
     xray) install_xray_only ;;
     cert) install_cert_only "${2:-}" ;;
