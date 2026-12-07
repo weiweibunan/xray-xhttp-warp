@@ -127,9 +127,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm sub [base64\|raw]` | 一键导出当前全部活跃节点的合并 Base64 订阅串（客户端粘贴一次即可导入全部节点） |
 | `xm restart` / `xm reload` | 安全校验配置并重启全部服务（`xm reload` 仅无损重载 Xray，不中断 Cloudflare Tunnel） |
 | `xm status` | 查看 Xray 及隧道运行状态 |
-| `xm online [-r]` | 零日志瞬时查看在线设备 IP 与各通道活跃连接数（自动区分直连设备与 CF 边缘回源；加 `-r` 可穿透识别 CDN/隧道背后的真实客户端 IP） |
-| `xm trace [-d] [词]` | 阅后即焚实时分流透视镜：纯内存管道高亮显示 `目标域名 -> 命中出口`，支持 `-d` 同域名去重与关键词过滤，退出自动还原无痕并焚毁缓冲 |
-| `xm log` | 实时查看日志（默认 `loglevel` 为 `error` 仅记录错误，排查分流推荐优先用无痕 `xm trace`） |
+| `xm log` | 实时查看日志（默认 `loglevel` 为 `error` 仅记录错误，需看连接明细请先调为 `info`） |
 | `xm loglevel <级别>` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
 | `xm uuid [UUID]` | 更换或自定义指定用户 UUID（无参数时支持回车随机新建或输入旧 UUID 复用） |
 | `xm tunnel` | （原生 VPS 模式）可选开启、更新、查看或关闭附加 Cloudflare Tunnel 隧道 |
