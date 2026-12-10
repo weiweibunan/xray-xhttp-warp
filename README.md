@@ -135,7 +135,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm ech` | TLS ECH (加密 SNI) 三开关独立管理（**默认全开**，订阅自动附带 `&ech=`；可随时按需控制直连 `xm ech direct on\|off`、Hy2 `xm ech hy2 on\|off`、优选 `xm ech cdn on\|off`，支持 `rotate` 轮换与 `test` 沙箱自检） |
 | `xm token` | 更新 Cloudflare Tunnel Token 密钥与域名（纯隧道模式 / 已开启附加隧道时） |
 | `xm cert` | 证书管理（`xm cert status` 查看、`xm cert issue` 申请/更换并应用、`xm cert renew` 强制续期） |
-| `xm bbr` | 一键开启/检查系统 TCP BBR 拥塞控制加速 |
+| `xm bbr` | 一键开启/检查系统 TCP BBR + fq，并同步调优网络参数（`rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` ≥16MB 以满足 QUIC 缓冲需求、`tcp_fastopen=3`、`tcp_notsent_lowat=131072`；仅调高不调低，写入 `/etc/sysctl.d/99-xray-tune.conf`，受限容器自动跳过） |
 | `xm ssh [端口]` | 修改 SSH 端口（默认 `38291`）、放行本机防火墙并开启仅密钥登录（无公钥时支持自动生成 Ed25519 密钥对或粘贴公钥） |
 | `xm route` | 管理 Xray 多模式分流与 WARP 三出口（`v6v4` IPv6优先回退IPv4 / `v6` 严格纯IPv6 / `v4` 纯IPv4 / `direct` / `block`，支持组合规则 `combo`、优先级 `move` 及解析策略） |
 | `xm update-core` | 比对版本并校验 SHA256 升级 Xray 官方最新核心（已安装 `cloudflared` 时同步检查升级） |
