@@ -6207,12 +6207,14 @@ migrate_print_help() {
 
 功能:
   读取当前节点的有效参数（UUID、XHTTP 端口与路径、直连/优选 ECH 密钥对与开关、
-  Hysteria2 端口/认证密码/Salamander 混淆密码/独立 ECH 密钥对），导出一条完整可读的
+  Hysteria2 端口/认证密码/Salamander 混淆密码/BBR 档位/UDP 端口跳跃/独立 ECH 密钥对、
+  Cloudflare Tunnel 参数，以及自定义分流策略与规则 --routing-b64），导出一条完整可读的
   在线明文安装/跨机迁移命令。
 
 选项:
   --reissue-cert   附带 --reissue-cert（默认开启：执行时先弹出证书申请菜单，签完后其余配置全自动完成）
   --keep-cert      不附带 --reissue-cert（目标机已有 /etc/xray/cert 有效证书时直接复用，无证书时再弹菜单）
+  --no-routing     不导出自定义分流规则（目标机使用标准默认分流）
   --oneline        输出为单行命令（默认按参数分组以 \ 换行格式化，方便阅读和手工修改）
   --raw            仅输出纯命令本身（不打印外框与说明文字，方便脚本重定向）
   -h, --help       显示本帮助信息
@@ -6220,11 +6222,12 @@ EOF
 }
 
 export_migrate_command() {
-    local reissue_cert=1 oneline=0 raw_only=0
+    local reissue_cert=1 include_routing=1 oneline=0 raw_only=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --reissue-cert) reissue_cert=1; shift ;;
             --keep-cert) reissue_cert=0; shift ;;
+            --no-routing) include_routing=0; shift ;;
             --oneline|--single-line) oneline=1; shift ;;
             --raw|-q|--quiet) raw_only=1; shift ;;
             help|-h|--help) migrate_print_help; return 0 ;;
@@ -6265,6 +6268,37 @@ export_migrate_command() {
 
     local -a cmd_groups=()
     local has_hy2=0 hy2_port="" hy2_auth="" hy2_obfs="" hy2_cc="" hy2_bbr_prof="" hy2_b_up="" hy2_b_down="" hy2_brutal_pair="" hy2_cc_badge="BBR:standard" hy2_hop_range="" hy2_ech_keys="" dir_ech_keys=""
+    local has_opt_cf=0 has_custom_route=0 route_b64="" route_ds="AsIs" route_cnt=0
+
+    if [ "$include_routing" -eq 1 ]; then
+        if jq -e '
+            ((([(.outbounds // [])[].tag] | index("warp-ipv6-out")) != null) or (([(.outbounds // [])[].tag] | index("warp-out")) != null)) as $has_warp
+            | (
+                [{"type":"field","outboundTag":"block","ip":["geoip:private"]}]
+                + (if $has_warp then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
+                + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
+              ) as $def_rules
+            | ((.routing.domainStrategy // "AsIs") != "AsIs")
+              or (((.routing.rules // []) | map(({"type":"field"} + .) | if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)) != $def_rules)
+        ' "$CONFIG" >/dev/null 2>&1; then
+            local route_compact
+            route_compact=$(jq -c '{
+                domainStrategy: (.routing.domainStrategy // "AsIs"),
+                rules: [(.routing.rules // [])[] | ({"type":"field"} + .) | if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end]
+            }' "$CONFIG" 2>/dev/null || true)
+            if [ -n "$route_compact" ]; then
+                route_b64=$(printf '%s' "$route_compact" | base64 2>/dev/null | tr -d ' \t\r\n' || true)
+                if [ -z "$route_b64" ] && command -v openssl >/dev/null 2>&1; then
+                    route_b64=$(printf '%s' "$route_compact" | openssl base64 -A 2>/dev/null | tr -d ' \t\r\n' || true)
+                fi
+                if [ -n "$route_b64" ]; then
+                    has_custom_route=1
+                    route_ds=$(printf '%s' "$route_compact" | jq -r '.domainStrategy // "AsIs"')
+                    route_cnt=$(printf '%s' "$route_compact" | jq -r '(.rules // []) | length')
+                fi
+            fi
+        fi
+    fi
 
     if [ "$TUNNEL_MODE" = "1" ]; then
         local local_port path_xt
@@ -6365,6 +6399,21 @@ export_migrate_command() {
                 cmd_groups+=("--hy2-ech off")
             fi
         fi
+
+        if [ "$CF_TUNNEL_ENABLED" = "1" ] && [ -n "$CF_TUNNEL_DOMAIN" ] && [ -n "$TUNNEL_TOKEN" ]; then
+            local opt_port opt_path_xt
+            opt_port="${CF_LOCAL_PORT:-$(get_inbound_field "xhttp-tunnel-in" "port")}"
+            [ -z "$opt_port" ] && opt_port="8080"
+            opt_path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
+            [ -z "$opt_path_xt" ] && opt_path_xt="/${uuid}-xt"
+            has_opt_cf=1
+            cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${opt_port} --path-xt $(xm_shell_quote "$opt_path_xt")")
+            cmd_groups+=("--cf-token $(xm_shell_quote "$TUNNEL_TOKEN")")
+        fi
+    fi
+
+    if [ "$has_custom_route" -eq 1 ] && [ -n "$route_b64" ]; then
+        cmd_groups+=("--routing-b64 $(xm_shell_quote "$route_b64")")
     fi
 
     local formatted="" idx total="${#cmd_groups[@]}"
@@ -6400,6 +6449,16 @@ export_migrate_command() {
         else
             echo -e "  Hysteria2    : ${CYAN}当前未启用${PLAIN}"
         fi
+        if [ "$has_opt_cf" -eq 1 ]; then
+            echo -e "  附加隧道     : ${GREEN}已包含 Cloudflare Tunnel (${CF_TUNNEL_DOMAIN})${PLAIN}"
+        fi
+    fi
+    if [ "$include_routing" -eq 0 ]; then
+        echo -e "  分流规则     : ${YELLOW}已按 --no-routing 跳过导出 (目标机将使用默认标准分流)${PLAIN}"
+    elif [ "$has_custom_route" -eq 1 ]; then
+        echo -e "  分流规则     : ${GREEN}已包含自定义分流 (domainStrategy=${route_ds}, 共 ${route_cnt} 条规则 -> --routing-b64)${PLAIN}"
+    else
+        echo -e "  分流规则     : ${CYAN}默认标准分流 (目标机自动初始化)${PLAIN}"
     fi
     echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
     echo -e "${CYAN}📋 复制以下完整明文命令到新服务器（或重装后的本机）直接粘贴执行：${PLAIN}\n"

@@ -519,7 +519,9 @@ if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
     log_ok "✅ [参数迁移] 已还原 Hysteria2 节点 (${HY2_PORT}/udp + ${HY2_CC_DESC}$( [ -n "$HY2_OBFS" ] && printf ' + Salamander混淆' || printf ' (无混淆)' )$( [ -n "$HY2_ECH_KEYS" ] && printf ' + 独立ECH密钥' || true ))"
 fi
 
-if [ "${MIGRATE_CLI_MODE:-0}" != "1" ]; then
+if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    apply_migrated_routing "$TMP_CFG"
+else
     merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "native" "$PORT_H3" "$CERT" "$KEY"
 fi
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"

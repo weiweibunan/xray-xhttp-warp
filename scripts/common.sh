@@ -930,6 +930,8 @@ print_install_cli_help() {
   --cf-port <端口>            (隧道模式/附加隧道) 指定本地回源监听端口 (默认 8080)
   --cf-token <Token>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel Token
   --path-xt <路径>            (隧道模式/附加隧道) 指定隧道节点 XHTTP 路径
+  --routing-b64 <Base64>      指定自定义分流规则紧凑 Base64 串 (.routing: domainStrategy + rules，由 xm migrate 自动导出)
+  --routing-json <JSON>       指定自定义分流规则原始 JSON 对象 (与 --routing-b64 等价，便于手工编写)
 EOF
 }
 
@@ -1205,6 +1207,26 @@ parse_install_cli_args() {
                 export MIGRATE_CLI_MODE=1 MIGRATE_PATH_XT="$norm"
                 shift
                 ;;
+            --routing-b64)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n')
+                if [ -z "$val" ] || [[ ! "$val" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then
+                    log_err "❌ --routing-b64 格式无效（需有效的 Base64 编码字符串）！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_ROUTING_B64="$val" MIGRATE_ROUTING_JSON=""
+                shift
+                ;;
+            --routing-json)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d '\r\n')
+                if [ -z "$val" ]; then
+                    log_err "❌ --routing-json 参数不能为空！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_ROUTING_JSON="$val" MIGRATE_ROUTING_B64=""
+                shift
+                ;;
             *)
                 log_err "❌ 未知安装参数: ${opt}（执行 'bash install.sh --help' 查看支持的参数）"
                 exit 1
@@ -1283,6 +1305,102 @@ EOF
     fi
 }
 
+decode_base64_str() {
+    local raw="${1:-}" pad_mod
+    raw=$(printf '%s' "$raw" | tr -d ' \t\r\n' | tr '_-' '/+')
+    [ -n "$raw" ] || return 1
+    pad_mod=$(( ${#raw} % 4 ))
+    if [ "$pad_mod" -eq 2 ]; then
+        raw="${raw}=="
+    elif [ "$pad_mod" -eq 3 ]; then
+        raw="${raw}="
+    elif [ "$pad_mod" -eq 1 ]; then
+        return 1
+    fi
+    if printf '%s' "$raw" | base64 -d 2>/dev/null; then
+        return 0
+    fi
+    if command -v openssl >/dev/null 2>&1 && printf '%s' "$raw" | openssl base64 -d -A 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+# 在 --routing-b64 / --routing-json 参数迁移模式下还原自定义分流规则，自动兼容跨模式出站标签并执行 Xray 语法沙箱校验
+apply_migrated_routing() {
+    local new_cfg="$1"
+    [ -n "${MIGRATE_ROUTING_B64:-}${MIGRATE_ROUTING_JSON:-}" ] || return 0
+    [ -f "$new_cfg" ] && command -v jq >/dev/null 2>&1 || return 0
+
+    local raw_json="" norm_rt=""
+    if [ -n "${MIGRATE_ROUTING_B64:-}" ]; then
+        if ! raw_json=$(decode_base64_str "$MIGRATE_ROUTING_B64") || [ -z "$raw_json" ]; then
+            log_warn "⚠️ [参数迁移] --routing-b64 Base64 解码失败，已自动回退使用默认标准分流。"
+            return 0
+        fi
+    else
+        raw_json="${MIGRATE_ROUTING_JSON:-}"
+    fi
+
+    norm_rt=$(printf '%s' "$raw_json" | jq -c '
+        if (type == "object") and (has("routing") and (.routing | type == "object")) then .routing else . end
+    ' 2>/dev/null || true)
+
+    if [ -z "$norm_rt" ] || ! printf '%s' "$norm_rt" | jq -e '
+        (type == "object")
+        and ((.rules // null) | type == "array")
+        and (((.domainStrategy // "AsIs") as $ds | ["AsIs", "IPIfNonMatch", "IPOnDemand"] | index($ds)) != null)
+    ' >/dev/null 2>&1; then
+        log_warn "⚠️ [参数迁移] 自定义分流规则 JSON 结构无效（需包含合法 domainStrategy 与 rules 数组），已回退使用默认标准分流。"
+        return 0
+    fi
+
+    local merged_tmp="${new_cfg}.routing.json" dropped_cnt=0 final_ds="" final_cnt=0
+    dropped_cnt=$(jq -r --argjson rt "$norm_rt" '
+        ([(.outbounds // [])[].tag]) as $valid_outs
+        | [($rt.rules // [])[]
+            | (if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+            | select(
+                (((.outboundTag // "") == "") and ((.balancerTag // "") != ""))
+                or (((.outboundTag // "") as $ot | ($valid_outs | index($ot))) != null)
+                | not
+              )
+          ] | length
+    ' "$new_cfg" 2>/dev/null || echo 0)
+
+    if jq --argjson rt "$norm_rt" '
+        ([(.outbounds // [])[].tag]) as $valid_outs
+        | .routing.domainStrategy = ($rt.domainStrategy // "AsIs")
+        | .routing.rules = (
+            [($rt.rules // [])[]
+              | ({"type": "field"} + .)
+              | (if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+              | select(
+                  (((.outboundTag // "") == "") and ((.balancerTag // "") != ""))
+                  or (((.outboundTag // "") as $ot | ($valid_outs | index($ot))) != null)
+                )
+            ]
+          )
+        | if (.routing.domainStrategy == "IPIfNonMatch") and ((.outbounds[0].tag // "") == "direct") then
+            .routing.rules |= map(select((.outboundTag == "direct" and .network == "tcp,udp" and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | not))
+          elif (.routing.domainStrategy == "AsIs") and ((.outbounds[0].tag // "") == "direct") and ([(.routing.rules // [])[] | select(.outboundTag == "direct" and .network == "tcp,udp" and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1))] | length == 0) then
+            .routing.rules += [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
+          else . end
+    ' "$new_cfg" > "$merged_tmp" 2>/dev/null && \
+       XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$merged_tmp" >/dev/null 2>&1; then
+        mv -f "$merged_tmp" "$new_cfg"
+        final_ds=$(jq -r '.routing.domainStrategy // "AsIs"' "$new_cfg" 2>/dev/null || echo "AsIs")
+        final_cnt=$(jq -r '(.routing.rules // []) | length' "$new_cfg" 2>/dev/null || echo 0)
+        if [ "${dropped_cnt:-0}" -gt 0 ]; then
+            log_warn "⚠️ [参数迁移] 目标环境当前未启用对应出站，已自动跳过 ${dropped_cnt} 条不兼容分流规则。"
+        fi
+        log_ok "✅ [参数迁移] 已还原自定义分流规则 (domainStrategy=${final_ds}, 共 ${final_cnt} 条规则)"
+    else
+        rm -f "$merged_tmp"
+        log_warn "⚠️ [参数迁移] 自定义分流规则未通过 Xray 内核语法校验，已自动回退使用默认标准分流。"
+    fi
+}
+
 # 重跑安装脚本生成新配置时，可选迁移旧配置中的高级自定义项（Hysteria2 节点、ECH 密钥、自定义分流规则），
 # 校验失败时自动回退全新基础配置，确保重装既不丢高级设置也绝不破坏可用性。
 merge_preserved_xray_state() {
@@ -1320,13 +1438,14 @@ merge_preserved_xray_state() {
         has_custom_log=1
     fi
     if jq -e '
-        ((.routing.domainStrategy // "AsIs") != "AsIs")
-        or (([(.routing.rules // [])[] | select(
-            ((.outboundTag == "block") and (.ip == ["geoip:private"]) and ((keys - ["type","outboundTag","ip"]) | length == 0))
-            or ((.outboundTag == "warp-ipv6-out") and (.domain == ["geosite:openai","geosite:google-deepmind"]) and ((keys - ["type","outboundTag","domain"]) | length == 0))
-            or ((.outboundTag == "direct") and (.network == "tcp,udp") and ((keys - ["type","outboundTag","network"]) | length == 0))
-            | not
-        )] | length) > 0)
+        ((([(.outbounds // [])[].tag] | index("warp-ipv6-out")) != null) or (([(.outbounds // [])[].tag] | index("warp-out")) != null)) as $has_warp
+        | (
+            [{"type":"field","outboundTag":"block","ip":["geoip:private"]}]
+            + (if $has_warp then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
+            + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
+          ) as $def_rules
+        | ((.routing.domainStrategy // "AsIs") != "AsIs")
+          or (((.routing.rules // []) | map(({"type":"field"} + .) | if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)) != $def_rules)
     ' "$old_cfg" >/dev/null 2>&1; then
         has_custom_route=1
     fi

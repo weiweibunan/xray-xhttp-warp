@@ -116,7 +116,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
   ```bash
   xm migrate
   ```
-  > 在原机器执行 `xm migrate`（或 `xm migrate --keep-cert` / `--oneline` / `--raw`），自动读取当前 UUID、端口与 XHTTP 路径、TLS ECH 服务端密钥对、Hysteria2 端口/认证密码/Salamander 混淆密码/拥塞控制与 BBR 档位/UDP 端口跳跃范围/独立 ECH 密钥对，生成一条完整可读的 `bash <(curl ...) all ...` 明文安装命令。默认带 `--reissue-cert`：在新服务器或重装后粘贴运行，会先弹出 SSL 证书申请菜单（支持 80 端口或 DNS API），签完证书后其余全部节点参数自动还原，客户端无需更换密钥与混淆配置。
+  > 在原机器执行 `xm migrate`（或 `xm migrate --keep-cert` / `--no-routing` / `--oneline` / `--raw`），自动读取当前 UUID、端口与 XHTTP 路径、TLS ECH 服务端密钥对、Hysteria2 端口/认证密码/Salamander 混淆密码/拥塞控制与 BBR 档位/UDP 端口跳跃范围/独立 ECH 密钥对，以及自定义分流策略与规则（`--routing-b64` 紧凑防换行编码），生成一条完整可读的 `bash <(curl ...) all ...` 明文安装命令。默认带 `--reissue-cert`：在新服务器或重装后粘贴运行，会先弹出 SSL 证书申请菜单（支持 80 端口或 DNS API），签完证书后其余全部节点参数与分流规则自动还原，客户端无需更换密钥与混淆配置。
 
 ---
 
@@ -150,7 +150,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm geo-cron` | 设置/查看/关闭规则库定时自动更新（`daily` / `weekly` / `days <N>` / `off`） |
 | `xm update-script` | 从 GitHub 在线更新 `xm`（含 `warp` 兼容入口）管理脚本自身，不影响运行中配置 |
 | `xm reinstall [-y]` | 拉取最新全套脚本，保持当前 UUID、端口、证书、隧道、WARP、Hy2、ECH 与自定义路由参数不变，一键重建同步最新配置结构 |
-| `xm migrate [选项]` | 导出当前节点的完整明文在线重装/跨机迁移命令（完整保留 UUID、端口/路径、ECH 密钥对、Hy2 密码与 Salamander 混淆；默认带 `--reissue-cert` 弹出证书申请菜单后自动完成全部配置，支持 `--keep-cert` / `--oneline` / `--raw`） |
+| `xm migrate [选项]` | 导出当前节点的完整明文在线重装/跨机迁移命令（完整保留 UUID、端口/路径、ECH 密钥对、Hy2 密码/混淆/跳跃及自定义分流规则 `--routing-b64`；默认带 `--reissue-cert` 弹出证书申请菜单后自动完成全部配置，支持 `--keep-cert` / `--no-routing` / `--oneline` / `--raw`） |
 | `xm test` | 校验 `/etc/xray/config.json` 语法正确性 |
 | `xm uninstall` | 彻底卸载服务与清理配置 |
 

@@ -460,7 +460,9 @@ cat > "$TMP_CFG" << JSON
 }
 JSON
 
-if [ "${MIGRATE_CLI_MODE:-0}" != "1" ]; then
+if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    apply_migrated_routing "$TMP_CFG"
+else
     merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "tunnel" "0" "" ""
 fi
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
