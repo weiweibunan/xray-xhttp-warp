@@ -39,7 +39,7 @@ if [ "$_INSTALL_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
         else
             _TMP_SELF=$(mktemp /tmp/xray-install.XXXXXX.sh)
             trap 'rm -f "$_TMP_SELF"' EXIT
-            if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/install.sh" -o "$_TMP_SELF"; then
+            if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/install.sh?_ts=$(date +%s)" -o "$_TMP_SELF"; then
                 rm -f "$_TMP_SELF"
                 echo "❌ 下载安装脚本进行 sudo 提权失败！请先执行 'sudo -i' 切换到 root 后重试。" >&2
                 exit 1
@@ -71,7 +71,7 @@ if [ -f "${SCRIPT_DIR}/scripts/common.sh" ]; then
     . "${SCRIPT_DIR}/scripts/common.sh"
 else
     TMP_STAGE_DIR=$(mktemp -d /tmp/xray-stage.XXXXXX)
-    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/scripts/common.sh" -o "${TMP_STAGE_DIR}/common.sh"; then
+    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/scripts/common.sh?_ts=$(date +%s)" -o "${TMP_STAGE_DIR}/common.sh"; then
         echo "❌ 下载公共函数库 scripts/common.sh 失败！"
         exit 1
     fi

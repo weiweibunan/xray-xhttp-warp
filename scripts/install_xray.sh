@@ -600,16 +600,21 @@ if command -v jq >/dev/null 2>&1; then
         open_firewall_port udp "$_PRESERVED_HY2_PORT"
         if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
             if [ "${MIGRATE_HY2_HOP:-}" = "off" ]; then
-                hy2_hop_teardown_common
-            elif [ -n "${MIGRATE_HY2_HOP:-}" ]; then
-                hy2_hop_setup_common "$MIGRATE_HY2_HOP" "$_PRESERVED_HY2_PORT" "$PORT_H3" || true
+                hy2_hop_disable_common
+            else
+                hy2_hop_setup_common "${MIGRATE_HY2_HOP:-$HY2_HOP_DEFAULT_RANGE}" "$_PRESERVED_HY2_PORT" "$PORT_H3" || true
             fi
         elif [ -f "$HY2_HOP_CONF" ]; then
             _SAVED_HOP_EN=$(grep -E '^HY2_HOP_ENABLED=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+            _SAVED_HOP_DIS=$(grep -E '^HY2_HOP_DISABLED=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
             _SAVED_HOP_RG=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
-            if [ "$_SAVED_HOP_EN" = "1" ] && [ -n "$_SAVED_HOP_RG" ]; then
-                hy2_hop_setup_common "$_SAVED_HOP_RG" "$_PRESERVED_HY2_PORT" "$PORT_H3" || true
+            if [ "$_SAVED_HOP_DIS" = "1" ] || [ "$_SAVED_HOP_EN" = "0" ]; then
+                hy2_hop_disable_common
+            else
+                hy2_hop_setup_common "${_SAVED_HOP_RG:-$HY2_HOP_DEFAULT_RANGE}" "$_PRESERVED_HY2_PORT" "$PORT_H3" || true
             fi
+        else
+            hy2_hop_setup_common "$HY2_HOP_DEFAULT_RANGE" "$_PRESERVED_HY2_PORT" "$PORT_H3" || true
         fi
     else
         hy2_hop_teardown_common

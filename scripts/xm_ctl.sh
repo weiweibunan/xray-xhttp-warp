@@ -1546,14 +1546,19 @@ hy2_ensure_cert() {
 
 hy2_load_hop_meta() {
     HY2_HOP_ENABLED="0"
+    HY2_HOP_DISABLED="0"
     HY2_HOP_RANGE=""
     HY2_HOP_TARGET=""
     if [ -f "$HY2_HOP_CONF" ]; then
-        local _en _rg _tg
+        local _en _dis _rg _tg
         _en=$(grep -E '^HY2_HOP_ENABLED=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        _dis=$(grep -E '^HY2_HOP_DISABLED=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
         _rg=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
         _tg=$(grep -E '^HY2_HOP_TARGET=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
         [ "$_en" = "1" ] && HY2_HOP_ENABLED="1"
+        if [ "$_dis" = "1" ] || [ "$_en" = "0" ]; then
+            HY2_HOP_DISABLED="1"
+        fi
         [ -n "$_rg" ] && HY2_HOP_RANGE="$_rg"
         [ -n "$_tg" ] && HY2_HOP_TARGET="$_tg"
     fi
@@ -1755,6 +1760,18 @@ hy2_hop_teardown() {
     rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
 }
 
+hy2_hop_disable() {
+    hy2_hop_teardown
+    mkdir -p "$(dirname "$HY2_HOP_CONF")"
+    cat > "$HY2_HOP_CONF" << EOF
+HY2_HOP_ENABLED="0"
+HY2_HOP_DISABLED="1"
+HY2_HOP_RANGE=""
+HY2_HOP_TARGET=""
+EOF
+    chmod 600 "$HY2_HOP_CONF"
+}
+
 hy2_hop_setup() {
     local raw_range="$1" target_port="$2" h3_port="${3:-}"
     local norm_range conflict_msg=""
@@ -1777,6 +1794,7 @@ hy2_hop_setup() {
     mkdir -p "$(dirname "$HY2_HOP_CONF")"
     cat > "$HY2_HOP_CONF" << EOF
 HY2_HOP_ENABLED="1"
+HY2_HOP_DISABLED="0"
 HY2_HOP_RANGE="${norm_range}"
 HY2_HOP_TARGET="${target_port}"
 EOF
@@ -1787,6 +1805,7 @@ EOF
         if [ "$prev_en" = "1" ] && [ -n "$prev_rg" ] && [ -n "$prev_tg" ]; then
             cat > "$HY2_HOP_CONF" << EOF
 HY2_HOP_ENABLED="1"
+HY2_HOP_DISABLED="0"
 HY2_HOP_RANGE="${prev_rg}"
 HY2_HOP_TARGET="${prev_tg}"
 EOF
@@ -2285,11 +2304,19 @@ hy2_enable() {
                     target_hop_range="$cur_hop_range"
                     break
                 fi
-            else
-                read_tty -p "是否开启 UDP 端口跳跃？(自动配 PREROUTING 转发并下发 &mport=) [直接回车不开启，输入 y 默认 ${HY2_HOP_DEFAULT_RANGE} 或填范围]: " hop_in || hop_in=""
+            elif [ "$HY2_HOP_DISABLED" = "1" ]; then
+                read_tty -p "UDP 端口跳跃当前已关闭 [直接回车保持关闭，输入 y 开启默认 ${HY2_HOP_DEFAULT_RANGE} 或填范围]: " hop_in || hop_in=""
                 hop_in=$(echo "$hop_in" | tr -d ' \t\r\n')
                 if [ -z "$hop_in" ]; then
                     target_hop_action="off"
+                    break
+                fi
+            else
+                read_tty -p "是否开启 UDP 端口跳跃？(自动配 PREROUTING 转发并下发 &mport=) [直接回车默认开启 ${HY2_HOP_DEFAULT_RANGE}，输入 0 关闭或填其他范围]: " hop_in || hop_in=""
+                hop_in=$(echo "$hop_in" | tr -d ' \t\r\n')
+                if [ -z "$hop_in" ]; then
+                    target_hop_action="set"
+                    target_hop_range="$HY2_HOP_DEFAULT_RANGE"
                     break
                 fi
             fi
@@ -2312,6 +2339,9 @@ hy2_enable() {
     elif [ -n "$cur_hop_range" ]; then
         target_hop_action="set"
         target_hop_range="$cur_hop_range"
+    elif [ "$HY2_HOP_DISABLED" != "1" ]; then
+        target_hop_action="set"
+        target_hop_range="$HY2_HOP_DEFAULT_RANGE"
     fi
 
     HY2_CERT_FILE=""
@@ -2416,7 +2446,7 @@ hy2_enable() {
 
     open_firewall_port_xm udp "$hy2_port"
     if [ "$target_hop_action" = "off" ]; then
-        hy2_hop_teardown
+        hy2_hop_disable
     elif [ "$target_hop_action" = "set" ] && [ -n "$target_hop_range" ]; then
         hy2_hop_setup "$target_hop_range" "$hy2_port" "$h3_port" || true
     fi
@@ -2631,7 +2661,7 @@ hy2_manage_hop() {
     fi
 
     if [ "$norm" = "off" ]; then
-        hy2_hop_teardown
+        hy2_hop_disable
         echo -e "${GREEN}✅ 已关闭 Hysteria2 UDP 端口跳跃并清理全部转发规则（请重新导入订阅链接更新客户端）。${PLAIN}"
         hy2_show_status
         return 0
@@ -6042,7 +6072,7 @@ update_xm_script() {
     tmp_xm=$(mktemp /tmp/xm-update.XXXXXX.sh)
 
     echo -e "${CYAN}>>> 正在从 GitHub 拉取最新版管理脚本 (${repo_url}/scripts/xm_ctl.sh)...${PLAIN}"
-    if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/xm_ctl.sh" -o "$tmp_xm"; then
+    if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/xm_ctl.sh?_ts=$(date +%s)" -o "$tmp_xm"; then
         rm -f "$tmp_xm"
         echo -e "${RED}❌ 下载最新版脚本失败，请检查网络连接！${PLAIN}"
         return 1
@@ -6127,13 +6157,14 @@ reinstall_keep_params() {
         else
             req_scripts+=("install_warp.sh" "install_xray.sh" "install_cert.sh")
         fi
-        if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/install.sh" -o "${stage_dir}/install.sh"; then
+        local _cb="?_ts=$(date +%s)"
+        if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/install.sh${_cb}" -o "${stage_dir}/install.sh"; then
             rm -rf "$stage_dir"
             echo -e "${RED}❌ 下载 install.sh 失败，已中止重装（当前运行服务不受影响）！${PLAIN}"
             return 1
         fi
         for s in "${req_scripts[@]}"; do
-            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/${s}" -o "${stage_dir}/scripts/${s}"; then
+            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/${s}${_cb}" -o "${stage_dir}/scripts/${s}"; then
                 rm -rf "$stage_dir"
                 echo -e "${RED}❌ 下载 scripts/${s} 失败，已中止重装（当前运行服务不受影响）！${PLAIN}"
                 return 1

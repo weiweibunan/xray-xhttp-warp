@@ -150,10 +150,14 @@ compute_sha256() {
 fetch_to_file() {
     local dest="$1"
     shift
-    local url
+    local url fetch_url
     for url in "$@"; do
         [ -z "$url" ] && continue
-        if curl -fsSL --connect-timeout 15 --retry 3 "$url" -o "$dest"; then
+        fetch_url="$url"
+        if [[ "$fetch_url" == *"raw.githubusercontent.com"* ]] && [[ "$fetch_url" != *"?"* ]]; then
+            fetch_url="${fetch_url}?_ts=$(date +%s)"
+        fi
+        if curl -fsSL --connect-timeout 15 --retry 3 "$fetch_url" -o "$dest"; then
             return 0
         fi
     done
@@ -693,6 +697,18 @@ hy2_hop_teardown_common() {
     rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
 }
 
+hy2_hop_disable_common() {
+    hy2_hop_teardown_common
+    mkdir -p "$(dirname "$HY2_HOP_CONF")"
+    cat > "$HY2_HOP_CONF" << EOF
+HY2_HOP_ENABLED="0"
+HY2_HOP_DISABLED="1"
+HY2_HOP_RANGE=""
+HY2_HOP_TARGET=""
+EOF
+    chmod 600 "$HY2_HOP_CONF"
+}
+
 hy2_hop_setup_common() {
     local raw_range="$1" target_port="$2" h3_port="${3:-0}"
     local norm_range="" IFS=',' seg s e
@@ -724,6 +740,7 @@ hy2_hop_setup_common() {
     mkdir -p "$(dirname "$HY2_HOP_CONF")"
     cat > "$HY2_HOP_CONF" << EOF
 HY2_HOP_ENABLED="1"
+HY2_HOP_DISABLED="0"
 HY2_HOP_RANGE="${norm_range}"
 HY2_HOP_TARGET="${target_port}"
 EOF
@@ -905,8 +922,8 @@ print_install_cli_help() {
   --hy2-bbr-profile <档位>    指定 Hysteria2 BBR 档位: standard (默认) | conservative | aggressive
   --hy2-reno                  Hysteria2 使用传统 Reno 拥塞控制算法
   --hy2-brutal <上行/下行>    可选开启 Hysteria2 Brutal 带宽限速 Mbps (如 30/200；填 0 或 bbr 用默认 BBR)
-  --hy2-hop <端口段|on|off>   开启 Hysteria2 UDP 端口跳跃并下发 &mport= (如 20000-20999；on 用默认段)
-  --hy2-no-hop                关闭 Hysteria2 UDP 端口跳跃
+  --hy2-hop <端口段|on|off>   指定 Hysteria2 UDP 端口跳跃范围并下发 &mport= (默认自动开启 20000-20999)
+  --hy2-no-hop                关闭 Hysteria2 UDP 端口跳跃 (覆盖默认开启)
   --hy2-ech-keys <密钥串>     指定 Hysteria2 节点独立服务端 ECH 密钥对 (echServerKeys)
   --hy2-ech <on|off>          开启或关闭 Hysteria2 节点 ECH
   --cf-domain <域名>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel 绑定域名
