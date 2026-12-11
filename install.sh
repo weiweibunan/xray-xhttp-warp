@@ -28,7 +28,7 @@ if [ "$_INSTALL_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
                   MIGRATE_HY2_OBFS MIGRATE_HY2_NO_OBFS MIGRATE_HY2_CC MIGRATE_HY2_BBR_PROFILE MIGRATE_HY2_BRUTAL \
                   MIGRATE_HY2_HOP MIGRATE_HY2_ECH_KEYS MIGRATE_HY2_ECH \
                   MIGRATE_CF_DOMAIN MIGRATE_CF_PORT MIGRATE_CF_TOKEN MIGRATE_PATH_XT \
-                  MIGRATE_ROUTING_B64 MIGRATE_ROUTING_JSON; do
+                  MIGRATE_ROUTING_B64 MIGRATE_ROUTING_JSON MIGRATE_IP_STACK; do
             if [ "${!_v+set}" = "set" ]; then
                 _ELEVATE_ENV+=("${_v}=${!_v}")
             fi

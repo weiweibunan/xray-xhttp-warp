@@ -116,7 +116,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
   ```bash
   xm migrate
   ```
-  > 在原机器执行 `xm migrate`（或 `xm migrate --keep-cert` / `--no-routing` / `--oneline` / `--raw`），自动读取当前 UUID、端口与 XHTTP 路径、TLS ECH 服务端密钥对、Hysteria2 端口/认证密码/Salamander 混淆密码/拥塞控制与 BBR 档位/UDP 端口跳跃范围/独立 ECH 密钥对，以及自定义分流策略与规则（`--routing-b64` 紧凑防换行编码），生成一条完整可读的 `bash <(curl ...) all ...` 明文安装命令。默认带 `--reissue-cert`：在新服务器或重装后粘贴运行，会先弹出 SSL 证书申请菜单（支持 80 端口或 DNS API），签完证书后其余全部节点参数与分流规则自动还原，客户端无需更换密钥与混淆配置。
+  > 在原机器执行 `xm migrate`（或 `xm migrate --keep-cert` / `--no-routing` / `--oneline` / `--raw`），自动读取当前 UUID、端口与 XHTTP 路径、TLS ECH 服务端密钥对、Hysteria2 端口/认证密码/Salamander 混淆密码/拥塞控制与 BBR 档位/UDP 端口跳跃范围/独立 ECH 密钥对，以及剥离单栈临时规则后的纯净自定义分流规则（`--routing-b64` 紧凑防换行编码），生成一条完整可读的 `bash <(curl ...) all ...` 明文安装命令。目标机执行时会自动探测 **纯 IPv4 / 纯 IPv6 / 双栈** 网络环境，自适应校准 DNS、监听地址、`direct` 出站策略与单栈 WARP 兜底分流（例如从纯 IPv4 迁至纯 IPv6 VPS 时，自动为纯 IPv4 站点与原直连纯 IPv4 规则补齐 WARP IPv4 出口，反之亦然）。
 
 ---
 
@@ -143,7 +143,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm cert` | 证书管理（`xm cert status` 查看、`xm cert issue` 申请/更换并应用、`xm cert renew` 强制续期） |
 | `xm bbr` | 一键开启/检查系统 TCP BBR + fq，并同步调优网络参数（`rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` ≥16MB 以满足 QUIC 缓冲需求、`tcp_fastopen=3`、`tcp_notsent_lowat=131072`；仅调高不调低，写入 `/etc/sysctl.d/99-xray-tune.conf`，受限容器自动跳过） |
 | `xm ssh [端口]` | 修改 SSH 端口（默认 `38291`）、放行本机防火墙并开启仅密钥登录（无公钥时支持自动生成 Ed25519 密钥对或粘贴公钥） |
-| `xm route` | 管理 Xray 多模式分流与 WARP 三出口（`v6v4` IPv6优先回退IPv4 / `v6` 严格纯IPv6 / `v4` 纯IPv4 / `direct` / `block`，支持组合规则 `combo`、优先级 `move` 及解析策略） |
+| `xm route` | 管理 Xray 多模式分流与 WARP 三出口（`v6v4` IPv6优先回退IPv4 / `v6` 严格纯IPv6 / `v4` 纯IPv4 / `direct` / `block`，支持组合规则 `combo`、优先级 `move`、解析策略及 `xm route stack` 单双栈自适应校准） |
 | `xm update-core` | 比对版本并校验 SHA256 升级 Xray 官方最新核心（已安装 `cloudflared` 时同步检查升级） |
 | `xm update-cloudflared` | 单独比对版本并校验官方 SHA256 升级 `cloudflared` 隧道客户端 |
 | `xm update-geo` | 从 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 校验 SHA256 增量升级 `geosite.dat` / `geoip.dat` |

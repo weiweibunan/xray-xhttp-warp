@@ -245,10 +245,15 @@ issue_standalone_domain() {
         log_ok "✅ 域名 IPv4 解析与本机一致。"
         v4_match=true
     fi
-    if [ -n "$VPS_V6" ] && [ "$DOM_V6" = "$VPS_V6" ]; then
-        log_ok "✅ 域名 IPv6 解析与本机一致（将启用 IPv6 监听）。"
-        v6_match=true
-        listen_v6=true
+    if [ -n "$VPS_V6" ] && [ -n "$DOM_V6" ]; then
+        local _canon_vps6 _canon_dom6
+        _canon_vps6=$(awk -v ip="$VPS_V6" 'BEGIN{ip=tolower(ip);gsub(/[\[\] \t\r\n]/,"",ip);n=split(ip,h,"::");n1=(h[1]==""?0:split(h[1],L,":"));n2=(n>1&&h[2]!=""?split(h[2],R,":"):0);z=(n>1?8-n1-n2:0);o="";for(i=1;i<=n1;i++)o=o (o==""?"":":") sprintf("%04s",L[i]);for(i=1;i<=z;i++)o=o (o==""?"":":") "0000";for(i=1;i<=n2;i++)o=o (o==""?"":":") sprintf("%04s",R[i]);gsub(/ /,"0",o);print o}')
+        _canon_dom6=$(awk -v ip="$DOM_V6" 'BEGIN{ip=tolower(ip);gsub(/[\[\] \t\r\n]/,"",ip);n=split(ip,h,"::");n1=(h[1]==""?0:split(h[1],L,":"));n2=(n>1&&h[2]!=""?split(h[2],R,":"):0);z=(n>1?8-n1-n2:0);o="";for(i=1;i<=n1;i++)o=o (o==""?"":":") sprintf("%04s",L[i]);for(i=1;i<=z;i++)o=o (o==""?"":":") "0000";for(i=1;i<=n2;i++)o=o (o==""?"":":") sprintf("%04s",R[i]);gsub(/ /,"0",o);print o}')
+        if [ -n "$_canon_vps6" ] && [ "$_canon_vps6" = "$_canon_dom6" ]; then
+            log_ok "✅ 域名 IPv6 解析与本机一致（将启用 IPv6 监听）。"
+            v6_match=true
+            listen_v6=true
+        fi
     fi
     if [ "$v4_match" != "true" ] && [ "$v6_match" != "true" ]; then
         log_warn "⚠️ 域名当前解析 IP 与本机公网 IP 不一致（若开启了 Cloudflare 小黄云代理，请先改为仅 DNS/灰云）。"

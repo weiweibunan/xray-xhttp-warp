@@ -48,12 +48,90 @@ is_systemd() {
     [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
 }
 
+has_kernel_ipv6() {
+    [ -f /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" != "1" ]
+}
+
+get_xray_listen_addr() {
+    if has_kernel_ipv6; then
+        printf '::'
+    else
+        printf '0.0.0.0'
+    fi
+}
+
 has_ipv4() {
     curl -fsS4 --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1
 }
 
 has_ipv6() {
+    has_kernel_ipv6 || return 1
     curl -fsS6 --connect-timeout 3 --max-time 5 https://[2606:4700:4700::1111]/cdn-cgi/trace >/dev/null 2>&1
+}
+
+_CACHED_HOST_IP_STACK=""
+detect_host_ip_stack() {
+    case "${MIGRATE_IP_STACK:-auto}" in
+        v4|ipv4|4)   echo "1 0"; return 0 ;;
+        v6|ipv6|6)   echo "0 1"; return 0 ;;
+        dual|v4v6|both) echo "1 1"; return 0 ;;
+    esac
+    if [ -n "$_CACHED_HOST_IP_STACK" ]; then
+        echo "$_CACHED_HOST_IP_STACK"
+        return 0
+    fi
+    local v4=0 v6=0
+    has_ipv4 && v4=1
+    has_ipv6 && v6=1
+    if [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ]; then
+        if command -v ip >/dev/null 2>&1; then
+            ip -4 route show default 2>/dev/null | grep -q . && v4=1
+            has_kernel_ipv6 && ip -6 route show default 2>/dev/null | grep -q . && v6=1
+        fi
+        [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
+    fi
+    _CACHED_HOST_IP_STACK="${v4} ${v6}"
+    echo "$_CACHED_HOST_IP_STACK"
+}
+
+# 按宿主机 IPv4/IPv6 可达性自动选择/转换内置 WireGuard WARP Endpoint（保留用户自定义端口如 4500/500）
+select_warp_wg_endpoint() {
+    local ep4="${1:-162.159.192.1:2408}"
+    local ep6="${2:-[2606:4700:d0::a29f:c001]:2408}"
+    local saved="${3:-}"
+    local v4=1 v6=0
+    read -r v4 v6 <<< "$(detect_host_ip_stack)"
+
+    if [ -n "$saved" ]; then
+        local saved_is_v6=0 custom_port=""
+        [[ "$saved" == \[* ]] && saved_is_v6=1
+        custom_port="${saved##*:}"
+        [[ "$custom_port" =~ ^[0-9]+$ ]] || custom_port="2408"
+
+        if [ "$saved_is_v6" -eq 1 ]; then
+            if [ "$v6" -eq 1 ]; then
+                printf '%s' "$saved"
+                return 0
+            elif [ "$v4" -eq 1 ]; then
+                printf '%s:%s' "${ep4%:*}" "$custom_port"
+                return 0
+            fi
+        else
+            if [ "$v4" -eq 1 ]; then
+                printf '%s' "$saved"
+                return 0
+            elif [ "$v6" -eq 1 ]; then
+                printf '%s:%s' "${ep6%:*}" "$custom_port"
+                return 0
+            fi
+        fi
+    fi
+
+    if [ "$v4" -eq 0 ] && [ "$v6" -eq 1 ]; then
+        printf '%s' "$ep6"
+    else
+        printf '%s' "$ep4"
+    fi
 }
 
 # 按宿主机实际可达的 IPv4/IPv6 协议栈动态生成 Xray dns.servers JSON 片段，
@@ -62,17 +140,7 @@ has_ipv6() {
 build_xray_dns_servers_json() {
     local indent="${1:-      }"
     local v4=0 v6=0 items=() i out=""
-    has_ipv4 && v4=1
-    has_ipv6 && v6=1
-
-    # 极端情况（探测均超时）时回退检查系统默认路由，确保 DNS 列表非空
-    if [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ]; then
-        if command -v ip >/dev/null 2>&1; then
-            ip -4 route show default 2>/dev/null | grep -q . && v4=1
-            ip -6 route show default 2>/dev/null | grep -q . && v6=1
-        fi
-        [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
-    fi
+    read -r v4 v6 <<< "$(detect_host_ip_stack)"
 
     if [ "$v4" -eq 1 ]; then
         items+=('"https+local://1.1.1.1/dns-query"')
@@ -413,7 +481,7 @@ Wants=network-online.target
 Type=simple
 User=root
 EnvironmentFile=/etc/xray/tunnel.env
-ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate run
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto run
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1000000
@@ -785,32 +853,49 @@ fi
 
 clear_rules
 APPLIED=0
-
-if command -v iptables >/dev/null 2>&1 && iptables -t nat -L PREROUTING >/dev/null 2>&1; then
-    for b in iptables ip6tables; do
-        command -v "$b" >/dev/null 2>&1 || continue
-        "$b" -t nat -L PREROUTING >/dev/null 2>&1 || continue
-        "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
-        "$b" -t nat -F XRAY_HY2_HOP
-        IFS=',' read -r -a SEGS <<< "$RG"
-        for seg in "${SEGS[@]}"; do
-            "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "${seg//-/:}" -j REDIRECT --to-ports "$TG" || continue 2
-        done
-        "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || continue
-        [ "$b" = "iptables" ] && APPLIED=1
-        if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-            "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
-            "$b" -F XRAY_HY2_HOP_IN
-            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
-            for seg in "${SEGS[@]}"; do
-                "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
-            done
-            "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
-        fi
-    done
+APPLIED_V4=0
+APPLIED_V6=0
+NEED_V4=0
+NEED_V6=0
+if command -v ip >/dev/null 2>&1; then
+    ip -4 addr show scope global 2>/dev/null | grep -q 'inet ' && NEED_V4=1
+    [ -f /proc/net/if_inet6 ] && ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 ' && NEED_V6=1
 fi
+[ "$NEED_V4" -eq 0 ] && [ "$NEED_V6" -eq 0 ] && NEED_V4=1
 
-if [ "$APPLIED" -eq 0 ] && command -v nft >/dev/null 2>&1; then
+modprobe iptable_nat 2>/dev/null || true
+[ -f /proc/net/if_inet6 ] && modprobe ip6table_nat 2>/dev/null || true
+
+for b in iptables ip6tables; do
+    [ "$b" = "ip6tables" ] && [ ! -f /proc/net/if_inet6 ] && continue
+    command -v "$b" >/dev/null 2>&1 || continue
+    "$b" -t nat -L PREROUTING >/dev/null 2>&1 || continue
+    "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
+    "$b" -t nat -F XRAY_HY2_HOP
+    IFS=',' read -r -a SEGS <<< "$RG"
+    for seg in "${SEGS[@]}"; do
+        "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "${seg//-/:}" -j REDIRECT --to-ports "$TG" || continue 2
+    done
+    "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || continue
+    [ "$b" = "iptables" ] && APPLIED_V4=1
+    [ "$b" = "ip6tables" ] && APPLIED_V6=1
+    if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+        "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
+        "$b" -F XRAY_HY2_HOP_IN
+        "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
+        for seg in "${SEGS[@]}"; do
+            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
+        done
+        "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
+    fi
+done
+
+if { [ "$APPLIED_V4" -eq 1 ] || [ "$APPLIED_V6" -eq 1 ]; } && \
+   { [ "$NEED_V4" -eq 0 ] || [ "$APPLIED_V4" -eq 1 ]; } && \
+   { [ "$NEED_V6" -eq 0 ] || [ "$APPLIED_V6" -eq 1 ]; }; then
+    APPLIED=1
+elif command -v nft >/dev/null 2>&1; then
+    clear_rules
     if nft -f - << NFT_EOF >/dev/null 2>&1
 table inet xray_hy2_hop {
     chain prerouting {
@@ -932,6 +1017,7 @@ print_install_cli_help() {
   --path-xt <路径>            (隧道模式/附加隧道) 指定隧道节点 XHTTP 路径
   --routing-b64 <Base64>      指定自定义分流规则紧凑 Base64 串 (.routing: domainStrategy + rules，由 xm migrate 自动导出)
   --routing-json <JSON>       指定自定义分流规则原始 JSON 对象 (与 --routing-b64 等价，便于手工编写)
+  --ip-stack <auto|v4|v6|dual> 指定目标机 IP 协议栈适配策略 (默认 auto 自动探测单栈/双栈并补齐出口兜底)
 EOF
 }
 
@@ -1227,6 +1313,18 @@ parse_install_cli_args() {
                 export MIGRATE_CLI_MODE=1 MIGRATE_ROUTING_JSON="$val" MIGRATE_ROUTING_B64=""
                 shift
                 ;;
+            --ip-stack)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+                case "$val" in
+                    auto) export MIGRATE_CLI_MODE=1 MIGRATE_IP_STACK="auto"; _CACHED_HOST_IP_STACK="" ;;
+                    v4|ipv4|4) export MIGRATE_CLI_MODE=1 MIGRATE_IP_STACK="v4"; _CACHED_HOST_IP_STACK="" ;;
+                    v6|ipv6|6) export MIGRATE_CLI_MODE=1 MIGRATE_IP_STACK="v6"; _CACHED_HOST_IP_STACK="" ;;
+                    dual|v4v6|both) export MIGRATE_CLI_MODE=1 MIGRATE_IP_STACK="dual"; _CACHED_HOST_IP_STACK="" ;;
+                    *) log_err "❌ --ip-stack 参数无效 (${val})，仅支持 auto、v4、v6 或 dual！"; exit 1 ;;
+                esac
+                shift
+                ;;
             *)
                 log_err "❌ 未知安装参数: ${opt}（执行 'bash install.sh --help' 查看支持的参数）"
                 exit 1
@@ -1444,8 +1542,19 @@ merge_preserved_xray_state() {
             + (if $has_warp then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
             + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
           ) as $def_rules
-        | ((.routing.domainStrategy // "AsIs") != "AsIs")
-          or (((.routing.rules // []) | map(({"type":"field"} + .) | if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)) != $def_rules)
+        | ([(.routing.rules // [])[]
+            | select(((.ruleTag // "") | startswith("auto-ipstack-")) | not)
+            | ({"type":"field"} + .)
+            | if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end
+          ]) as $user_rules
+        | (([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))] | length) > 0) as $had_auto_stack
+        | (if ($had_auto_stack and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([ $user_rules[] | select((.ip // null) != null and .ip != ["geoip:private"]) ] | length == 0)) then
+             "AsIs"
+           else (.routing.domainStrategy // "AsIs") end) as $eff_ds
+        | (if ($eff_ds == "AsIs") and ([ $user_rules[] | select(.outboundTag == "direct" and .network == "tcp,udp" and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) ] | length == 0) then
+             $user_rules + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
+           else $user_rules end) as $norm_rules
+        | ($eff_ds != "AsIs") or ($norm_rules != $def_rules)
     ' "$old_cfg" >/dev/null 2>&1; then
         has_custom_route=1
     fi
@@ -1526,6 +1635,164 @@ merge_preserved_xray_state() {
         rm -f "$merged_tmp"
         log_warn "⚠️ 旧高级配置与当前新参数不兼容，已自动回退使用标准基础配置（原连接不受影响）。"
     fi
+}
+
+# 按目标宿主机实际 IPv4/IPv6 单栈或双栈网络环境，自适应校准 DNS、监听地址、direct 出站策略以及单栈 WARP 兜底分流规则
+adapt_xray_config_to_host_stack() {
+    local cfg_file="$1"
+    [ -f "$cfg_file" ] && command -v jq >/dev/null 2>&1 || return 0
+
+    local host_v4=1 host_v6=0 listen_addr="::" dns_json="" stack_tmp="${cfg_file}.stack.json"
+    read -r host_v4 host_v6 <<< "$(detect_host_ip_stack)"
+    listen_addr=$(get_xray_listen_addr)
+    dns_json="[$(build_xray_dns_servers_json "")]"
+
+    local converted_ips=0 has_direct_dom_on_v6=0
+    converted_ips=$(jq -r --argjson hv4 "$host_v4" --argjson hv6 "$host_v6" '
+        def is_pure_v4_cidr: (type == "string") and test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(/[0-9]+)?$");
+        def is_pure_v6_cidr: (type == "string") and contains(":") and (startswith("geoip:") | not) and (startswith("ext:") | not);
+        ([(.outbounds // [])[].tag]) as $outs
+        | if ($hv4 == 0 and $hv6 == 1 and (($outs | index("warp-ipv4-out")) != null)) then
+            [(.routing.rules // [])[] | select((((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag == "direct" and ((.ip // null) | type == "array")) | .ip[] | select(is_pure_v4_cidr)] | length
+          elif ($hv4 == 1 and $hv6 == 0 and (($outs | index("warp-ipv6-out")) != null)) then
+            [(.routing.rules // [])[] | select((((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag == "direct" and ((.ip // null) | type == "array")) | .ip[] | select(is_pure_v6_cidr)] | length
+          else 0 end
+    ' "$cfg_file" 2>/dev/null || echo 0)
+
+    if [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+        if jq -e '
+            [(.routing.rules // [])[]
+              | select((((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag == "direct")
+              | select(((.domain // []) | length > 0) or ((.ip // []) | any(startswith("geoip:"))))
+            ] | length > 0
+        ' "$cfg_file" >/dev/null 2>&1; then
+            has_direct_dom_on_v6=1
+        fi
+    fi
+
+    if jq \
+        --argjson hv4 "$host_v4" \
+        --argjson hv6 "$host_v6" \
+        --arg listen_addr "$listen_addr" \
+        --argjson dns_servers "$dns_json" '
+        def is_pure_v4_cidr:
+          (type == "string") and test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+(/[0-9]+)?$");
+        def is_pure_v6_cidr:
+          (type == "string") and contains(":") and (startswith("geoip:") | not) and (startswith("ext:") | not);
+        def is_direct_catchall:
+          (.outboundTag == "direct")
+          and (.network == "tcp,udp")
+          and (((.ruleTag // "") | startswith("auto-ipstack-")) | not)
+          and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1);
+        def has_non_direct_catchall:
+          ([(.routing.rules // [])[] | select((.outboundTag != "direct") and (.network == "tcp,udp") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1))] | length) > 0;
+
+        ([(.outbounds // [])[].tag]) as $valid_outs
+        | (($valid_outs | index("warp-ipv4-out")) != null) as $has_w4
+        | (($valid_outs | index("warp-ipv6-out")) != null) as $has_w6
+        | (if ($hv4 == 1 and $hv6 == 1) then "UseIP"
+           elif ($hv4 == 1 and $hv6 == 0) then "UseIPv4"
+           elif ($hv4 == 0 and $hv6 == 1) then (if $has_w4 then "UseIPv6" else "AsIs" end)
+           else "UseIP" end) as $direct_ds
+        | .dns = ((.dns // {}) | .servers = $dns_servers | .queryStrategy = "UseIP")
+        | .inbounds |= map(
+            if (.listen == "::" or .listen == "0.0.0.0") then .listen = $listen_addr else . end
+          )
+        | .outbounds |= map(
+            if .tag == "direct" then
+              if $direct_ds == "AsIs" then
+                if (.streamSettings.sockopt? != null) then
+                  .streamSettings.sockopt |= del(.domainStrategy)
+                  | if (.streamSettings.sockopt | length) == 0 then .streamSettings |= del(.sockopt) else . end
+                  | if (.streamSettings | length) == 0 then del(.streamSettings) else . end
+                else . end
+              else
+                .streamSettings = ((.streamSettings // {}) | .sockopt = ((.sockopt // {}) + {"domainStrategy": $direct_ds}))
+              end
+            else . end
+          )
+        | (([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))] | length) > 0) as $had_prev_auto
+        | .routing.rules = [(.routing.rules // [])[] | select(((.ruleTag // "") | startswith("auto-ipstack-")) | not)]
+        | (if ($had_prev_auto and ($hv4 == 1) and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([(.routing.rules // [])[] | select((.ip // null) != null and .ip != ["geoip:private"])] | length == 0)) then
+             .routing.domainStrategy = "AsIs"
+           else . end)
+        | if ($hv4 == 0 and $hv6 == 1 and $has_w4) then
+            .routing.rules = (
+              reduce (.routing.rules // [])[] as $r ([];
+                if ($r.outboundTag == "direct") and (($r.ip // null) | type == "array") then
+                  ([$r.ip[] | select(is_pure_v4_cidr)]) as $v4s
+                  | ([$r.ip[] | select(is_pure_v4_cidr | not)]) as $rest
+                  | if ($v4s | length) == 0 then . + [$r]
+                    elif (($rest | length) == 0) and (($r.domain // null) == null) then . + [($r | .outboundTag = "warp-ipv4-out")]
+                    elif ($rest | length) > 0 then . + [($r | .ip = $rest), ($r | del(.domain) | .outboundTag = "warp-ipv4-out" | .ip = $v4s)]
+                    else . + [$r] end
+                else . + [$r] end
+              )
+            )
+          elif ($hv4 == 1 and $hv6 == 0 and $has_w6) then
+            .routing.rules = (
+              reduce (.routing.rules // [])[] as $r ([];
+                if ($r.outboundTag == "direct") and (($r.ip // null) | type == "array") then
+                  ([$r.ip[] | select(is_pure_v6_cidr)]) as $v6s
+                  | ([$r.ip[] | select(is_pure_v6_cidr | not)]) as $rest
+                  | if ($v6s | length) == 0 then . + [$r]
+                    elif (($rest | length) == 0) and (($r.domain // null) == null) then . + [($r | .outboundTag = "warp-ipv6-out")]
+                    elif ($rest | length) > 0 then . + [($r | .ip = $rest), ($r | del(.domain) | .outboundTag = "warp-ipv6-out" | .ip = $v6s)]
+                    else . + [$r] end
+                else . + [$r] end
+              )
+            )
+          else . end
+        | if has_non_direct_catchall then
+            .routing.rules |= map(select(is_direct_catchall | not))
+          elif ($hv4 == 0 and $hv6 == 1 and $has_w4) then
+            (if ((.routing.domainStrategy // "AsIs") == "AsIs") then .routing.domainStrategy = "IPIfNonMatch" else . end)
+            | .routing.rules |= map(select(is_direct_catchall | not))
+            | .routing.rules += [
+                {"type":"field","ruleTag":"auto-ipstack-direct","outboundTag":"direct","ip":["::/0"]},
+                {"type":"field","ruleTag":"auto-ipstack-warp","outboundTag":"warp-ipv4-out","ip":["0.0.0.0/0"]}
+              ]
+          elif ($hv4 == 1 and $hv6 == 0 and $has_w6) then
+            (.routing.rules | map(select(is_direct_catchall | not))) as $core_rules
+            | ($core_rules + [
+                {"type":"field","ruleTag":"auto-ipstack-direct","outboundTag":"direct","ip":["0.0.0.0/0"]},
+                {"type":"field","ruleTag":"auto-ipstack-warp","outboundTag":"warp-ipv6-out","ip":["::/0"]}
+              ]) as $with_stack
+            | .routing.rules = (
+                if ((.routing.domainStrategy // "AsIs") == "AsIs") and ((.outbounds[0].tag // "") == "direct") then
+                  $with_stack + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
+                else $with_stack end
+              )
+          else
+            if ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ((.outbounds[0].tag // "") == "direct") then
+              .routing.rules |= map(select(is_direct_catchall | not))
+            elif ((.routing.domainStrategy // "AsIs") == "AsIs") and ((.outbounds[0].tag // "") == "direct") and ([(.routing.rules // [])[] | select(is_direct_catchall)] | length == 0) then
+              .routing.rules += [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
+            else . end
+          end
+    ' "$cfg_file" > "$stack_tmp" 2>/dev/null && \
+       XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$stack_tmp" >/dev/null 2>&1; then
+        mv -f "$stack_tmp" "$cfg_file"
+        if [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+            log_ok "🌐 [协议栈适配] 检测到当前 VPS 为【纯 IPv6 单栈】：直连已锁定 IPv6，纯 IPv4 站点/IP 将自动经 WARP IPv4 兜底访问。"
+            if [ "${converted_ips:-0}" -gt 0 ]; then
+                log_info "ℹ️ [协议栈适配] 已自动将 ${converted_ips} 条原直连纯 IPv4 地址改走 warp-ipv4-out，避免单栈断流。"
+            fi
+            if [ "$has_direct_dom_on_v6" -eq 1 ]; then
+                log_warn "⚠️ [协议栈提示] 检测到自定义 direct 域名/GeoIP 规则；若其中包含无 IPv6 的纯 IPv4 站点，可通过 'xm route' 改走 warp-ipv4-out / warp-v6v4-out。"
+            fi
+        elif [ "$host_v4" -eq 1 ] && [ "$host_v6" -eq 0 ]; then
+            log_ok "🌐 [协议栈适配] 检测到当前 VPS 为【纯 IPv4 单栈】：直连已锁定 UseIPv4，纯 IPv6 目标将自动经 WARP IPv6 兜底访问。"
+            if [ "${converted_ips:-0}" -gt 0 ]; then
+                log_info "ℹ️ [协议栈适配] 已自动将 ${converted_ips} 条原直连纯 IPv6 地址改走 warp-ipv6-out，避免单栈断流。"
+            fi
+        else
+            log_ok "🌐 [协议栈适配] 检测到当前 VPS 为【IPv4 + IPv6 双栈】：直连已启用原生双栈 UseIP（无需单栈兜底绕行）。"
+        fi
+    else
+        rm -f "$stack_tmp"
+    fi
+    return 0
 }
 
 atomic_write_xray_config() {

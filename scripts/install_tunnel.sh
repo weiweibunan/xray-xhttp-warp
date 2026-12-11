@@ -291,11 +291,7 @@ elif try_warp_official_api; then
 fi
 
 if [ "$WARP_READY" = "true" ]; then
-    WARP_ENDPOINT="$WARP_EP_V4"
-    if ! has_ipv4 && has_ipv6; then
-        WARP_ENDPOINT="$WARP_EP_V6"
-    fi
-    [ -n "$SAVED_WG_EP" ] && WARP_ENDPOINT="$SAVED_WG_EP"
+    WARP_ENDPOINT=$(select_warp_wg_endpoint "$WARP_EP_V4" "$WARP_EP_V6" "$SAVED_WG_EP")
     RESERVED_LINE=""
     [ -n "$WARP_RESERVED_JSON" ] && RESERVED_LINE="\"reserved\": ${WARP_RESERVED_JSON},"
 
@@ -465,6 +461,7 @@ if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
 else
     merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "tunnel" "0" "" ""
 fi
+adapt_xray_config_to_host_stack "$TMP_CFG"
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
 if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
     write_migrated_ech_conf
@@ -532,7 +529,7 @@ else
     sleep 0.2
 
     XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup /usr/local/bin/xray run -c /etc/xray/config.json > /var/log/xray.log 2>&1 &
-    ( set -a; . "$TUNNEL_ENV"; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --loglevel warn run ) > /var/log/cloudflared.log 2>&1 &
+    ( set -a; . "$TUNNEL_ENV"; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --loglevel warn run ) > /var/log/cloudflared.log 2>&1 &
 
     cleanup_autostart_hooks
 
@@ -543,7 +540,7 @@ if [ "$(id -u)" -eq 0 ] && [ -f /etc/xray/tunnel.conf ] && [ -r /etc/xray/tunnel
         XRAY_LOCATION_ASSET=/usr/local/share/xray nohup /usr/local/bin/xray run -c /etc/xray/config.json >/var/log/xray.log 2>&1 &
     fi
     if ! ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "cloudflared"{f=1} END{exit !f}'; then
-        ( set -a; . /etc/xray/tunnel.env; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
+        ( set -a; . /etc/xray/tunnel.env; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
     fi
 fi
 WATCHDOG

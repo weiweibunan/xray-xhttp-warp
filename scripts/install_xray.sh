@@ -262,6 +262,7 @@ TMP_CFG="${TMP_CFG_DIR}/config.json"
 trap 'rm -rf "$TMP_CFG_DIR"' EXIT
 
 DNS_SERVERS_JSON=$(build_xray_dns_servers_json)
+LISTEN_ADDR=$(get_xray_listen_addr)
 
 cat > "$TMP_CFG" << JSON
 {
@@ -278,7 +279,7 @@ cat > "$TMP_CFG" << JSON
   "inbounds": [
     {
       "tag": "xhttp-h3-in",
-      "listen": "::",
+      "listen": "${LISTEN_ADDR}",
       "port": ${PORT_H3},
       "protocol": "vless",
       "settings": {
@@ -317,7 +318,7 @@ cat > "$TMP_CFG" << JSON
     },
     {
       "tag": "xhttp-cdn-443-in",
-      "listen": "::",
+      "listen": "${LISTEN_ADDR}",
       "port": ${PORT_XC},
       "protocol": "vless",
       "settings": {
@@ -478,6 +479,7 @@ if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
         HY2_CC_DESC="Brutal(${MIGRATE_HY2_BRUTAL}Mbps)"
     fi
     jq \
+        --arg listen_addr "$LISTEN_ADDR" \
         --argjson port "$HY2_PORT" \
         --arg auth "$HY2_AUTH" \
         --arg cert "$CERT" \
@@ -486,7 +488,7 @@ if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
         --argjson fm "$HY2_FM_JSON" '
         .inbounds = ((.inbounds // []) | map(select(.tag != "hysteria2-in")) + [{
             "tag": "hysteria2-in",
-            "listen": "::",
+            "listen": $listen_addr,
             "port": $port,
             "protocol": "hysteria",
             "settings": {
@@ -524,6 +526,7 @@ if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
 else
     merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "native" "$PORT_H3" "$CERT" "$KEY"
 fi
+adapt_xray_config_to_host_stack "$TMP_CFG"
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
 if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
     write_migrated_ech_conf
