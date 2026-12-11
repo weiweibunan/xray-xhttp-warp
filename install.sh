@@ -7,13 +7,27 @@ set -e
 
 REPO_URL="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
 
+_INSTALL_NEEDS_ROOT=1
+for _arg in "$@"; do
+    case "$_arg" in
+        help|-h|--help) _INSTALL_NEEDS_ROOT=0 ;;
+    esac
+done
+
 # 非 root 用户（如云主机默认的 ubuntu/debian/admin 账号）直接执行 bash <(curl ...) 时自动通过 sudo 提权；
 # 若直接写 sudo bash <(curl ...)，sudo 会关闭 /dev/fd 管道句柄导致报 No such file or directory，因此由脚本内部安全中转。
-if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+if [ "$_INSTALL_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
         echo ">>> 检测到当前为非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
         _ELEVATE_ENV=()
-        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID REINSTALL_MODE; do
+        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID REINSTALL_MODE \
+                  MIGRATE_CLI_MODE MIGRATE_MODE_TARGET MIGRATE_REISSUE_CERT \
+                  MIGRATE_PORT_XC MIGRATE_PATH_XC MIGRATE_PORT_H3 MIGRATE_PATH_H3 \
+                  MIGRATE_ECH_KEYS MIGRATE_ECH_DIRECT MIGRATE_ECH_CDN \
+                  MIGRATE_HY2_ENABLE MIGRATE_HY2_PORT MIGRATE_HY2_AUTH \
+                  MIGRATE_HY2_OBFS MIGRATE_HY2_NO_OBFS MIGRATE_HY2_CC MIGRATE_HY2_BBR_PROFILE MIGRATE_HY2_BRUTAL \
+                  MIGRATE_HY2_HOP MIGRATE_HY2_ECH_KEYS MIGRATE_HY2_ECH \
+                  MIGRATE_CF_DOMAIN MIGRATE_CF_PORT MIGRATE_CF_TOKEN MIGRATE_PATH_XT; do
             if [ "${!_v+set}" = "set" ]; then
                 _ELEVATE_ENV+=("${_v}=${!_v}")
             fi
@@ -64,7 +78,9 @@ else
     . "${TMP_STAGE_DIR}/common.sh"
 fi
 
-require_root
+if [ "$_INSTALL_NEEDS_ROOT" -eq 1 ]; then
+    require_root
+fi
 
 SUBSCRIPT_PATH=""
 get_subscript() {
@@ -238,6 +254,7 @@ uninstall_all() {
     fi
 
     cleanup_autostart_hooks
+    hy2_hop_teardown_common 2>/dev/null || true
     rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
           /etc/systemd/system/xray.service \
           /etc/systemd/system/cloudflared.service \
@@ -306,13 +323,23 @@ show_menu() {
 }
 
 case "${1:-}" in
-    all) install_all ;;
-    tunnel|container) install_tunnel_only ;;
+    all) shift; parse_install_cli_args "$@"; install_all ;;
+    migrate)
+        shift
+        parse_install_cli_args "$@"
+        if [ "${MIGRATE_MODE_TARGET:-all}" = "tunnel" ]; then
+            install_tunnel_only
+        else
+            install_all
+        fi
+        ;;
+    tunnel|container) shift; parse_install_cli_args "$@"; install_tunnel_only ;;
     reinstall|rebuild) reinstall_existing ;;
     warp) install_warp_only ;;
-    xray) install_xray_only ;;
+    xray) shift; parse_install_cli_args "$@"; install_xray_only ;;
     cert) install_cert_only "${2:-}" ;;
     bbr) enable_bbr ;;
     uninstall) shift; uninstall_all "$@" ;;
+    help|-h|--help) print_install_cli_help ;;
     *) show_menu ;;
 esac

@@ -24,6 +24,7 @@ else
 fi
 
 require_root
+[ "$#" -gt 0 ] && parse_install_cli_args "$@"
 detect_arch
 
 if ! is_systemd; then
@@ -69,11 +70,34 @@ if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
 fi
 [ -z "$PORT_H3" ] && PORT_H3=8443
 [ -z "$PORT_XC" ] && PORT_XC=443
+[ -n "${MIGRATE_PORT_H3:-}" ] && PORT_H3="$MIGRATE_PORT_H3"
+[ -n "${MIGRATE_PORT_XC:-}" ] && PORT_XC="$MIGRATE_PORT_XC"
 
 resolve_free_port tcp "$PORT_XC" "TCP" "如 2053/2083/2096" || exit 1
 PORT_XC="$RESOLVED_PORT"
 resolve_free_port udp "$PORT_H3" "H3/UDP" "如 2087/8444" || exit 1
 PORT_H3="$RESOLVED_PORT"
+
+HY2_PORT=""
+if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
+    if [ -n "${MIGRATE_HY2_PORT:-}" ]; then
+        HY2_PORT="$MIGRATE_HY2_PORT"
+    elif [ "$PORT_H3" = "18443" ]; then
+        HY2_PORT=28443
+    else
+        HY2_PORT=18443
+    fi
+    if [ "$HY2_PORT" = "$PORT_H3" ]; then
+        log_err "❌ Hysteria2 UDP 端口 (${HY2_PORT}) 不能与 XHTTP-H3 UDP 端口 (${PORT_H3}) 相同！"
+        exit 1
+    fi
+    resolve_free_port udp "$HY2_PORT" "Hysteria2 UDP" "如 18443/28443" || exit 1
+    HY2_PORT="$RESOLVED_PORT"
+    if [ "$HY2_PORT" = "$PORT_H3" ]; then
+        log_err "❌ Hysteria2 UDP 端口 (${HY2_PORT}) 不能与 XHTTP-H3 UDP 端口 (${PORT_H3}) 相同！"
+        exit 1
+    fi
+fi
 
 if ! openssl x509 -in "$CERT" -noout >/dev/null 2>&1; then
     log_err "❌ 证书文件格式无效: $CERT"
@@ -95,6 +119,16 @@ if [ "${REINSTALL_MODE:-0}" = "1" ]; then
             OPT_CF_TUNNEL=true
             prompt_tunnel_params 8080
         fi
+    fi
+elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    if [ -n "${MIGRATE_CF_TOKEN:-}" ] && [ -n "${MIGRATE_CF_DOMAIN:-}" ]; then
+        OPT_CF_TUNNEL=true
+        CF_TOKEN="$MIGRATE_CF_TOKEN"
+        CF_DOMAIN="$MIGRATE_CF_DOMAIN"
+        LOCAL_PORT="${MIGRATE_CF_PORT:-8080}"
+        log_ok "✅ [参数迁移] 自动启用附加 Cloudflare Tunnel (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
+    else
+        OPT_CF_TUNNEL=false
     fi
 else
     echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
@@ -137,13 +171,38 @@ ensure_dat
 
 [ -z "$UUID" ] && UUID=$(generate_uuid)
 
-PATH_H3="${SAVED_PATH_H3:-/${UUID}-xu}"
-PATH_XC="${SAVED_PATH_XC:-/${UUID}-xc}"
-PATH_XT="${SAVED_PATH_XT:-/${UUID}-xt}"
+if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    PATH_H3="${MIGRATE_PATH_H3:-/${UUID}-xu}"
+    PATH_XC="${MIGRATE_PATH_XC:-/${UUID}-xc}"
+    PATH_XT="${MIGRATE_PATH_XT:-/${UUID}-xt}"
+else
+    PATH_H3="${SAVED_PATH_H3:-/${UUID}-xu}"
+    PATH_XC="${SAVED_PATH_XC:-/${UUID}-xc}"
+    PATH_XT="${SAVED_PATH_XT:-/${UUID}-xt}"
+fi
 
 ECH_H3_JSON=""
 ECH_XC_JSON=""
-if ! is_ech_explicitly_disabled direct; then
+if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    if [ "${MIGRATE_ECH_DIRECT:-}" != "off" ]; then
+        if [ -n "${MIGRATE_ECH_KEYS:-}" ]; then
+            if ! validate_ech_server_keys "$MIGRATE_ECH_KEYS"; then
+                log_err "❌ 传入的 --ech-keys 校验失败（非有效的 Xray ECH 密钥对）！"
+                exit 1
+            fi
+            ECH_KEYS_H3="$MIGRATE_ECH_KEYS"
+            ECH_KEYS_XC="$MIGRATE_ECH_KEYS"
+        else
+            GEN_ECH_KEYS=$(generate_ech_server_keys || true)
+            ECH_KEYS_H3="$GEN_ECH_KEYS"
+            ECH_KEYS_XC="$GEN_ECH_KEYS"
+        fi
+        [ -n "$ECH_KEYS_H3" ] && ECH_H3_JSON=",
+          \"echServerKeys\": \"${ECH_KEYS_H3}\""
+        [ -n "$ECH_KEYS_XC" ] && ECH_XC_JSON=",
+          \"echServerKeys\": \"${ECH_KEYS_XC}\""
+    fi
+elif ! is_ech_explicitly_disabled direct; then
     ECH_KEYS_H3="${SAVED_ECH_H3:-}"
     ECH_KEYS_XC="${SAVED_ECH_XC:-}"
     if [ -z "$ECH_KEYS_H3" ] && [ -z "$ECH_KEYS_XC" ]; then
@@ -382,9 +441,93 @@ cat > "$TMP_CFG" << JSON
 }
 JSON
 
-merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "native" "$PORT_H3" "$CERT" "$KEY"
+if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
+    HY2_AUTH="${MIGRATE_HY2_AUTH:-}"
+    [ -z "$HY2_AUTH" ] && HY2_AUTH=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 22)
+    HY2_OBFS=""
+    if [ "${MIGRATE_HY2_NO_OBFS:-0}" != "1" ] && [ -n "${MIGRATE_HY2_OBFS:-}" ]; then
+        HY2_OBFS="$MIGRATE_HY2_OBFS"
+    fi
+    HY2_ECH_KEYS=""
+    if [ "${MIGRATE_HY2_ECH:-}" != "off" ]; then
+        if [ -n "${MIGRATE_HY2_ECH_KEYS:-}" ]; then
+            if ! validate_ech_server_keys "$MIGRATE_HY2_ECH_KEYS"; then
+                log_err "❌ 传入的 --hy2-ech-keys 校验失败（非有效的 Xray ECH 密钥对）！"
+                exit 1
+            fi
+            HY2_ECH_KEYS="$MIGRATE_HY2_ECH_KEYS"
+        else
+            HY2_ECH_KEYS=$(generate_ech_server_keys || true)
+        fi
+    fi
+    HY2_BBR_PROF="${MIGRATE_HY2_BBR_PROFILE:-standard}"
+    case "$HY2_BBR_PROF" in
+        standard|conservative|aggressive) ;;
+        *) HY2_BBR_PROF="standard" ;;
+    esac
+    HY2_FM_JSON=$(jq -cn --arg prof "$HY2_BBR_PROF" '{quicParams:{congestion:"bbr",bbrProfile:$prof}}')
+    HY2_CC_DESC="BBR(${HY2_BBR_PROF})"
+    if [ -n "$HY2_OBFS" ]; then
+        HY2_FM_JSON=$(jq -cn --argjson fm "$HY2_FM_JSON" --arg pw "$HY2_OBFS" '$fm + {udp:[{type:"salamander",settings:{password:$pw}}]}')
+    fi
+    if [ "${MIGRATE_HY2_CC:-}" = "reno" ]; then
+        HY2_FM_JSON=$(jq -cn --argjson fm "$HY2_FM_JSON" '$fm + {quicParams:{congestion:"reno"}}')
+        HY2_CC_DESC="Reno拥塞控制"
+    elif [[ "${MIGRATE_HY2_BRUTAL:-}" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+        HY2_FM_JSON=$(jq -cn --argjson fm "$HY2_FM_JSON" --arg up "${BASH_REMATCH[1]} mbps" --arg down "${BASH_REMATCH[2]} mbps" '$fm + {quicParams:{congestion:"brutal",brutalUp:$up,brutalDown:$down}}')
+        HY2_CC_DESC="Brutal(${MIGRATE_HY2_BRUTAL}Mbps)"
+    fi
+    jq \
+        --argjson port "$HY2_PORT" \
+        --arg auth "$HY2_AUTH" \
+        --arg cert "$CERT" \
+        --arg key "$KEY" \
+        --arg ech_keys "$HY2_ECH_KEYS" \
+        --argjson fm "$HY2_FM_JSON" '
+        .inbounds = ((.inbounds // []) | map(select(.tag != "hysteria2-in")) + [{
+            "tag": "hysteria2-in",
+            "listen": "::",
+            "port": $port,
+            "protocol": "hysteria",
+            "settings": {
+                "version": 2,
+                "clients": [{"auth": $auth}]
+            },
+            "streamSettings": (
+                {
+                    "network": "hysteria",
+                    "security": "tls",
+                    "tlsSettings": (
+                        {
+                            "alpn": ["h3"],
+                            "certificates": [{"certificateFile": $cert, "keyFile": $key}]
+                        } + (if ($ech_keys | length) > 0 then {"echServerKeys": $ech_keys} else {} end)
+                    ),
+                    "hysteriaSettings": {
+                        "version": 2,
+                        "udpIdleTimeout": 60
+                    }
+                } + (if ($fm | length) > 0 then {"finalmask": $fm} else {} end)
+            ),
+            "sniffing": {
+                "enabled": true,
+                "destOverride": ["http", "tls", "quic"],
+                "metadataOnly": false
+            }
+        }])
+    ' "$TMP_CFG" > "${TMP_CFG}.hy2" && mv -f "${TMP_CFG}.hy2" "$TMP_CFG"
+    log_ok "✅ [参数迁移] 已还原 Hysteria2 节点 (${HY2_PORT}/udp + ${HY2_CC_DESC}$( [ -n "$HY2_OBFS" ] && printf ' + Salamander混淆' || printf ' (无混淆)' )$( [ -n "$HY2_ECH_KEYS" ] && printf ' + 独立ECH密钥' || true ))"
+fi
+
+if [ "${MIGRATE_CLI_MODE:-0}" != "1" ]; then
+    merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "native" "$PORT_H3" "$CERT" "$KEY"
+fi
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
-ensure_default_ech_conf
+if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    write_migrated_ech_conf
+else
+    ensure_default_ech_conf
+fi
 
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
     cat > "$TUNNEL_CONF" << EOF
@@ -453,7 +596,24 @@ open_firewall_port tcp "$PORT_XC"
 open_firewall_port udp "$PORT_H3"
 if command -v jq >/dev/null 2>&1; then
     _PRESERVED_HY2_PORT=$(jq -r '(.inbounds // [])[] | select(.tag=="hysteria2-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
-    [ -n "$_PRESERVED_HY2_PORT" ] && open_firewall_port udp "$_PRESERVED_HY2_PORT"
+    if [ -n "$_PRESERVED_HY2_PORT" ]; then
+        open_firewall_port udp "$_PRESERVED_HY2_PORT"
+        if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+            if [ "${MIGRATE_HY2_HOP:-}" = "off" ]; then
+                hy2_hop_teardown_common
+            elif [ -n "${MIGRATE_HY2_HOP:-}" ]; then
+                hy2_hop_setup_common "$MIGRATE_HY2_HOP" "$_PRESERVED_HY2_PORT" "$PORT_H3" || true
+            fi
+        elif [ -f "$HY2_HOP_CONF" ]; then
+            _SAVED_HOP_EN=$(grep -E '^HY2_HOP_ENABLED=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+            _SAVED_HOP_RG=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+            if [ "$_SAVED_HOP_EN" = "1" ] && [ -n "$_SAVED_HOP_RG" ]; then
+                hy2_hop_setup_common "$_SAVED_HOP_RG" "$_PRESERVED_HY2_PORT" "$PORT_H3" || true
+            fi
+        fi
+    else
+        hy2_hop_teardown_common
+    fi
 fi
 
 # 安装 xm 统一管理命令并建立全局软链接（含 warp 兼容入口）

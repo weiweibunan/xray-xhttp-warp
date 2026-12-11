@@ -112,6 +112,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
   ```
   > 已安装 `xm` 的机器也可直接执行 `xm reinstall -y`。全程免交互保留现有运行模式、UUID、自定义端口与路径、SSL 证书、CF 隧道、WARP 参数、Hysteria2、TLS ECH 与自定义路由，按最新脚本与模板重建配置。
 
+* **跨机迁移 / 导出完整明文带参重装命令**：
+  ```bash
+  xm migrate
+  ```
+  > 在原机器执行 `xm migrate`（或 `xm migrate --keep-cert` / `--oneline` / `--raw`），自动读取当前 UUID、端口与 XHTTP 路径、TLS ECH 服务端密钥对、Hysteria2 端口/认证密码/Salamander 混淆密码/拥塞控制与 BBR 档位/UDP 端口跳跃范围/独立 ECH 密钥对，生成一条完整可读的 `bash <(curl ...) all ...` 明文安装命令。默认带 `--reissue-cert`：在新服务器或重装后粘贴运行，会先弹出 SSL 证书申请菜单（支持 80 端口或 DNS API），签完证书后其余全部节点参数自动还原，客户端无需更换密钥与混淆配置。
+
 ---
 
 ## 快捷管理命令
@@ -131,7 +137,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm loglevel <级别>` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
 | `xm uuid [UUID]` | 更换或自定义指定用户 UUID（无参数时支持回车随机新建或输入旧 UUID 复用） |
 | `xm tunnel` | （原生 VPS 模式）可选开启、更新、查看或关闭附加 Cloudflare Tunnel 隧道 |
-| `xm hy2` | （原生 VPS 模式）可选开启、更新、查看或关闭 Hysteria2 协议节点（默认 `18443/udp`，支持自定义端口 / Salamander 混淆 / Brutal 带宽） |
+| `xm hy2` | （原生 VPS 模式）可选开启、更新、查看或关闭 Hysteria2 协议节点（默认 `18443/udp` + **服务端锁定 `BBR (standard)` 防断流**；支持 `xm hy2 cc <standard\|conservative\|aggressive\|reno\|brutal UP/DOWN>` 切换拥塞控制与 BBR 档位、`xm hy2 hop <on\|off\|20000-20999>` 一键配置 UDP 端口跳跃 `PREROUTING` 转发并自动在订阅附带 `&mport=`、自定义端口及 Salamander 混淆） |
 | `xm ech` | TLS ECH (加密 SNI) 三开关独立管理（**默认全开**，订阅自动附带 `&ech=`；可随时按需控制直连 `xm ech direct on\|off`、Hy2 `xm ech hy2 on\|off`、优选 `xm ech cdn on\|off`，支持 `rotate` 轮换与 `test` 沙箱自检） |
 | `xm token` | 更新 Cloudflare Tunnel Token 密钥与域名（纯隧道模式 / 已开启附加隧道时） |
 | `xm cert` | 证书管理（`xm cert status` 查看、`xm cert issue` 申请/更换并应用、`xm cert renew` 强制续期） |
@@ -144,6 +150,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm geo-cron` | 设置/查看/关闭规则库定时自动更新（`daily` / `weekly` / `days <N>` / `off`） |
 | `xm update-script` | 从 GitHub 在线更新 `xm`（含 `warp` 兼容入口）管理脚本自身，不影响运行中配置 |
 | `xm reinstall [-y]` | 拉取最新全套脚本，保持当前 UUID、端口、证书、隧道、WARP、Hy2、ECH 与自定义路由参数不变，一键重建同步最新配置结构 |
+| `xm migrate [选项]` | 导出当前节点的完整明文在线重装/跨机迁移命令（完整保留 UUID、端口/路径、ECH 密钥对、Hy2 密码与 Salamander 混淆；默认带 `--reissue-cert` 弹出证书申请菜单后自动完成全部配置，支持 `--keep-cert` / `--oneline` / `--raw`） |
 | `xm test` | 校验 `/etc/xray/config.json` 语法正确性 |
 | `xm uninstall` | 彻底卸载服务与清理配置 |
 

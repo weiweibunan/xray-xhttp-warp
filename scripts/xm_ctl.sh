@@ -22,6 +22,10 @@ CONFIG="/etc/xray/config.json"
 TUNNEL_CONF="/etc/xray/tunnel.conf"
 TUNNEL_ENV="/etc/xray/tunnel.env"
 ECH_CONF="/etc/xray/ech.conf"
+HY2_HOP_CONF="/etc/xray/hy2_hop.conf"
+HY2_HOP_SCRIPT="/etc/xray/hy2_hop_apply.sh"
+HY2_HOP_UNIT="/etc/systemd/system/xray-hy2-hop.service"
+HY2_HOP_DEFAULT_RANGE="20000-20999"
 WARP_CACHE_FILE="/etc/xray/warp-tunnel.json"
 ECH_DEFAULT_OUTER_SNI="cloudflare-ech.com"
 ECH_DEFAULT_CF_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
@@ -42,6 +46,10 @@ elif [ "${1:-}" = "warp" ]; then
     case "${2:-}" in
         help|-h|--help) _NEEDS_ROOT=0 ;;
         status|info|test|logs) command -v warp-cli >/dev/null 2>&1 && _NEEDS_ROOT=0 ;;
+    esac
+elif [ "${1:-}" = "migrate" ] || [ "${1:-}" = "export" ]; then
+    case "${2:-}" in
+        help|-h|--help) _NEEDS_ROOT=0 ;;
     esac
 fi
 
@@ -466,7 +474,7 @@ show_info() {
     if [ -n "$hy2_uri" ]; then
         hy2_port=$(get_inbound_field "hysteria2-in" "port")
         echo -e "--------------------------------------------------"
-        echo -e "${GREEN}⚡ 附加节点：【Hysteria2 - UDP 加速 (${hy2_port:-18443}/udp)】${PLAIN}(抗弱网丢包/共用分流规则)"
+        echo -e "${GREEN}⚡ 附加节点：【Hysteria2 - UDP 加速 (${hy2_port:-18443}/udp)】${PLAIN}(默认 BBR 防断流/抗弱网丢包/共用分流规则)"
         echo -e "${YELLOW}${hy2_uri}${PLAIN}"
     fi
     echo -e "${BLUE}==================================================${PLAIN}"
@@ -1536,6 +1544,297 @@ hy2_ensure_cert() {
     return 1
 }
 
+hy2_load_hop_meta() {
+    HY2_HOP_ENABLED="0"
+    HY2_HOP_RANGE=""
+    HY2_HOP_TARGET=""
+    if [ -f "$HY2_HOP_CONF" ]; then
+        local _en _rg _tg
+        _en=$(grep -E '^HY2_HOP_ENABLED=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        _rg=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        _tg=$(grep -E '^HY2_HOP_TARGET=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        [ "$_en" = "1" ] && HY2_HOP_ENABLED="1"
+        [ -n "$_rg" ] && HY2_HOP_RANGE="$_rg"
+        [ -n "$_tg" ] && HY2_HOP_TARGET="$_tg"
+    fi
+}
+
+hy2_normalize_hop_range() {
+    local raw="${1:-}"
+    raw=$(printf '%s' "$raw" | tr -d ' \t\r\n"' | tr ':' '-')
+    case "$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')" in
+        ""|keep) printf '%s' ""; return 0 ;;
+        0|off|no|n|none|disable|disabled|false) printf '%s' "off"; return 0 ;;
+        1|on|yes|y|true|default) raw="$HY2_HOP_DEFAULT_RANGE" ;;
+    esac
+    local IFS=',' seg s e out=""
+    for seg in $raw; do
+        if [[ ! "$seg" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            return 1
+        fi
+        s="${BASH_REMATCH[1]}"
+        e="${BASH_REMATCH[2]}"
+        if [ "$s" -lt 1024 ] || [ "$e" -gt 65535 ] || [ "$s" -ge "$e" ]; then
+            return 1
+        fi
+        out="${out:+${out},}${s}-${e}"
+    done
+    [ -n "$out" ] || return 1
+    printf '%s' "$out"
+}
+
+hy2_validate_hop_conflicts() {
+    local norm_range="$1" h3_port="${2:-}" hy2_port="${3:-}"
+    local IFS=',' seg s e
+    for seg in $norm_range; do
+        s="${seg%-*}"
+        e="${seg#*-}"
+        if [[ "$h3_port" =~ ^[0-9]+$ ]] && [ "$h3_port" -ge "$s" ] && [ "$h3_port" -le "$e" ]; then
+            echo "范围 ${seg} 包含了 XHTTP-H3 正在监听的 ${h3_port}/udp，会劫持 H3 流量（请避开 ${h3_port}，推荐 ${HY2_HOP_DEFAULT_RANGE}）"
+            return 1
+        fi
+        if command -v ss >/dev/null 2>&1; then
+            local hit=""
+            hit=$(ss -H -ulpn 2>/dev/null | awk -v s="$s" -v e="$e" -v hp="${hy2_port:-0}" '
+                {
+                    n = split($4, a, ":");
+                    p = a[n] + 0;
+                    if (p >= s && p <= e && p != hp && $0 !~ /"xray"/) {
+                        print p " (" $6 ")";
+                        exit;
+                    }
+                }
+            ' || true)
+            if [ -n "$hit" ]; then
+                echo "范围 ${seg} 内存在其他非 Xray 进程正在监听的 UDP 端口: ${hit}"
+                return 1
+            fi
+        fi
+    done
+    return 0
+}
+
+hy2_remove_firewall_hop_range() {
+    local old_range="${1:-}"
+    [ -n "$old_range" ] || return 0
+    local IFS=',' seg seg_colon
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        for seg in $old_range; do
+            seg_colon="${seg//-/:}"
+            ufw delete allow "${seg_colon}/udp" >/dev/null 2>&1 || true
+        done
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        local changed=0
+        for seg in $old_range; do
+            if firewall-cmd --remove-port="${seg}/udp" --permanent >/dev/null 2>&1; then
+                changed=1
+            fi
+        done
+        [ "$changed" -eq 1 ] && firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+}
+
+hy2_clear_netfilter_hop_now() {
+    local b
+    for b in iptables ip6tables; do
+        command -v "$b" >/dev/null 2>&1 || continue
+        while "$b" -t nat -D PREROUTING -p udp -j XRAY_HY2_HOP 2>/dev/null; do :; done
+        "$b" -t nat -F XRAY_HY2_HOP 2>/dev/null || true
+        "$b" -t nat -X XRAY_HY2_HOP 2>/dev/null || true
+        while "$b" -D INPUT -p udp -j XRAY_HY2_HOP_IN 2>/dev/null; do :; done
+        "$b" -F XRAY_HY2_HOP_IN 2>/dev/null || true
+        "$b" -X XRAY_HY2_HOP_IN 2>/dev/null || true
+    done
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet xray_hy2_hop 2>/dev/null || true
+    fi
+}
+
+hy2_write_hop_apply_script() {
+    mkdir -p "$(dirname "$HY2_HOP_SCRIPT")"
+    cat > "$HY2_HOP_SCRIPT" << 'HOP_SCRIPT'
+#!/bin/bash
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CONF="/etc/xray/hy2_hop.conf"
+ACTION="${1:-start}"
+
+clear_rules() {
+    local b
+    for b in iptables ip6tables; do
+        command -v "$b" >/dev/null 2>&1 || continue
+        while "$b" -t nat -D PREROUTING -p udp -j XRAY_HY2_HOP 2>/dev/null; do :; done
+        "$b" -t nat -F XRAY_HY2_HOP 2>/dev/null || true
+        "$b" -t nat -X XRAY_HY2_HOP 2>/dev/null || true
+        while "$b" -D INPUT -p udp -j XRAY_HY2_HOP_IN 2>/dev/null; do :; done
+        "$b" -F XRAY_HY2_HOP_IN 2>/dev/null || true
+        "$b" -X XRAY_HY2_HOP_IN 2>/dev/null || true
+    done
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet xray_hy2_hop 2>/dev/null || true
+    fi
+}
+
+if [ "$ACTION" = "stop" ]; then
+    clear_rules
+    exit 0
+fi
+
+[ -f "$CONF" ] || { clear_rules; exit 0; }
+EN=$(grep -E '^HY2_HOP_ENABLED=' "$CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+RG=$(grep -E '^HY2_HOP_RANGE=' "$CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+TG=$(grep -E '^HY2_HOP_TARGET=' "$CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+
+if [ "$EN" != "1" ] || [[ ! "$TG" =~ ^[0-9]+$ ]] || [[ ! "$RG" =~ ^[0-9]+-[0-9]+(,[0-9]+-[0-9]+)*$ ]]; then
+    clear_rules
+    exit 0
+fi
+
+clear_rules
+APPLIED=0
+
+if command -v iptables >/dev/null 2>&1 && iptables -t nat -L PREROUTING >/dev/null 2>&1; then
+    for b in iptables ip6tables; do
+        command -v "$b" >/dev/null 2>&1 || continue
+        "$b" -t nat -L PREROUTING >/dev/null 2>&1 || continue
+        "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
+        "$b" -t nat -F XRAY_HY2_HOP
+        IFS=',' read -r -a SEGS <<< "$RG"
+        for seg in "${SEGS[@]}"; do
+            seg_c="${seg//-/:}"
+            "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "$seg_c" -j REDIRECT --to-ports "$TG" || continue 2
+        done
+        "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || continue
+        [ "$b" = "iptables" ] && APPLIED=1
+        if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+            "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
+            "$b" -F XRAY_HY2_HOP_IN
+            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
+            for seg in "${SEGS[@]}"; do
+                "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
+            done
+            "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
+        fi
+    done
+fi
+
+if [ "$APPLIED" -eq 0 ] && command -v nft >/dev/null 2>&1; then
+    if nft -f - << NFT_EOF >/dev/null 2>&1
+table inet xray_hy2_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport { ${RG} } redirect to :${TG}
+    }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        udp dport { ${TG}, ${RG} } accept
+    }
+}
+NFT_EOF
+    then
+        APPLIED=1
+    fi
+fi
+
+[ "$APPLIED" -eq 1 ] || exit 1
+exit 0
+HOP_SCRIPT
+    chmod 700 "$HY2_HOP_SCRIPT"
+}
+
+hy2_hop_teardown() {
+    hy2_load_hop_meta
+    local prev_range="$HY2_HOP_RANGE"
+    if is_systemd && [ -f "$HY2_HOP_UNIT" ]; then
+        systemctl stop xray-hy2-hop.service >/dev/null 2>&1 || true
+        systemctl disable xray-hy2-hop.service >/dev/null 2>&1 || true
+        rm -f "$HY2_HOP_UNIT"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    hy2_clear_netfilter_hop_now
+    [ -n "$prev_range" ] && hy2_remove_firewall_hop_range "$prev_range"
+    rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
+}
+
+hy2_hop_setup() {
+    local raw_range="$1" target_port="$2" h3_port="${3:-}"
+    local norm_range conflict_msg=""
+    if ! norm_range=$(hy2_normalize_hop_range "$raw_range") || [ -z "$norm_range" ] || [ "$norm_range" = "off" ]; then
+        echo -e "${RED}❌ 端口跳跃范围格式无效 (${raw_range})！请使用 1024-65535 之间的 起始-结束 端口段（如 ${HY2_HOP_DEFAULT_RANGE}）。${PLAIN}"
+        return 1
+    fi
+    [ -z "$h3_port" ] && [ -f "$CONFIG" ] && h3_port=$(get_inbound_field "xhttp-h3-in" "port")
+    if ! conflict_msg=$(hy2_validate_hop_conflicts "$norm_range" "$h3_port" "$target_port"); then
+        echo -e "${RED}❌ 端口跳跃范围冲突: ${conflict_msg}${PLAIN}"
+        return 1
+    fi
+
+    hy2_load_hop_meta
+    local prev_en="$HY2_HOP_ENABLED" prev_rg="$HY2_HOP_RANGE" prev_tg="$HY2_HOP_TARGET"
+    if [ -n "$prev_rg" ] && [ "$prev_rg" != "$norm_range" ]; then
+        hy2_remove_firewall_hop_range "$prev_rg"
+    fi
+
+    mkdir -p "$(dirname "$HY2_HOP_CONF")"
+    cat > "$HY2_HOP_CONF" << EOF
+HY2_HOP_ENABLED="1"
+HY2_HOP_RANGE="${norm_range}"
+HY2_HOP_TARGET="${target_port}"
+EOF
+    chmod 600 "$HY2_HOP_CONF"
+    hy2_write_hop_apply_script
+
+    if ! "$HY2_HOP_SCRIPT" start; then
+        if [ "$prev_en" = "1" ] && [ -n "$prev_rg" ] && [ -n "$prev_tg" ]; then
+            cat > "$HY2_HOP_CONF" << EOF
+HY2_HOP_ENABLED="1"
+HY2_HOP_RANGE="${prev_rg}"
+HY2_HOP_TARGET="${prev_tg}"
+EOF
+            chmod 600 "$HY2_HOP_CONF"
+            "$HY2_HOP_SCRIPT" start >/dev/null 2>&1 || true
+        else
+            rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
+        fi
+        echo -e "${RED}❌ 当前系统内核不支持 iptables/nftables NAT PREROUTING REDIRECT（常见于受限容器），无法开启服务端端口段转发！${PLAIN}"
+        echo -e "${YELLOW}💡 替代方案: 在客户端 v2rayN 节点的“跳跃端口”填入 ${target_port}-${target_port}，即可免服务端转发开启本地源端口自动跳跃。${PLAIN}"
+        return 1
+    fi
+
+    local IFS=',' seg seg_colon
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        for seg in $norm_range; do
+            seg_colon="${seg//-/:}"
+            ufw allow "${seg_colon}/udp" >/dev/null 2>&1 || true
+        done
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        for seg in $norm_range; do
+            firewall-cmd --add-port="${seg}/udp" --permanent >/dev/null 2>&1 || true
+        done
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+
+    if is_systemd; then
+        cat > "$HY2_HOP_UNIT" << UNIT_EOF
+[Unit]
+Description=Xray Hysteria2 UDP Port Hopping Redirect Rules
+After=network-pre.target
+Before=xray.service
+
+[Service]
+Type=oneshot
+ExecStart=${HY2_HOP_SCRIPT} start
+ExecStop=${HY2_HOP_SCRIPT} stop
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable xray-hy2-hop.service >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 hy2_build_share_uri() {
     local ip_arg="${1:-}"
     [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 1
@@ -1577,6 +1876,10 @@ hy2_build_share_uri() {
     if [ -n "$obfs_pw" ]; then
         qs="${qs:+${qs}&}obfs=salamander&obfs-password=$(hy2_uri_encode "$obfs_pw")"
     fi
+    hy2_load_hop_meta
+    if [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ]; then
+        qs="${qs:+${qs}&}mport=$(hy2_uri_encode "$HY2_HOP_RANGE")"
+    fi
 
     local auth_enc
     auth_enc=$(hy2_uri_encode "$auth")
@@ -1604,12 +1907,14 @@ hy2_show_status() {
         echo -e "${BLUE}==================================================${PLAIN}"
         return 0
     fi
-    local port auth obfs_pw cert_file brutal_up brutal_down share_uri pin_sha256="" sni_chk=""
+    local port auth obfs_pw cert_file cc_mode bbr_prof brutal_up brutal_down share_uri pin_sha256="" sni_chk=""
     local ech_keys_hy2 ech_cfg_hy2="" ech_outer_hy2=""
     port=$(echo "$hy2_json" | jq -r '.port // "未知"')
     auth=$(echo "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // .streamSettings.hysteriaSettings.auth // "未知"')
     obfs_pw=$(echo "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | head -n1)
     cert_file=$(echo "$hy2_json" | jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // "未知"')
+    cc_mode=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty')
+    bbr_prof=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty')
     brutal_up=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty')
     brutal_down=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty')
     ech_keys_hy2=$(echo "$hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty')
@@ -1630,18 +1935,34 @@ hy2_show_status() {
         fi
     fi
 
+    hy2_load_hop_meta
     echo -e "  节点状态   : ${GREEN}已开启 (Xray 原生 Hysteria2)${PLAIN}"
     echo -e "  UDP 端口   : ${CYAN}${port}/udp${PLAIN}"
+    if [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ]; then
+        echo -e "  端口跳跃   : ${GREEN}已开启${PLAIN} (${CYAN}${HY2_HOP_RANGE}/udp -> ${port}/udp${PLAIN}，分享链接已自动附带 ${YELLOW}&mport=${HY2_HOP_RANGE}${PLAIN})"
+    else
+        echo -e "  端口跳跃   : ${YELLOW}未开启${PLAIN} (固定单端口，可执行 ${CYAN}xm hy2 hop on${PLAIN} 开启 ${HY2_HOP_DEFAULT_RANGE} 跳跃防单流 QoS)"
+    fi
     echo -e "  认证密码   : ${CYAN}${auth}${PLAIN}"
     if [ -n "$obfs_pw" ]; then
         echo -e "  UDP 混淆   : ${GREEN}salamander${PLAIN} (密码: ${CYAN}${obfs_pw}${PLAIN})"
     else
         echo -e "  UDP 混淆   : ${YELLOW}未开启 (标准 QUIC 伪装)${PLAIN}"
     fi
-    if [ -n "$brutal_up" ] || [ -n "$brutal_down" ]; then
-        echo -e "  Brutal 限速: ${CYAN}上行 ${brutal_up:-默认} / 下行 ${brutal_down:-默认}${PLAIN}"
+    if [ "$cc_mode" = "reno" ]; then
+        echo -e "  拥塞控制   : ${CYAN}Reno 传统丢包退避${PLAIN} (极保守；跨洋有丢包时建议 ${GREEN}xm hy2 cc standard${PLAIN})"
+    elif [ "$cc_mode" != "bbr" ] && { [ -n "$brutal_up" ] || [ -n "$brutal_down" ]; }; then
+        echo -e "  拥塞控制   : ${YELLOW}Brutal 恒定发包${PLAIN} (上行 ${CYAN}${brutal_up:-默认}${PLAIN} / 下行 ${CYAN}${brutal_down:-默认}${PLAIN}；若测速断流可执行 ${GREEN}xm hy2 cc standard${PLAIN})"
+    elif [ "$cc_mode" = "bbr" ]; then
+        local _prof_label="${bbr_prof:-standard}" _prof_note="默认综合均衡"
+        case "$_prof_label" in
+            conservative) _prof_note="保守稳健 / 超调抑制" ;;
+            aggressive)   _prof_note="激进爬坡 / 强抢带宽" ;;
+            *)            _prof_label="standard"; _prof_note="默认综合均衡" ;;
+        esac
+        echo -e "  拥塞控制   : ${GREEN}BBR 自适应 [${_prof_label}]${PLAIN} (${_prof_note}，服务端已锁定防断流)"
     else
-        echo -e "  拥塞控制   : ${CYAN}默认自适应${PLAIN}"
+        echo -e "  拥塞控制   : ${YELLOW}默认协商 (未显式锁定 BBR，建议执行 ${GREEN}xm hy2 cc standard${YELLOW} 锁定 BBR)${PLAIN}"
     fi
     echo -e "  TLS 证书   : ${CYAN}${cert_file}${PLAIN}"
     if [ -n "$ech_keys_hy2" ]; then
@@ -1653,6 +1974,7 @@ hy2_show_status() {
         echo -e "  自签指纹   : ${CYAN}${pin_sha256}${PLAIN} ${YELLOW}(Xray 26.11+ 客户端请填 pinnedPeerCertSha256)${PLAIN}"
     fi
     [ -n "$share_uri" ] && echo -e "  分享链接   : ${YELLOW}${share_uri}${PLAIN}"
+    echo -e "  客户端提示 : ${CYAN}v2rayN 等客户端建议将 Hysteria 上下行带宽填 0/0 以双端启用 BBR 防断流${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
 }
 
@@ -1669,28 +1991,82 @@ hy2_enable() {
         return 1
     fi
 
-    local cli_port="" cli_auth="" cli_obfs="" cli_brutal="" no_obfs=0 auto_yes=0
+    local cli_port="" cli_auth="" cli_obfs="" cli_cc="" cli_bbr_prof="" cli_brutal="" cli_ech_keys="" cli_hop="" no_obfs=0 no_ech=0 no_hop=0 auto_yes=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --port|-p) [ $# -ge 2 ] || { echo -e "${RED}❌ --port 缺少参数！${PLAIN}"; return 1; }; cli_port="$2"; shift 2 ;;
             --auth|-a) [ $# -ge 2 ] || { echo -e "${RED}❌ --auth 缺少参数！${PLAIN}"; return 1; }; cli_auth="$2"; shift 2 ;;
             --obfs) [ $# -ge 2 ] || { echo -e "${RED}❌ --obfs 缺少参数！${PLAIN}"; return 1; }; cli_obfs="$2"; shift 2 ;;
             --no-obfs) no_obfs=1; shift ;;
-            --brutal) [ $# -ge 2 ] || { echo -e "${RED}❌ --brutal 缺少参数！${PLAIN}"; return 1; }; cli_brutal="$2"; shift 2 ;;
+            --hop|--mport)
+                if [ $# -ge 2 ] && [[ "$2" != --* ]]; then
+                    cli_hop="$2"; shift 2
+                else
+                    cli_hop="$HY2_HOP_DEFAULT_RANGE"; shift
+                fi
+                ;;
+            --no-hop) no_hop=1; cli_hop="off"; shift ;;
+            --bbr)
+                cli_cc="bbr"
+                if [ $# -ge 2 ] && [[ "$2" =~ ^(standard|conservative|aggressive|STANDARD|CONSERVATIVE|AGGRESSIVE)$ ]]; then
+                    cli_bbr_prof="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+                    shift 2
+                else
+                    cli_bbr_prof="${cli_bbr_prof:-standard}"
+                    shift
+                fi
+                ;;
+            --bbr-profile)
+                [ $# -ge 2 ] || { echo -e "${RED}❌ --bbr-profile 缺少参数！${PLAIN}"; return 1; }
+                cli_cc="bbr"
+                cli_bbr_prof="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+                shift 2
+                ;;
+            --reno) cli_cc="reno"; cli_bbr_prof=""; cli_brutal=""; shift ;;
+            --cc)
+                [ $# -ge 2 ] || { echo -e "${RED}❌ --cc 缺少参数！${PLAIN}"; return 1; }
+                case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
+                    bbr|standard) cli_cc="bbr"; cli_bbr_prof="standard" ;;
+                    conservative) cli_cc="bbr"; cli_bbr_prof="conservative" ;;
+                    aggressive)   cli_cc="bbr"; cli_bbr_prof="aggressive" ;;
+                    reno)         cli_cc="reno"; cli_bbr_prof="" ;;
+                    *)            cli_cc="brutal"; cli_brutal="$2" ;;
+                esac
+                shift 2
+                ;;
+            --brutal) [ $# -ge 2 ] || { echo -e "${RED}❌ --brutal 缺少参数！${PLAIN}"; return 1; }; cli_cc="brutal"; cli_brutal="$2"; shift 2 ;;
+            --ech-keys) [ $# -ge 2 ] || { echo -e "${RED}❌ --ech-keys 缺少参数！${PLAIN}"; return 1; }; cli_ech_keys="$2"; shift 2 ;;
+            --no-ech) no_ech=1; shift ;;
             --yes|-y) auto_yes=1; shift ;;
             *) echo -e "${RED}❌ 未知参数: $1${PLAIN}"; return 1 ;;
         esac
     done
 
-    local cur_hy2_json cur_port cur_auth cur_obfs cur_up cur_down cur_ech_keys h3_port xc_port xt_port socks_port default_port ip
+    local cur_hy2_json cur_port cur_auth cur_obfs cur_cc cur_bbr_prof cur_up cur_down cur_ech_keys h3_port xc_port xt_port socks_port default_port ip
     cur_hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
     cur_port=$(echo "$cur_hy2_json" | jq -r '.port // empty' 2>/dev/null || true)
     cur_auth=$(echo "$cur_hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty' 2>/dev/null || true)
     cur_obfs=$(echo "$cur_hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' 2>/dev/null | head -n1 || true)
+    cur_cc=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty' 2>/dev/null || true)
+    cur_bbr_prof=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty' 2>/dev/null || true)
     cur_up=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
     cur_down=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
     cur_ech_keys=$(echo "$cur_hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty' 2>/dev/null || true)
-    if [ -z "$cur_hy2_json" ] && [ -z "$cur_ech_keys" ]; then
+    if [ "$no_ech" -eq 1 ]; then
+        cur_ech_keys=""
+        load_ech_meta
+        HY2_ECH_DISABLED="1"
+        save_ech_meta
+    elif [ -n "$cli_ech_keys" ]; then
+        if ! ech_derive_config_list "$cli_ech_keys" >/dev/null 2>&1; then
+            echo -e "${RED}❌ --ech-keys 格式无效，无法通过 xray tls ech 校验！${PLAIN}"
+            return 1
+        fi
+        cur_ech_keys="$cli_ech_keys"
+        load_ech_meta
+        HY2_ECH_DISABLED="0"
+        save_ech_meta
+    elif [ -z "$cur_hy2_json" ] && [ -z "$cur_ech_keys" ]; then
         load_ech_meta
         if [ "$HY2_ECH_DISABLED" != "1" ] && ech_generate_pair "$ECH_DEFAULT_OUTER_SNI" >/dev/null 2>&1; then
             cur_ech_keys="$_ECH_GEN_KEYS"
@@ -1793,33 +2169,149 @@ hy2_enable() {
         fi
     fi
 
-    local brutal_raw=""
-    if [ -n "$cli_brutal" ]; then
-        [ "$cli_brutal" != "0" ] && [ "$cli_brutal" != "off" ] && brutal_raw="$cli_brutal"
-    elif [ "$auto_yes" -ne 1 ]; then
-        if [ -n "$cur_up" ] && [ -n "$cur_down" ]; then
-            read_tty -p "可选 Brutal 上下行带宽 Mbps [回车保持现有 ${cur_up}/${cur_down}，输入 0 关闭]: " brutal_raw || brutal_raw=""
-            brutal_raw=$(echo "$brutal_raw" | tr -d ' \r\n')
-            if [ -z "$brutal_raw" ]; then
-                brutal_raw="${cur_up}/${cur_down}"
-            elif [ "$brutal_raw" = "0" ] || [ "$brutal_raw" = "off" ]; then
+    local target_cc="bbr" target_bbr_prof="standard" brutal_raw=""
+    if [ "$cur_cc" = "reno" ]; then
+        target_cc="reno"; target_bbr_prof=""
+    elif [ "$cur_cc" != "bbr" ] && [ -n "$cur_up" ] && [ -n "$cur_down" ]; then
+        target_cc="brutal"; brutal_raw="${cur_up}/${cur_down}"; target_bbr_prof=""
+    elif [[ "$cur_bbr_prof" =~ ^(standard|conservative|aggressive)$ ]]; then
+        target_cc="bbr"; target_bbr_prof="$cur_bbr_prof"
+    fi
+
+    if [ -n "$cli_cc" ]; then
+        case "$cli_cc" in
+            bbr)
+                target_cc="bbr"
+                target_bbr_prof="${cli_bbr_prof:-standard}"
+                if [[ ! "$target_bbr_prof" =~ ^(standard|conservative|aggressive)$ ]]; then
+                    echo -e "${RED}❌ 无效的 BBR 档位 (${target_bbr_prof})，仅支持 standard、conservative 或 aggressive！${PLAIN}"
+                    return 1
+                fi
                 brutal_raw=""
+                ;;
+            reno)
+                target_cc="reno"; target_bbr_prof=""; brutal_raw=""
+                ;;
+            brutal)
+                case "$cli_brutal" in
+                    0|off|OFF|bbr|BBR|standard|STANDARD)
+                        target_cc="bbr"; target_bbr_prof="standard"; brutal_raw="" ;;
+                    conservative|CONSERVATIVE|aggressive|AGGRESSIVE)
+                        target_cc="bbr"; target_bbr_prof="$(printf '%s' "$cli_brutal" | tr '[:upper:]' '[:lower:]')"; brutal_raw="" ;;
+                    reno|RENO)
+                        target_cc="reno"; target_bbr_prof=""; brutal_raw="" ;;
+                    *)
+                        target_cc="brutal"; target_bbr_prof=""; brutal_raw="$cli_brutal" ;;
+                esac
+                ;;
+        esac
+    elif [ "$auto_yes" -ne 1 ]; then
+        local _cur_desc="BBR (${target_bbr_prof:-standard})"
+        [ "$target_cc" = "reno" ] && _cur_desc="Reno"
+        [ "$target_cc" = "brutal" ] && _cur_desc="Brutal ${brutal_raw} Mbps"
+        echo -e "${CYAN}📌 选择 Hysteria2 服务端拥塞控制算法 / BBR 档位:${PLAIN}"
+        echo -e "   ${GREEN}1)${PLAIN} BBR - standard     ${GREEN}[默认推荐]${PLAIN} 综合吞吐与延迟最均衡，防测速后断流（常规 VPS 首选）"
+        echo -e "   ${GREEN}2)${PLAIN} BBR - conservative ${CYAN}[保守稳健]${PLAIN} 开启超调抑制与队列排空（晚高峰 QoS 敏感 / 限速小鸡推荐）"
+        echo -e "   ${GREEN}3)${PLAIN} BBR - aggressive   ${YELLOW}[激进抢占]${PLAIN} 3.0x 爬坡与 2.5x 窗口（高随机丢包且带宽宽裕线路适用）"
+        echo -e "   ${GREEN}4)${PLAIN} Reno 传统算法      ${CYAN}[极度保守]${PLAIN} 遇丢包立即减半降速（仅零丢包专线或兼容性排障适用）"
+        echo -e "   ${GREEN}*)${PLAIN} Brutal 恒定发包    直接输入 ${YELLOW}上行/下行${PLAIN} 数字（如 ${YELLOW}30/200${PLAIN}，须 ≤ 真实瓶颈 80%）"
+        local cc_in=""
+        if [ -n "$cur_hy2_json" ]; then
+            read_tty -p "请输入选项 [1-4 或 上行/下行，直接回车保持 ${_cur_desc}]: " cc_in || cc_in=""
+        else
+            read_tty -p "请输入选项 [1-4 或 上行/下行，直接回车默认 1 (BBR-standard)]: " cc_in || cc_in=""
+        fi
+        cc_in=$(echo "$cc_in" | tr -d ' \t\r\n')
+        case "$cc_in" in
+            "") ;;
+            1|0|off|OFF|bbr|BBR|standard|STANDARD)
+                target_cc="bbr"; target_bbr_prof="standard"; brutal_raw="" ;;
+            2|conservative|CONSERVATIVE)
+                target_cc="bbr"; target_bbr_prof="conservative"; brutal_raw="" ;;
+            3|aggressive|AGGRESSIVE)
+                target_cc="bbr"; target_bbr_prof="aggressive"; brutal_raw="" ;;
+            4|reno|RENO)
+                target_cc="reno"; target_bbr_prof=""; brutal_raw="" ;;
+            *)
+                target_cc="brutal"; target_bbr_prof=""; brutal_raw="$cc_in" ;;
+        esac
+    fi
+
+    if [ "$target_cc" = "brutal" ]; then
+        if [[ "$brutal_raw" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+            local _b_up_num="${BASH_REMATCH[1]}" _b_down_num="${BASH_REMATCH[2]}"
+            brutal_up="${_b_up_num} mbps"
+            brutal_down="${_b_down_num} mbps"
+            if [ "$_b_up_num" -gt 100 ] || [ "$_b_down_num" -gt 500 ]; then
+                echo -e "${YELLOW}💡 提示: Brutal 带宽建议不超过两端真实物理瓶颈的 80%（家宽上行通常仅 30~50M），虚高易触发运营商 QoS 导致测速后断流；若遇断流可执行 'xm hy2 cc standard' 切回默认 BBR。${PLAIN}"
             fi
         else
-            read_tty -p "可选 Brutal 上下行带宽 Mbps（如 100/200，回车不限制使用默认）: " brutal_raw || brutal_raw=""
-            brutal_raw=$(echo "$brutal_raw" | tr -d ' \r\n')
-        fi
-    elif [ -n "$cur_up" ] && [ -n "$cur_down" ]; then
-        brutal_raw="${cur_up}/${cur_down}"
-    fi
-    if [ -n "$brutal_raw" ]; then
-        if [[ "$brutal_raw" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
-            brutal_up="${BASH_REMATCH[1]} mbps"
-            brutal_down="${BASH_REMATCH[2]} mbps"
-        else
-            echo -e "${RED}❌ Brutal 带宽格式无效 (${brutal_raw})，应为 上行/下行 数字，如 100/200！${PLAIN}"
+            echo -e "${RED}❌ 拥塞控制参数无效 (${brutal_raw})，应输入 1-4、standard/conservative/aggressive/reno 或 上行/下行 数字（如 30/200）！${PLAIN}"
             return 1
         fi
+    fi
+
+    hy2_load_hop_meta
+    local cur_hop_range="" target_hop_action="keep" target_hop_range=""
+    [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ] && cur_hop_range="$HY2_HOP_RANGE"
+
+    if [ "$no_hop" -eq 1 ]; then
+        target_hop_action="off"
+    elif [ -n "$cli_hop" ]; then
+        local _nh=""
+        if ! _nh=$(hy2_normalize_hop_range "$cli_hop") || [ -z "$_nh" ]; then
+            echo -e "${RED}❌ --hop 端口跳跃范围无效 (${cli_hop})，示例: --hop ${HY2_HOP_DEFAULT_RANGE} 或 --hop off${PLAIN}"
+            return 1
+        fi
+        if [ "$_nh" = "off" ]; then
+            target_hop_action="off"
+        else
+            local _cmsg=""
+            if ! _cmsg=$(hy2_validate_hop_conflicts "$_nh" "$h3_port" "$hy2_port"); then
+                echo -e "${RED}❌ --hop 端口跳跃范围冲突: ${_cmsg}${PLAIN}"
+                return 1
+            fi
+            target_hop_action="set"
+            target_hop_range="$_nh"
+        fi
+    elif [ "$auto_yes" -ne 1 ]; then
+        while true; do
+            local hop_in="" _nh="" _cmsg=""
+            if [ -n "$cur_hop_range" ]; then
+                read_tty -p "UDP 端口跳跃范围 (防运营商单流 QoS) [回车保持现有 ${cur_hop_range}，输入 0 关闭]: " hop_in || hop_in=""
+                hop_in=$(echo "$hop_in" | tr -d ' \t\r\n')
+                if [ -z "$hop_in" ]; then
+                    target_hop_action="set"
+                    target_hop_range="$cur_hop_range"
+                    break
+                fi
+            else
+                read_tty -p "是否开启 UDP 端口跳跃？(自动配 PREROUTING 转发并下发 &mport=) [直接回车不开启，输入 y 默认 ${HY2_HOP_DEFAULT_RANGE} 或填范围]: " hop_in || hop_in=""
+                hop_in=$(echo "$hop_in" | tr -d ' \t\r\n')
+                if [ -z "$hop_in" ]; then
+                    target_hop_action="off"
+                    break
+                fi
+            fi
+            if ! _nh=$(hy2_normalize_hop_range "$hop_in") || [ -z "$_nh" ]; then
+                echo -e "${RED}❌ 格式无效！请输入 1024-65535 之间的端口段（如 ${HY2_HOP_DEFAULT_RANGE}）、y（默认段）或 0（关闭）。${PLAIN}"
+                continue
+            fi
+            if [ "$_nh" = "off" ]; then
+                target_hop_action="off"
+                break
+            fi
+            if ! _cmsg=$(hy2_validate_hop_conflicts "$_nh" "$h3_port" "$hy2_port"); then
+                echo -e "${RED}❌ 端口跳跃范围冲突: ${_cmsg}${PLAIN}"
+                continue
+            fi
+            target_hop_action="set"
+            target_hop_range="$_nh"
+            break
+        done
+    elif [ -n "$cur_hop_range" ]; then
+        target_hop_action="set"
+        target_hop_range="$cur_hop_range"
     fi
 
     HY2_CERT_FILE=""
@@ -1830,8 +2322,12 @@ hy2_enable() {
     if [ -n "$hy2_obfs" ]; then
         finalmask_json=$(jq -cn --argjson fm "$finalmask_json" --arg pw "$hy2_obfs" '$fm + {udp:[{type:"salamander",settings:{password:$pw}}]}')
     fi
-    if [ -n "$brutal_up" ] && [ -n "$brutal_down" ]; then
+    if [ "$target_cc" = "reno" ]; then
+        finalmask_json=$(jq -cn --argjson fm "$finalmask_json" '$fm + {quicParams:{congestion:"reno"}}')
+    elif [ "$target_cc" = "brutal" ] && [ -n "$brutal_up" ] && [ -n "$brutal_down" ]; then
         finalmask_json=$(jq -cn --argjson fm "$finalmask_json" --arg up "$brutal_up" --arg down "$brutal_down" '$fm + {quicParams:{congestion:"brutal",brutalUp:$up,brutalDown:$down}}')
+    else
+        finalmask_json=$(jq -cn --argjson fm "$finalmask_json" --arg prof "${target_bbr_prof:-standard}" '$fm + {quicParams:{congestion:"bbr",bbrProfile:$prof}}')
     fi
 
     local hy2_inbound_json
@@ -1919,10 +2415,20 @@ hy2_enable() {
     rm -rf "$tmp_dir"
 
     open_firewall_port_xm udp "$hy2_port"
+    if [ "$target_hop_action" = "off" ]; then
+        hy2_hop_teardown
+    elif [ "$target_hop_action" = "set" ] && [ -n "$target_hop_range" ]; then
+        hy2_hop_setup "$target_hop_range" "$hy2_port" "$h3_port" || true
+    fi
     restart_xray_only
     echo -e "${GREEN}✅ Hysteria2 节点配置已生效（自动共享当前 WARP AI / xm route 分流规则）！${PLAIN}"
     hy2_show_status
-    echo -e "${YELLOW}💡 云服务器请确认安全组/外层防火墙已放行 UDP 端口: ${hy2_port}/udp${PLAIN}"
+    hy2_load_hop_meta
+    if [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ]; then
+        echo -e "${YELLOW}💡 云服务器请确认安全组/外层防火墙已放行 UDP 端口: ${hy2_port}/udp 及跳跃段 ${HY2_HOP_RANGE}/udp${PLAIN}"
+    else
+        echo -e "${YELLOW}💡 云服务器请确认安全组/外层防火墙已放行 UDP 端口: ${hy2_port}/udp${PLAIN}"
+    fi
 }
 
 hy2_disable() {
@@ -1957,9 +2463,187 @@ hy2_disable() {
     chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
+    hy2_hop_teardown
     rm -f /etc/xray/cert/hy2_self.crt /etc/xray/cert/hy2_self.key
     restart_xray_only
-    echo -e "${GREEN}✅ 已关闭并移除 Hysteria2 节点（原有 XHTTP 与分流规则不受影响）！${PLAIN}"
+    echo -e "${GREEN}✅ 已关闭并移除 Hysteria2 节点及端口跳跃规则（原有 XHTTP 与分流规则不受影响）！${PLAIN}"
+}
+
+hy2_set_cc() {
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    if ! command -v jq >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前系统缺少 jq，无法修改 Hysteria2 拥塞控制！${PLAIN}"
+        return 1
+    fi
+    if ! jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
+        echo -e "${YELLOW}💡 当前尚未开启 Hysteria2 节点，请先执行 'xm hy2 enable' 开启节点。${PLAIN}"
+        return 1
+    fi
+
+    local arg1="${1:-}" arg2="${2:-}"
+    if [ -z "$arg1" ]; then
+        echo ""
+        echo -e "${CYAN}选择 Hysteria2 服务端拥塞控制算法 / BBR 档位:${PLAIN}"
+        echo -e "  ${GREEN}1.${PLAIN} BBR - standard     ${GREEN}[默认推荐]${PLAIN} 综合性能最均衡，高吞吐且不触发测速断流（常规 VPS 首选）"
+        echo -e "  ${GREEN}2.${PLAIN} BBR - conservative ${CYAN}[保守稳健]${PLAIN} 超调检测+队列排空，突发最小（晚高峰敏感线路 / 限速小鸡推荐）"
+        echo -e "  ${GREEN}3.${PLAIN} BBR - aggressive   ${YELLOW}[激进抢占]${PLAIN} 3.0x 爬坡与 2.5x 窗口，抗随机丢包强（大带宽宽裕线路适用）"
+        echo -e "  ${GREEN}4.${PLAIN} Brutal 恒定发包    ${YELLOW}[指定带宽]${PLAIN} 按固定 Mbps 发送，无视丢包（须填物理瓶颈 80%，虚高易断流）"
+        echo -e "  ${GREEN}5.${PLAIN} Reno 传统算法      ${CYAN}[极度保守]${PLAIN} 遇丢包立即窗口减半（仅零丢包专线或兼容性排障适用）"
+        echo -e "  ${GREEN}0.${PLAIN} 取消返回"
+        local sel=""
+        read_tty -p "请选择 [1-5，直接回车默认 1 (BBR-standard)，输入 0 取消]: " sel || return 0
+        sel=$(echo "$sel" | tr -d ' \t\r\n')
+        case "$sel" in
+            0) return 0 ;;
+            ""|1) arg1="standard" ;;
+            2) arg1="conservative" ;;
+            3) arg1="aggressive" ;;
+            4)
+                read_tty -p "请输入 Brutal 上行/下行带宽 Mbps（如 30/200）: " arg2 || return 0
+                arg2=$(echo "$arg2" | tr -d ' \t\r\n')
+                arg1="brutal"
+                ;;
+            5) arg1="reno" ;;
+            *) arg1="$sel" ;;
+        esac
+    fi
+
+    local qp_json="" desc=""
+    case "$(printf '%s' "$arg1" | tr '[:upper:]' '[:lower:]')" in
+        bbr)
+            local prof="standard"
+            if [ -n "$arg2" ]; then
+                prof="$(printf '%s' "$arg2" | tr '[:upper:]' '[:lower:]')"
+            fi
+            if [[ ! "$prof" =~ ^(standard|conservative|aggressive)$ ]]; then
+                echo -e "${RED}❌ 无效的 BBR 档位 (${arg2})，仅支持 standard、conservative 或 aggressive！${PLAIN}"
+                return 1
+            fi
+            qp_json=$(jq -cn --arg p "$prof" '{congestion:"bbr",bbrProfile:$p}')
+            desc="BBR (${prof})"
+            ;;
+        standard|conservative|aggressive)
+            local prof="$(printf '%s' "$arg1" | tr '[:upper:]' '[:lower:]')"
+            qp_json=$(jq -cn --arg p "$prof" '{congestion:"bbr",bbrProfile:$p}')
+            desc="BBR (${prof})"
+            ;;
+        reno)
+            qp_json='{"congestion":"reno"}'
+            desc="Reno 传统拥塞控制"
+            ;;
+        brutal)
+            if [[ ! "$arg2" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+                echo -e "${RED}❌ Brutal 带宽格式无效 (${arg2:-未提供})，用法: xm hy2 cc brutal <上行/下行>（如 30/200）！${PLAIN}"
+                return 1
+            fi
+            local _u="${BASH_REMATCH[1]}" _d="${BASH_REMATCH[2]}"
+            qp_json=$(jq -cn --arg up "${_u} mbps" --arg down "${_d} mbps" '{congestion:"brutal",brutalUp:$up,brutalDown:$down}')
+            desc="Brutal (上行 ${_u} Mbps / 下行 ${_d} Mbps)"
+            if [ "$_u" -gt 100 ] || [ "$_d" -gt 500 ]; then
+                echo -e "${YELLOW}💡 提示: Brutal 带宽建议不超过真实物理瓶颈的 80%，虚高易触发运营商 QoS 断流。${PLAIN}"
+            fi
+            ;;
+        *)
+            if [[ "$arg1" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+                local _u="${BASH_REMATCH[1]}" _d="${BASH_REMATCH[2]}"
+                qp_json=$(jq -cn --arg up "${_u} mbps" --arg down "${_d} mbps" '{congestion:"brutal",brutalUp:$up,brutalDown:$down}')
+                desc="Brutal (上行 ${_u} Mbps / 下行 ${_d} Mbps)"
+            else
+                echo -e "${RED}❌ 未知拥塞控制参数: ${arg1}（支持 standard | conservative | aggressive | reno | brutal <上行/下行>）${PLAIN}"
+                return 1
+            fi
+            ;;
+    esac
+
+    local tmp_dir tmp_cfg err_out=""
+    tmp_dir=$(mktemp -d)
+    tmp_cfg="${tmp_dir}/config.json"
+    jq --argjson qp "$qp_json" '
+        .inbounds |= map(
+            if .tag == "hysteria2-in" then
+                .streamSettings.finalmask = ((.streamSettings.finalmask // {}) + {quicParams: $qp})
+            else . end
+        )
+    ' "$CONFIG" > "$tmp_cfg"
+
+    if ! err_out=$(XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" 2>&1); then
+        rm -rf "$tmp_dir"
+        echo -e "${RED}❌ Xray 配置校验失败，已保留原配置：${PLAIN}"
+        echo "$err_out"
+        return 1
+    fi
+    chmod 600 "$tmp_cfg"
+    mv -f "$tmp_cfg" "$CONFIG"
+    rm -rf "$tmp_dir"
+    restart_xray_only
+    echo -e "${GREEN}✅ Hysteria2 服务端拥塞控制已切换为: ${desc}${PLAIN}"
+    hy2_show_status
+}
+
+hy2_manage_hop() {
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    if ! command -v jq >/dev/null 2>&1 || ! jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
+        echo -e "${YELLOW}💡 当前尚未开启 Hysteria2 节点，请先执行 'xm hy2 enable' 开启节点。${PLAIN}"
+        return 1
+    fi
+    local hy2_port h3_port arg="${1:-}"
+    hy2_port=$(get_inbound_field "hysteria2-in" "port")
+    h3_port=$(get_inbound_field "xhttp-h3-in" "port")
+    [ -n "$hy2_port" ] || { echo -e "${RED}❌ 无法读取当前 Hysteria2 监听端口！${PLAIN}"; return 1; }
+
+    hy2_load_hop_meta
+    if [ "$arg" = "status" ] || [ "$arg" = "show" ] || [ "$arg" = "info" ]; then
+        hy2_show_status
+        return 0
+    fi
+
+    if [ -z "$arg" ]; then
+        echo ""
+        echo -e "${CYAN}Hysteria2 UDP 端口跳跃管理 (服务端 PREROUTING REDIRECT + 订阅自动附带 &mport=):${PLAIN}"
+        if [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ]; then
+            echo -e "  当前状态: ${GREEN}已开启${PLAIN} (${CYAN}${HY2_HOP_RANGE}/udp -> ${hy2_port}/udp${PLAIN})"
+        else
+            echo -e "  当前状态: ${YELLOW}未开启${PLAIN} (仅固定监听 ${CYAN}${hy2_port}/udp${PLAIN})"
+        fi
+        echo -e "  ${GREEN}1.${PLAIN} 开启 / 修改跳跃端口段 (默认推荐 ${GREEN}${HY2_HOP_DEFAULT_RANGE}${PLAIN}，防运营商五元组/单端口限流断流)"
+        echo -e "  ${GREEN}2.${PLAIN} 关闭端口跳跃并清理转发规则"
+        echo -e "  ${GREEN}0.${PLAIN} 取消返回"
+        local sel=""
+        read_tty -p "请选择 [1-2，直接回车默认 1，输入 0 取消]: " sel || return 0
+        sel=$(echo "$sel" | tr -d ' \t\r\n')
+        case "$sel" in
+            0) return 0 ;;
+            ""|1)
+                local def_rg="${HY2_HOP_RANGE:-$HY2_HOP_DEFAULT_RANGE}" in_rg=""
+                read_tty -p "请输入 UDP 跳跃端口范围 [默认 ${def_rg}，支持多段如 20000-20499,20600-20999]: " in_rg || return 0
+                in_rg=$(echo "$in_rg" | tr -d ' \t\r\n')
+                arg="${in_rg:-$def_rg}"
+                ;;
+            2) arg="off" ;;
+            *) arg="$sel" ;;
+        esac
+    fi
+
+    local norm=""
+    if ! norm=$(hy2_normalize_hop_range "$arg") || [ -z "$norm" ]; then
+        echo -e "${RED}❌ 无效的端口跳跃参数: ${arg}（用法: xm hy2 hop [on | off | 20000-20999]）${PLAIN}"
+        return 1
+    fi
+
+    if [ "$norm" = "off" ]; then
+        hy2_hop_teardown
+        echo -e "${GREEN}✅ 已关闭 Hysteria2 UDP 端口跳跃并清理全部转发规则（请重新导入订阅链接更新客户端）。${PLAIN}"
+        hy2_show_status
+        return 0
+    fi
+
+    if hy2_hop_setup "$norm" "$hy2_port" "$h3_port"; then
+        echo -e "${GREEN}✅ 已开启 Hysteria2 UDP 端口跳跃: ${norm}/udp -> ${hy2_port}/udp（Systemd 开机持久化已写入）！${PLAIN}"
+        hy2_show_status
+        echo -e "${YELLOW}💡 重要提醒: ① 请在云服务商安全组放行 UDP 端口段 ${norm}；② 客户端刷新一次订阅 (xm sub / xm info) 即可自动获取 &mport=${norm}（建议客户端跳跃间隔保持 20~30 秒）。${PLAIN}"
+        return 0
+    fi
+    return 1
 }
 
 manage_hy2() {
@@ -1972,6 +2656,16 @@ manage_hy2() {
         enable|on|update|add)
             hy2_enable "$@"
             ;;
+        cc|congestion|bbr|profile)
+            if [ "$sub" = "bbr" ]; then
+                hy2_set_cc "bbr" "${1:-standard}"
+            else
+                hy2_set_cc "$@"
+            fi
+            ;;
+        hop|mport|porthop)
+            hy2_manage_hop "$@"
+            ;;
         disable|off|remove|del)
             hy2_disable "$@"
             ;;
@@ -1980,17 +2674,22 @@ manage_hy2() {
                 echo ""
                 hy2_show_status || true
                 echo ""
+                hy2_load_hop_meta
+                local _hop_badge="${YELLOW}[当前: 关]${PLAIN}"
+                [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ] && _hop_badge="${GREEN}[当前: ${HY2_HOP_RANGE}]${PLAIN}"
                 echo -e "${CYAN}Hysteria2 协议节点管理:${PLAIN}"
-                echo -e "  ${GREEN}1.${PLAIN} 开启 / 修改 Hysteria2 节点 (支持自定义 UDP 端口 / Salamander 混淆 / Brutal)"
+                echo -e "  ${GREEN}1.${PLAIN} 开启 / 修改 Hysteria2 完整节点配置 (端口 / 密码 / Salamander / 拥塞控制 / 端口跳跃)"
                 echo -e "  ${GREEN}2.${PLAIN} 关闭并移除 Hysteria2 节点"
                 if ech_is_hy2_enabled; then
                     echo -e "  ${GREEN}3.${PLAIN} 关闭 Hysteria2 独立 TLS ECH 加密 SNI ${GREEN}[当前: 开]${PLAIN}"
                 else
                     echo -e "  ${GREEN}3.${PLAIN} 开启 Hysteria2 独立 TLS ECH 加密 SNI ${YELLOW}[当前: 关]${PLAIN}"
                 fi
+                echo -e "  ${GREEN}4.${PLAIN} 切换拥塞控制算法与 BBR 档位 (BBR 三档: standard/conservative/aggressive | Brutal | Reno)"
+                echo -e "  ${GREEN}5.${PLAIN} 管理 UDP 端口跳跃 (自动 PREROUTING 转发 + 订阅下发 &mport=) ${_hop_badge}"
                 echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
                 local c=""
-                read_tty -p "请选择 [0-3]: " c || return 0
+                read_tty -p "请选择 [0-5]: " c || return 0
                 c=$(echo "$c" | tr -d ' \t\r\n')
                 case "$c" in
                     1) hy2_enable || true ;;
@@ -2002,6 +2701,8 @@ manage_hy2() {
                             ech_apply_inbound_keys hy2 on || true
                         fi
                         ;;
+                    4) hy2_set_cc || true ;;
+                    5) hy2_manage_hop || true ;;
                     0|"") return 0 ;;
                     *) echo -e "${RED}无效选项，请重新输入！${PLAIN}" ;;
                 esac
@@ -2009,10 +2710,13 @@ manage_hy2() {
             ;;
         *)
             echo "用法:"
-            echo "  xm hy2                        打开 Hysteria2 交互管理菜单"
-            echo "  xm hy2 status                 查看 Hysteria2 状态与分享链接"
-            echo "  xm hy2 enable [选项]          开启/更新 Hysteria2 (--port P --auth PW --obfs OPW --brutal UP/DOWN --yes)"
-            echo "  xm hy2 disable [--yes]        关闭并移除 Hysteria2 节点"
+            echo "  xm hy2                                   打开 Hysteria2 交互管理菜单"
+            echo "  xm hy2 status                            查看 Hysteria2 状态与分享链接"
+            echo "  xm hy2 cc [standard|conservative|aggressive|reno|brutal UP/DOWN]"
+            echo "                                           快捷切换服务端拥塞控制算法或 BBR 档位"
+            echo "  xm hy2 hop [on|off|20000-20999]          开启/修改/关闭 UDP 端口跳跃转发并自动更新订阅 &mport="
+            echo "  xm hy2 enable [选项]                     开启/更新 Hysteria2 (--bbr [档位] | --hop 20000-20999 | --no-hop --port P --auth PW --obfs OPW --yes)"
+            echo "  xm hy2 disable [--yes]                   关闭并移除 Hysteria2 节点及端口跳跃规则"
             return 1
             ;;
     esac
@@ -2528,7 +3232,8 @@ ech_test() {
                     hy2_insec="true"
                 fi
                 [ -z "$hy2_sni" ] && hy2_sni="localhost"
-                [ -n "$hy2_obfs" ] && hy2_fm_json=$(jq -cn --arg pw "$hy2_obfs" '{udp:[{type:"salamander", settings:{password:$pw}}]}')
+                hy2_fm_json='{"quicParams":{"congestion":"bbr","bbrProfile":"standard"}}'
+                [ -n "$hy2_obfs" ] && hy2_fm_json=$(jq -cn --argjson fm "$hy2_fm_json" --arg pw "$hy2_obfs" '$fm + {udp:[{type:"salamander", settings:{password:$pw}}]}')
 
                 p_hy2=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_hy2}"
                 [ "$first_port" -eq 0 ] && first_port="$p_hy2"
@@ -4565,6 +5270,7 @@ uninstall_xray() {
     fi
 
     stop_xray
+    hy2_hop_teardown
     disable_geo_schedule 1
     pkill -x xray 2>/dev/null || true
     pkill -x cloudflared 2>/dev/null || true
@@ -5457,6 +6163,222 @@ reinstall_keep_params() {
     return 0
 }
 
+xm_shell_quote() {
+    local s="${1:-}"
+    s="${s//\'/\'\\\'\'}"
+    printf "'%s'" "$s"
+}
+
+migrate_print_help() {
+    cat << 'EOF'
+用法:
+  xm migrate [选项]
+
+功能:
+  读取当前节点的有效参数（UUID、XHTTP 端口与路径、直连/优选 ECH 密钥对与开关、
+  Hysteria2 端口/认证密码/Salamander 混淆密码/独立 ECH 密钥对），导出一条完整可读的
+  在线明文安装/跨机迁移命令。
+
+选项:
+  --reissue-cert   附带 --reissue-cert（默认开启：执行时先弹出证书申请菜单，签完后其余配置全自动完成）
+  --keep-cert      不附带 --reissue-cert（目标机已有 /etc/xray/cert 有效证书时直接复用，无证书时再弹菜单）
+  --oneline        输出为单行命令（默认按参数分组以 \ 换行格式化，方便阅读和手工修改）
+  --raw            仅输出纯命令本身（不打印外框与说明文字，方便脚本重定向）
+  -h, --help       显示本帮助信息
+EOF
+}
+
+export_migrate_command() {
+    local reissue_cert=1 oneline=0 raw_only=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --reissue-cert) reissue_cert=1; shift ;;
+            --keep-cert) reissue_cert=0; shift ;;
+            --oneline|--single-line) oneline=1; shift ;;
+            --raw|-q|--quiet) raw_only=1; shift ;;
+            help|-h|--help) migrate_print_help; return 0 ;;
+            *)
+                echo -e "${RED}❌ 未知选项: $1（运行 'xm migrate --help' 查看用法）${PLAIN}" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未检测到现有部署配置文件 (${CONFIG})，无法导出迁移命令！${PLAIN}" >&2
+        return 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        echo -e "${RED}❌ 当前系统缺少 jq，无法解析 ${CONFIG}！${PLAIN}" >&2
+        return 1
+    fi
+
+    load_tunnel_meta
+    load_ech_meta
+
+    local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
+    local install_url="${repo_url}/install.sh"
+    local url_expr
+    if [[ "$install_url" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+        url_expr="$install_url"
+    else
+        url_expr=$(xm_shell_quote "$install_url")
+    fi
+
+    local uuid
+    uuid=$(get_inbound_field "" "uuid")
+    if [ -z "$uuid" ]; then
+        echo -e "${RED}❌ 未能从 ${CONFIG} 中提取有效 UUID！${PLAIN}" >&2
+        return 1
+    fi
+
+    local -a cmd_groups=()
+    local has_hy2=0 hy2_port="" hy2_auth="" hy2_obfs="" hy2_cc="" hy2_bbr_prof="" hy2_b_up="" hy2_b_down="" hy2_brutal_pair="" hy2_cc_badge="BBR:standard" hy2_hop_range="" hy2_ech_keys="" dir_ech_keys=""
+
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        local local_port path_xt
+        local_port="${CF_LOCAL_PORT:-$(get_inbound_field "xhttp-tunnel-in" "port")}"
+        [ -z "$local_port" ] && local_port="8080"
+        path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
+        [ -z "$path_xt" ] && path_xt="/${uuid}-xc"
+
+        cmd_groups+=("bash <(curl -fsSL ${url_expr}) tunnel")
+        cmd_groups+=("--uuid $(xm_shell_quote "$uuid")")
+        [ -n "$CF_TUNNEL_DOMAIN" ] && cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${local_port} --path-xt $(xm_shell_quote "$path_xt")")
+        [ -n "$TUNNEL_TOKEN" ] && cmd_groups+=("--cf-token $(xm_shell_quote "$TUNNEL_TOKEN")")
+        if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
+            cmd_groups+=("--ech-cdn $(xm_shell_quote "$CF_ECH_CONFIG")")
+        else
+            cmd_groups+=("--ech-cdn off")
+        fi
+    else
+        local port_xc path_xc port_h3 path_h3 hy2_json
+        port_xc=$(get_inbound_field "xhttp-cdn-443-in" "port")
+        [ -z "$port_xc" ] && port_xc="443"
+        path_xc=$(get_inbound_field "xhttp-cdn-443-in" "path")
+        [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
+
+        port_h3=$(get_inbound_field "xhttp-h3-in" "port")
+        [ -z "$port_h3" ] && port_h3="8443"
+        path_h3=$(get_inbound_field "xhttp-h3-in" "path")
+        [ -z "$path_h3" ] && path_h3="/${uuid}-xu"
+
+        dir_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
+        [ -z "$dir_ech_keys" ] && dir_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
+
+        hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
+        if [ -n "$hy2_json" ]; then
+            has_hy2=1
+            hy2_port=$(printf '%s' "$hy2_json" | jq -r '.port // empty')
+            hy2_auth=$(printf '%s' "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty')
+            hy2_obfs=$(printf '%s' "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | head -n1)
+            hy2_cc=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty')
+            hy2_bbr_prof=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty')
+            hy2_b_up=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty' | grep -oE '[0-9]+' | head -n1 || true)
+            hy2_b_down=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty' | grep -oE '[0-9]+' | head -n1 || true)
+            if [ "$hy2_cc" = "reno" ]; then
+                hy2_cc_badge="Reno"
+            elif [ "$hy2_cc" != "bbr" ] && [ -n "$hy2_b_up" ] && [ -n "$hy2_b_down" ]; then
+                hy2_brutal_pair="${hy2_b_up}/${hy2_b_down}"
+                hy2_cc_badge="Brutal:${hy2_brutal_pair}M"
+            elif [[ "$hy2_bbr_prof" =~ ^(conservative|aggressive)$ ]]; then
+                hy2_cc_badge="BBR:${hy2_bbr_prof}"
+            else
+                hy2_cc_badge="BBR:standard"
+            fi
+            hy2_ech_keys=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty')
+            hy2_load_hop_meta
+            [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ] && hy2_hop_range="$HY2_HOP_RANGE"
+        fi
+
+        cmd_groups+=("bash <(curl -fsSL ${url_expr}) all")
+        [ "$reissue_cert" -eq 1 ] && cmd_groups+=("--reissue-cert")
+        cmd_groups+=("--uuid $(xm_shell_quote "$uuid")")
+        cmd_groups+=("--port-xc ${port_xc} --path-xc $(xm_shell_quote "$path_xc")")
+        cmd_groups+=("--port-h3 ${port_h3} --path-h3 $(xm_shell_quote "$path_h3")")
+
+        if [ -n "$dir_ech_keys" ] && [ "$DIRECT_ECH_DISABLED" != "1" ]; then
+            cmd_groups+=("--ech-keys $(xm_shell_quote "$dir_ech_keys")")
+        else
+            cmd_groups+=("--ech-direct off")
+        fi
+
+        if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
+            cmd_groups+=("--ech-cdn $(xm_shell_quote "$CF_ECH_CONFIG")")
+        else
+            cmd_groups+=("--ech-cdn off")
+        fi
+
+        if [ "$has_hy2" -eq 1 ]; then
+            cmd_groups+=("--hy2 --hy2-port ${hy2_port} --hy2-auth $(xm_shell_quote "$hy2_auth")")
+            if [ -n "$hy2_obfs" ]; then
+                cmd_groups+=("--hy2-obfs $(xm_shell_quote "$hy2_obfs")")
+            else
+                cmd_groups+=("--hy2-no-obfs")
+            fi
+            if [ "$hy2_cc" = "reno" ]; then
+                cmd_groups+=("--hy2-reno")
+            elif [ -n "$hy2_brutal_pair" ]; then
+                cmd_groups+=("--hy2-brutal $(xm_shell_quote "$hy2_brutal_pair")")
+            elif [[ "$hy2_bbr_prof" =~ ^(conservative|aggressive)$ ]]; then
+                cmd_groups+=("--hy2-bbr-profile ${hy2_bbr_prof}")
+            fi
+            if [ -n "$hy2_hop_range" ]; then
+                cmd_groups+=("--hy2-hop $(xm_shell_quote "$hy2_hop_range")")
+            else
+                cmd_groups+=("--hy2-no-hop")
+            fi
+            if [ -n "$hy2_ech_keys" ] && [ "$HY2_ECH_DISABLED" != "1" ]; then
+                cmd_groups+=("--hy2-ech-keys $(xm_shell_quote "$hy2_ech_keys")")
+            else
+                cmd_groups+=("--hy2-ech off")
+            fi
+        fi
+    fi
+
+    local formatted="" idx total="${#cmd_groups[@]}"
+    if [ "$oneline" -eq 1 ]; then
+        formatted="${cmd_groups[0]}"
+        for ((idx = 1; idx < total; idx++)); do
+            formatted+=" ${cmd_groups[$idx]}"
+        done
+    else
+        formatted="${cmd_groups[0]}"
+        for ((idx = 1; idx < total; idx++)); do
+            formatted+=" \\"$'\n'"  ${cmd_groups[$idx]}"
+        done
+    fi
+
+    if [ "$raw_only" -eq 1 ]; then
+        printf '%s\n' "$formatted"
+        return 0
+    fi
+
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "${GREEN}          跨机迁移 / 明文带参重新安装 一键命令导出                  ${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "  节点 UUID    : ${CYAN}${uuid}${PLAIN}"
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        echo -e "  导出模式     : ${CYAN}容器/NAT 穿透模式 (tunnel)${PLAIN}"
+    else
+        echo -e "  证书策略     : $([ "$reissue_cert" -eq 1 ] && echo "${YELLOW}重新申请证书 (--reissue-cert: 弹出证书菜单，签完自动完成后续安装)${PLAIN}" || echo "${GREEN}优先复用现有证书 (--keep-cert)${PLAIN}")"
+        echo -e "  XHTTP 端口   : ${CYAN}TCP/CDN=${port_xc}, H3/UDP=${port_h3}${PLAIN}"
+        echo -e "  TLS ECH 密钥 : $([ -n "$dir_ech_keys" ] && [ "$DIRECT_ECH_DISABLED" != "1" ] && echo "${GREEN}已原样保留直连密钥对${PLAIN}" || echo "${YELLOW}直连已关闭${PLAIN}") | 优选: $([ "$CF_ECH_ENABLED" = "1" ] && echo "${GREEN}开启${PLAIN}" || echo "${YELLOW}关闭${PLAIN}")"
+        if [ "$has_hy2" -eq 1 ]; then
+            echo -e "  Hysteria2    : ${GREEN}已包含 (${hy2_port}/udp | ${hy2_cc_badge} | $([ -n "$hy2_hop_range" ] && echo "跳跃:${hy2_hop_range}" || echo '无跳跃') | $([ -n "$hy2_obfs" ] && echo 'Salamander混淆保持' || echo '无混淆') | $([ -n "$hy2_ech_keys" ] && [ "$HY2_ECH_DISABLED" != "1" ] && echo '独立ECH密钥保持' || echo 'ECH关闭'))${PLAIN}"
+        else
+            echo -e "  Hysteria2    : ${CYAN}当前未启用${PLAIN}"
+        fi
+    fi
+    echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+    echo -e "${CYAN}📋 复制以下完整明文命令到新服务器（或重装后的本机）直接粘贴执行：${PLAIN}\n"
+    printf '%s\n' "$formatted"
+    echo ""
+    echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+    echo -e "${YELLOW}💡 提示：命令含密钥与密码，请勿公开分享；若目标机已有有效证书不想重签，可删掉 --reissue-cert（或执行 xm migrate --keep-cert）。${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+}
+
 cert_show_status() {
     local active_cert=""
     [ -f "$CONFIG" ] && active_cert=$(get_inbound_field "xhttp-cdn-443-in" "cert")
@@ -6285,11 +7207,12 @@ menu() {
         [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
         echo -e " ${GREEN}21.${PLAIN} 管理 TLS ECH 加密 SNI (ech) ${CYAN}[${_ech_badges[*]}]${PLAIN}"
         echo -e " ${GREEN}22.${PLAIN} 导出全节点 Base64 聚合订阅 (sub)"
+        echo -e " ${GREEN}23.${PLAIN} 导出跨机迁移/明文重装一键命令 (migrate)"
         echo -e "--------------------------------------------------"
-        echo -e " ${RED}23.${PLAIN} 彻底卸载清理组件 (uninstall)"
+        echo -e " ${RED}24.${PLAIN} 彻底卸载清理组件 (uninstall)"
         echo -e " ${YELLOW}0.${PLAIN} 退出菜单"
         echo -e "${BLUE}==================================================${PLAIN}"
-        read_tty -p "请输入选项 [0-23]: " choice
+        read_tty -p "请输入选项 [0-24]: " choice
         case "$choice" in
             1) show_info ;;
             2) start_xray ;;
@@ -6319,7 +7242,8 @@ menu() {
             20) manage_hy2; continue ;;
             21) manage_ech; continue ;;
             22) show_sub ;;
-            23) uninstall_xray ;;
+            23) export_migrate_command ;;
+            24) uninstall_xray ;;
             0) exit 0 ;;
             *) echo -e "${RED}输入无效，请重新输入！${PLAIN}" ;;
         esac
@@ -6357,6 +7281,7 @@ case "${1:-}" in
     update-geo) upgrade_geo ;;
     update-script|self-update|upgrade-script) update_xm_script 0 ;;
     reinstall|rebuild) shift; reinstall_keep_params 0 "$@" ;;
+    migrate|export) shift; export_migrate_command "$@" ;;
     geo) shift; manage_geo "$@" ;;
     geo-cron) shift; set_geo_schedule_cli "$@" ;;
     test) test_config ;;

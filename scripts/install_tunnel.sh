@@ -26,6 +26,7 @@ else
 fi
 
 require_root
+[ "$#" -gt 0 ] && parse_install_cli_args "$@"
 detect_arch
 
 WARP_CACHE_FILE="/etc/xray/warp-tunnel.json"
@@ -47,6 +48,11 @@ if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
 fi
 if [ "${REINSTALL_MODE:-0}" = "1" ] && load_saved_tunnel_params 8080; then
     log_ok "✅ [一键重装] 自动复用现有隧道配置 (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
+elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ] && [ -n "${MIGRATE_CF_TOKEN:-}" ] && [ -n "${MIGRATE_CF_DOMAIN:-}" ]; then
+    CF_TOKEN="$MIGRATE_CF_TOKEN"
+    CF_DOMAIN="$MIGRATE_CF_DOMAIN"
+    LOCAL_PORT="${MIGRATE_CF_PORT:-8080}"
+    log_ok "✅ [参数迁移] 自动应用隧道配置 (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
 else
     prompt_tunnel_params 8080
 fi
@@ -363,7 +369,11 @@ fi
 
 log_ok ">>> [TUNNEL 5/6] 生成并校验隧道入栈 Xray 配置..."
 [ -z "$UUID" ] && UUID=$(generate_uuid)
-PATH_XC="${SAVED_TUNNEL_PATH:-/${UUID}-xc}"
+if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    PATH_XC="${MIGRATE_PATH_XT:-${MIGRATE_PATH_XC:-/${UUID}-xc}}"
+else
+    PATH_XC="${SAVED_TUNNEL_PATH:-/${UUID}-xc}"
+fi
 
 TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
@@ -450,9 +460,16 @@ cat > "$TMP_CFG" << JSON
 }
 JSON
 
-merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "tunnel" "0" "" ""
+if [ "${MIGRATE_CLI_MODE:-0}" != "1" ]; then
+    merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "tunnel" "0" "" ""
+fi
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
-ensure_default_ech_conf
+if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+    write_migrated_ech_conf
+else
+    ensure_default_ech_conf
+fi
+hy2_hop_teardown_common 2>/dev/null || true
 
 # 保存隧道元数据与环境变量密钥文件（600 权限，避免命令行明文泄漏 Token）
 cat > "$TUNNEL_CONF" << EOF

@@ -17,6 +17,10 @@ XRAY_CONFIG="/etc/xray/config.json"
 TUNNEL_CONF="/etc/xray/tunnel.conf"
 TUNNEL_ENV="/etc/xray/tunnel.env"
 ECH_CONF="/etc/xray/ech.conf"
+HY2_HOP_CONF="/etc/xray/hy2_hop.conf"
+HY2_HOP_SCRIPT="/etc/xray/hy2_hop_apply.sh"
+HY2_HOP_UNIT="/etc/systemd/system/xray-hy2-hop.service"
+HY2_HOP_DEFAULT_RANGE="20000-20999"
 ECH_DEFAULT_OUTER_SNI="cloudflare-ech.com"
 ECH_DEFAULT_CF_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
 
@@ -487,6 +491,12 @@ resolve_install_uuid() {
         return 0
     fi
 
+    if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+        RESOLVED_UUID=$(generate_uuid)
+        log_ok "✅ [参数迁移] 未指定 --uuid，已自动生成新 UUID: ${RESOLVED_UUID}"
+        return 0
+    fi
+
     while true; do
         input=""
         if ! read_tty -p "请输入要复用的旧 UUID [直接回车随机生成新 UUID]: " input; then
@@ -621,6 +631,227 @@ open_firewall_port() {
     fi
 }
 
+hy2_normalize_hop_range_common() {
+    local raw="${1:-}"
+    raw=$(printf '%s' "$raw" | tr -d ' \t\r\n"' | tr ':' '-')
+    case "$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')" in
+        "") printf '%s' ""; return 0 ;;
+        0|off|no|n|none|disable|disabled|false) printf '%s' "off"; return 0 ;;
+        1|on|yes|y|true|default) raw="$HY2_HOP_DEFAULT_RANGE" ;;
+    esac
+    local IFS=',' seg s e out=""
+    for seg in $raw; do
+        [[ "$seg" =~ ^([0-9]+)-([0-9]+)$ ]] || return 1
+        s="${BASH_REMATCH[1]}"
+        e="${BASH_REMATCH[2]}"
+        if [ "$s" -lt 1024 ] || [ "$e" -gt 65535 ] || [ "$s" -ge "$e" ]; then
+            return 1
+        fi
+        out="${out:+${out},}${s}-${e}"
+    done
+    [ -n "$out" ] || return 1
+    printf '%s' "$out"
+}
+
+hy2_hop_teardown_common() {
+    local prev_range="" b seg
+    if [ -f "$HY2_HOP_CONF" ]; then
+        prev_range=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+    if is_systemd && [ -f "$HY2_HOP_UNIT" ]; then
+        systemctl stop xray-hy2-hop.service >/dev/null 2>&1 || true
+        systemctl disable xray-hy2-hop.service >/dev/null 2>&1 || true
+        rm -f "$HY2_HOP_UNIT"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    for b in iptables ip6tables; do
+        command -v "$b" >/dev/null 2>&1 || continue
+        while "$b" -t nat -D PREROUTING -p udp -j XRAY_HY2_HOP 2>/dev/null; do :; done
+        "$b" -t nat -F XRAY_HY2_HOP 2>/dev/null || true
+        "$b" -t nat -X XRAY_HY2_HOP 2>/dev/null || true
+        while "$b" -D INPUT -p udp -j XRAY_HY2_HOP_IN 2>/dev/null; do :; done
+        "$b" -F XRAY_HY2_HOP_IN 2>/dev/null || true
+        "$b" -X XRAY_HY2_HOP_IN 2>/dev/null || true
+    done
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet xray_hy2_hop 2>/dev/null || true
+    fi
+    if [ -n "$prev_range" ]; then
+        local IFS=','
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+            for seg in $prev_range; do
+                ufw delete allow "${seg//-/:}/udp" >/dev/null 2>&1 || true
+            done
+        elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+            local changed=0
+            for seg in $prev_range; do
+                firewall-cmd --remove-port="${seg}/udp" --permanent >/dev/null 2>&1 && changed=1
+            done
+            [ "$changed" -eq 1 ] && firewall-cmd --reload >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
+}
+
+hy2_hop_setup_common() {
+    local raw_range="$1" target_port="$2" h3_port="${3:-0}"
+    local norm_range="" IFS=',' seg s e
+    if ! norm_range=$(hy2_normalize_hop_range_common "$raw_range") || [ -z "$norm_range" ] || [ "$norm_range" = "off" ]; then
+        log_warn "⚠️ 端口跳跃范围无效 (${raw_range})，已跳过端口跳跃配置。"
+        return 1
+    fi
+    for seg in $norm_range; do
+        s="${seg%-*}"; e="${seg#*-}"
+        if [[ "$h3_port" =~ ^[0-9]+$ ]] && [ "$h3_port" -ge "$s" ] && [ "$h3_port" -le "$e" ]; then
+            log_warn "⚠️ 跳跃范围 ${seg} 包含 XHTTP-H3 端口 ${h3_port}/udp，为防止劫持 H3 流量已跳过端口跳跃配置。"
+            return 1
+        fi
+    done
+
+    local prev_rg=""
+    if [ -f "$HY2_HOP_CONF" ]; then
+        prev_rg=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+    if [ -n "$prev_rg" ] && [ "$prev_rg" != "$norm_range" ]; then
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+            for seg in $prev_rg; do ufw delete allow "${seg//-/:}/udp" >/dev/null 2>&1 || true; done
+        elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+            for seg in $prev_rg; do firewall-cmd --remove-port="${seg}/udp" --permanent >/dev/null 2>&1 || true; done
+            firewall-cmd --reload >/dev/null 2>&1 || true
+        fi
+    fi
+
+    mkdir -p "$(dirname "$HY2_HOP_CONF")"
+    cat > "$HY2_HOP_CONF" << EOF
+HY2_HOP_ENABLED="1"
+HY2_HOP_RANGE="${norm_range}"
+HY2_HOP_TARGET="${target_port}"
+EOF
+    chmod 600 "$HY2_HOP_CONF"
+
+    cat > "$HY2_HOP_SCRIPT" << 'HOP_SCRIPT'
+#!/bin/bash
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+CONF="/etc/xray/hy2_hop.conf"
+ACTION="${1:-start}"
+
+clear_rules() {
+    local b
+    for b in iptables ip6tables; do
+        command -v "$b" >/dev/null 2>&1 || continue
+        while "$b" -t nat -D PREROUTING -p udp -j XRAY_HY2_HOP 2>/dev/null; do :; done
+        "$b" -t nat -F XRAY_HY2_HOP 2>/dev/null || true
+        "$b" -t nat -X XRAY_HY2_HOP 2>/dev/null || true
+        while "$b" -D INPUT -p udp -j XRAY_HY2_HOP_IN 2>/dev/null; do :; done
+        "$b" -F XRAY_HY2_HOP_IN 2>/dev/null || true
+        "$b" -X XRAY_HY2_HOP_IN 2>/dev/null || true
+    done
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet xray_hy2_hop 2>/dev/null || true
+    fi
+}
+
+if [ "$ACTION" = "stop" ]; then
+    clear_rules
+    exit 0
+fi
+
+[ -f "$CONF" ] || { clear_rules; exit 0; }
+EN=$(grep -E '^HY2_HOP_ENABLED=' "$CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+RG=$(grep -E '^HY2_HOP_RANGE=' "$CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+TG=$(grep -E '^HY2_HOP_TARGET=' "$CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+
+if [ "$EN" != "1" ] || [[ ! "$TG" =~ ^[0-9]+$ ]] || [[ ! "$RG" =~ ^[0-9]+-[0-9]+(,[0-9]+-[0-9]+)*$ ]]; then
+    clear_rules
+    exit 0
+fi
+
+clear_rules
+APPLIED=0
+
+if command -v iptables >/dev/null 2>&1 && iptables -t nat -L PREROUTING >/dev/null 2>&1; then
+    for b in iptables ip6tables; do
+        command -v "$b" >/dev/null 2>&1 || continue
+        "$b" -t nat -L PREROUTING >/dev/null 2>&1 || continue
+        "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
+        "$b" -t nat -F XRAY_HY2_HOP
+        IFS=',' read -r -a SEGS <<< "$RG"
+        for seg in "${SEGS[@]}"; do
+            "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "${seg//-/:}" -j REDIRECT --to-ports "$TG" || continue 2
+        done
+        "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || continue
+        [ "$b" = "iptables" ] && APPLIED=1
+        if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+            "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
+            "$b" -F XRAY_HY2_HOP_IN
+            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
+            for seg in "${SEGS[@]}"; do
+                "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
+            done
+            "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
+        fi
+    done
+fi
+
+if [ "$APPLIED" -eq 0 ] && command -v nft >/dev/null 2>&1; then
+    if nft -f - << NFT_EOF >/dev/null 2>&1
+table inet xray_hy2_hop {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        udp dport { ${RG} } redirect to :${TG}
+    }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        udp dport { ${TG}, ${RG} } accept
+    }
+}
+NFT_EOF
+    then
+        APPLIED=1
+    fi
+fi
+
+[ "$APPLIED" -eq 1 ] || exit 1
+exit 0
+HOP_SCRIPT
+    chmod 700 "$HY2_HOP_SCRIPT"
+
+    if ! "$HY2_HOP_SCRIPT" start; then
+        rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
+        log_warn "⚠️ 当前内核不支持 NAT PREROUTING REDIRECT，已自动跳过服务端端口跳跃转发。"
+        return 1
+    fi
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        for seg in $norm_range; do ufw allow "${seg//-/:}/udp" >/dev/null 2>&1 || true; done
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        for seg in $norm_range; do firewall-cmd --add-port="${seg}/udp" --permanent >/dev/null 2>&1 || true; done
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+
+    if is_systemd; then
+        cat > "$HY2_HOP_UNIT" << UNIT_EOF
+[Unit]
+Description=Xray Hysteria2 UDP Port Hopping Redirect Rules
+After=network-pre.target
+Before=xray.service
+
+[Service]
+Type=oneshot
+ExecStart=${HY2_HOP_SCRIPT} start
+ExecStop=${HY2_HOP_SCRIPT} stop
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable xray-hy2-hop.service >/dev/null 2>&1 || true
+    fi
+    log_ok "✅ 已应用 Hysteria2 UDP 端口跳跃转发: ${norm_range}/udp -> ${target_port}/udp"
+    return 0
+}
+
 generate_ech_server_keys() {
     local outer_sni="${1:-$ECH_DEFAULT_OUTER_SNI}"
     [ -x "$XRAY_BIN" ] || return 1
@@ -629,6 +860,385 @@ generate_ech_server_keys() {
     keys=$(printf '%s\n' "$raw" | awk '/^ECH server keys:/{f=2;next} f==2 && NF{print; exit}' | tr -d ' \r\n')
     [ -n "$keys" ] || return 1
     printf '%s' "$keys"
+}
+
+validate_ech_server_keys() {
+    local keys="${1:-}"
+    [ -n "$keys" ] && [ -x "$XRAY_BIN" ] || return 1
+    local raw cfg
+    raw=$("$XRAY_BIN" tls ech -i "$keys" 2>/dev/null || true)
+    cfg=$(printf '%s\n' "$raw" | awk '/^ECH config list:/{f=1;next} /^ECH server keys:/{f=2;next} f==1 && NF{print; exit}' | tr -d ' \r\n')
+    [ -n "$cfg" ]
+}
+
+normalize_xhttp_path() {
+    local raw="${1:-}"
+    raw=$(printf '%s' "$raw" | tr -d '\r\n')
+    [ -n "$raw" ] || return 1
+    [[ "$raw" != *[[:space:]\"\'\\]* ]] || return 1
+    [[ "$raw" == /* ]] || raw="/${raw}"
+    printf '%s' "$raw"
+}
+
+print_install_cli_help() {
+    cat << 'EOF'
+用法:
+  bash install.sh [all|tunnel|reinstall|warp|xray|cert|bbr|uninstall] [迁移/无人值守参数...]
+
+明文迁移与非交互安装参数 (支持由 'xm migrate' 一键导出):
+  --reissue-cert              强制弹出 SSL 证书申请菜单重新签发证书，签完后其余配置全自动完成
+  --keep-cert                 优先直接复用本机 /etc/xray/cert 现有有效证书（不存在时再弹出申请菜单）
+  --uuid <UUID>               指定 36 位标准节点 UUID
+  --port-xc <端口>            指定 XHTTP TCP/CDN 监听端口 (默认 443)
+  --path-xc <路径>            指定 XHTTP TCP/CDN 路径 (如 /<UUID>-xc)
+  --port-h3 <端口>            指定 XHTTP H3/UDP 监听端口 (默认 8443)
+  --path-h3 <路径>            指定 XHTTP H3/UDP 路径 (如 /<UUID>-xu)
+  --ech-keys <密钥串>         指定直连 XHTTP 节点服务端 ECH 密钥对 (echServerKeys)
+  --ech-direct <on|off>       开启或关闭直连 XHTTP 节点 ECH
+  --ech-cdn <配置串|off>      指定优选 CDN 订阅客户端 ECH 参数或设为 off 关闭
+  --hy2 / --no-hy2            启用或不启用 Hysteria2 UDP 节点 (默认锁定 BBR standard 防断流)
+  --hy2-port <端口>           指定 Hysteria2 UDP 监听端口 (如 18443)
+  --hy2-auth <密码>           指定 Hysteria2 认证密码
+  --hy2-obfs <密码>           指定 Hysteria2 Salamander UDP 混淆密码
+  --hy2-no-obfs               启用 Hysteria2 但关闭 Salamander UDP 混淆
+  --hy2-bbr                   Hysteria2 使用 BBR standard 默认预设
+  --hy2-bbr-profile <档位>    指定 Hysteria2 BBR 档位: standard (默认) | conservative | aggressive
+  --hy2-reno                  Hysteria2 使用传统 Reno 拥塞控制算法
+  --hy2-brutal <上行/下行>    可选开启 Hysteria2 Brutal 带宽限速 Mbps (如 30/200；填 0 或 bbr 用默认 BBR)
+  --hy2-hop <端口段|on|off>   开启 Hysteria2 UDP 端口跳跃并下发 &mport= (如 20000-20999；on 用默认段)
+  --hy2-no-hop                关闭 Hysteria2 UDP 端口跳跃
+  --hy2-ech-keys <密钥串>     指定 Hysteria2 节点独立服务端 ECH 密钥对 (echServerKeys)
+  --hy2-ech <on|off>          开启或关闭 Hysteria2 节点 ECH
+  --cf-domain <域名>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel 绑定域名
+  --cf-port <端口>            (隧道模式/附加隧道) 指定本地回源监听端口 (默认 8080)
+  --cf-token <Token>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel Token
+  --path-xt <路径>            (隧道模式/附加隧道) 指定隧道节点 XHTTP 路径
+EOF
+}
+
+parse_install_cli_args() {
+    [ "$#" -gt 0 ] || return 0
+    local opt="" val="" has_eq=0 norm=""
+    while [ "$#" -gt 0 ]; do
+        opt="$1"
+        has_eq=0
+        val=""
+        if [[ "$opt" == --*=* ]]; then
+            val="${opt#*=}"
+            opt="${opt%%=*}"
+            has_eq=1
+        fi
+
+        _need_val() {
+            if [ "$has_eq" -eq 1 ]; then
+                printf '%s' "$val"
+                return 0
+            fi
+            if [ "$#" -lt 2 ]; then
+                log_err "❌ 参数 ${opt} 缺少对应的值！"
+                exit 1
+            fi
+            printf '%s' "$2"
+        }
+
+        case "$opt" in
+            --help|-h)
+                print_install_cli_help
+                exit 0
+                ;;
+            --mode)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                case "$val" in
+                    all|native) export MIGRATE_CLI_MODE=1 MIGRATE_MODE_TARGET="all" ;;
+                    tunnel|container) export MIGRATE_CLI_MODE=1 MIGRATE_MODE_TARGET="tunnel" ;;
+                    *) log_err "❌ --mode 参数值无效 (${val})，仅支持 all 或 tunnel！"; exit 1 ;;
+                esac
+                shift
+                ;;
+            --reissue-cert)
+                export MIGRATE_CLI_MODE=1 MIGRATE_REISSUE_CERT=1
+                shift
+                ;;
+            --keep-cert)
+                export MIGRATE_CLI_MODE=1 MIGRATE_REISSUE_CERT=0
+                shift
+                ;;
+            --uuid)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_uuid_input "$val"); then
+                    log_err "❌ --uuid 格式无效: ${val}（需标准 36 位 UUID 格式）"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 CUSTOM_UUID="$norm"
+                shift
+                ;;
+            --port-xc)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if [[ ! "$val" =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+                    log_err "❌ --port-xc 端口无效: ${val}（需 1-65535）"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_PORT_XC="$val"
+                shift
+                ;;
+            --path-xc)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_xhttp_path "$val"); then
+                    log_err "❌ --path-xc 路径格式无效: ${val}"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_PATH_XC="$norm"
+                shift
+                ;;
+            --port-h3)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if [[ ! "$val" =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+                    log_err "❌ --port-h3 端口无效: ${val}（需 1-65535）"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_PORT_H3="$val"
+                shift
+                ;;
+            --path-h3)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_xhttp_path "$val"); then
+                    log_err "❌ --path-h3 路径格式无效: ${val}"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_PATH_H3="$norm"
+                shift
+                ;;
+            --ech-keys)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n')
+                if [[ ! "$val" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then
+                    log_err "❌ --ech-keys 格式无效！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_ECH_KEYS="$val" MIGRATE_ECH_DIRECT="on"
+                shift
+                ;;
+            --ech-direct)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                case "$val" in
+                    on|1|true) export MIGRATE_CLI_MODE=1 MIGRATE_ECH_DIRECT="on" ;;
+                    off|0|false) export MIGRATE_CLI_MODE=1 MIGRATE_ECH_DIRECT="off" MIGRATE_ECH_KEYS="" ;;
+                    *) log_err "❌ --ech-direct 仅支持 on 或 off！"; exit 1 ;;
+                esac
+                shift
+                ;;
+            --ech-cdn)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d '\r\n"')
+                [ -z "$val" ] && { log_err "❌ --ech-cdn 参数不能为空！"; exit 1; }
+                export MIGRATE_CLI_MODE=1 MIGRATE_ECH_CDN="$val"
+                shift
+                ;;
+            --hy2)
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1
+                shift
+                ;;
+            --no-hy2)
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=0
+                shift
+                ;;
+            --hy2-port)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if [[ ! "$val" =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+                    log_err "❌ --hy2-port 端口无效: ${val}（需 1-65535）"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_PORT="$val"
+                shift
+                ;;
+            --hy2-auth)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d '\r\n')
+                [ -z "$val" ] && { log_err "❌ --hy2-auth 密码不能为空！"; exit 1; }
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_AUTH="$val"
+                shift
+                ;;
+            --hy2-obfs)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d '\r\n')
+                [ -z "$val" ] && { log_err "❌ --hy2-obfs 混淆密码不能为空！"; exit 1; }
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_OBFS="$val" MIGRATE_HY2_NO_OBFS=0
+                shift
+                ;;
+            --hy2-no-obfs)
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_NO_OBFS=1 MIGRATE_HY2_OBFS=""
+                shift
+                ;;
+            --hy2-bbr)
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_CC="bbr" MIGRATE_HY2_BBR_PROFILE="standard" MIGRATE_HY2_BRUTAL=""
+                shift
+                ;;
+            --hy2-bbr-profile)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+                case "$val" in
+                    standard|conservative|aggressive)
+                        export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_CC="bbr" MIGRATE_HY2_BBR_PROFILE="$val" MIGRATE_HY2_BRUTAL=""
+                        ;;
+                    *)
+                        log_err "❌ --hy2-bbr-profile 档位无效 (${val})，仅支持 standard、conservative 或 aggressive！"
+                        exit 1
+                        ;;
+                esac
+                shift
+                ;;
+            --hy2-reno)
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_CC="reno" MIGRATE_HY2_BBR_PROFILE="" MIGRATE_HY2_BRUTAL=""
+                shift
+                ;;
+            --hy2-brutal)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n')
+                case "$val" in
+                    0|off|OFF|bbr|BBR|standard|STANDARD)
+                        export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_CC="bbr" MIGRATE_HY2_BBR_PROFILE="standard" MIGRATE_HY2_BRUTAL=""
+                        ;;
+                    conservative|CONSERVATIVE|aggressive|AGGRESSIVE)
+                        export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_CC="bbr" MIGRATE_HY2_BBR_PROFILE="$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')" MIGRATE_HY2_BRUTAL=""
+                        ;;
+                    reno|RENO)
+                        export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_CC="reno" MIGRATE_HY2_BBR_PROFILE="" MIGRATE_HY2_BRUTAL=""
+                        ;;
+                    *)
+                        if [[ ! "$val" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+                            log_err "❌ --hy2-brutal 格式无效 (${val})，应为 上行/下行 Mbps 数字（如 30/200）或 bbr/0！"
+                            exit 1
+                        fi
+                        export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_CC="brutal" MIGRATE_HY2_BBR_PROFILE="" MIGRATE_HY2_BRUTAL="$val"
+                        ;;
+                esac
+                shift
+                ;;
+            --hy2-ech-keys)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n')
+                if [[ ! "$val" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then
+                    log_err "❌ --hy2-ech-keys 格式无效！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_ECH_KEYS="$val" MIGRATE_HY2_ECH="on"
+                shift
+                ;;
+            --hy2-ech)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                case "$val" in
+                    on|1|true) export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ECH="on" ;;
+                    off|0|false) export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ECH="off" MIGRATE_HY2_ECH_KEYS="" ;;
+                    *) log_err "❌ --hy2-ech 仅支持 on 或 off！"; exit 1 ;;
+                esac
+                shift
+                ;;
+            --hy2-hop|--hy2-mport)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(hy2_normalize_hop_range_common "$val") || [ -z "$norm" ]; then
+                    log_err "❌ --hy2-hop 端口跳跃范围无效: ${val}（示例: 20000-20999、on 或 off）"
+                    exit 1
+                fi
+                if [ "$norm" = "off" ]; then
+                    export MIGRATE_CLI_MODE=1 MIGRATE_HY2_HOP="off"
+                else
+                    export MIGRATE_CLI_MODE=1 MIGRATE_HY2_ENABLE=1 MIGRATE_HY2_HOP="$norm"
+                fi
+                shift
+                ;;
+            --hy2-no-hop)
+                export MIGRATE_CLI_MODE=1 MIGRATE_HY2_HOP="off"
+                shift
+                ;;
+            --cf-domain)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | sed -E 's#^https?://##; s#/.*$##; s/:[0-9]+$//' | tr -d ' \t\r\n"'\''' | tr '[:upper:]' '[:lower:]')
+                if [[ ! "$val" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+                    log_err "❌ --cf-domain 域名格式无效: ${val}"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_CF_DOMAIN="$val"
+                shift
+                ;;
+            --cf-port)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if [[ ! "$val" =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+                    log_err "❌ --cf-port 端口无效: ${val}（需 1-65535）"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_CF_PORT="$val"
+                shift
+                ;;
+            --cf-token)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n"'\''')
+                if [ -z "$val" ] || [[ ! "$val" =~ ^[A-Za-z0-9._=-]+$ ]]; then
+                    log_err "❌ --cf-token 格式无效！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_CF_TOKEN="$val"
+                shift
+                ;;
+            --path-xt)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_xhttp_path "$val"); then
+                    log_err "❌ --path-xt 路径格式无效: ${val}"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_PATH_XT="$norm"
+                shift
+                ;;
+            *)
+                log_err "❌ 未知安装参数: ${opt}（执行 'bash install.sh --help' 查看支持的参数）"
+                exit 1
+                ;;
+        esac
+    done
+    unset -f _need_val 2>/dev/null || true
+}
+
+write_migrated_ech_conf() {
+    mkdir -p "$(dirname "$ECH_CONF")"
+    local cf_en="1" cf_cfg="${ECH_DEFAULT_CF_CONFIG}" dir_dis="0" hy2_dis="0"
+    if [ -f "$ECH_CONF" ]; then
+        local _e _c _d _h
+        _e=$(grep -E '^CF_ECH_ENABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+        _c=$(grep -E '^CF_ECH_CONFIG=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+        _d=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+        _h=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+        [ -n "$_e" ] && cf_en="$_e"
+        [ -n "$_c" ] && cf_cfg="$_c"
+        [ -n "$_d" ] && dir_dis="$_d"
+        [ -n "$_h" ] && hy2_dis="$_h"
+    fi
+    if [ -n "${MIGRATE_ECH_CDN:-}" ]; then
+        case "${MIGRATE_ECH_CDN}" in
+            off|0|false|none)
+                cf_en="0"
+                ;;
+            *)
+                cf_en="1"
+                cf_cfg="${MIGRATE_ECH_CDN}"
+                ;;
+        esac
+    fi
+    if [ "${MIGRATE_ECH_DIRECT:-}" = "off" ]; then
+        dir_dis="1"
+    elif [ "${MIGRATE_ECH_DIRECT:-}" = "on" ] || [ -n "${MIGRATE_ECH_KEYS:-}" ]; then
+        dir_dis="0"
+    fi
+    if [ "${MIGRATE_HY2_ECH:-}" = "off" ]; then
+        hy2_dis="1"
+    elif [ "${MIGRATE_HY2_ECH:-}" = "on" ] || [ -n "${MIGRATE_HY2_ECH_KEYS:-}" ]; then
+        hy2_dis="0"
+    fi
+    cat > "$ECH_CONF" << EOF
+CF_ECH_ENABLED="${cf_en}"
+CF_ECH_CONFIG="${cf_cfg}"
+DIRECT_ECH_DISABLED="${dir_dis}"
+HY2_ECH_DISABLED="${hy2_dis}"
+EOF
+    chmod 600 "$ECH_CONF"
 }
 
 is_ech_explicitly_disabled() {
@@ -750,6 +1360,9 @@ merge_preserved_xray_state() {
                     else . end)
                   | (if ((.streamSettings.tlsSettings.echServerKeys // "") == "") and ($def_hy2_ech != "") then
                       .streamSettings.tlsSettings.echServerKeys = $def_hy2_ech
+                    else . end)
+                  | (if ((.streamSettings.finalmask.quicParams // null) == null) or ((.streamSettings.finalmask.quicParams | length) == 0) then
+                      .streamSettings.finalmask = ((.streamSettings.finalmask // {}) + {"quicParams": {"congestion": "bbr", "bbrProfile": "standard"}})
                     else . end)
                 ) as $hy2_fixed
                 | .inbounds = ((.inbounds | map(select(.tag != "hysteria2-in"))) + [$hy2_fixed])
@@ -876,6 +1489,11 @@ resolve_or_issue_xray_cert() {
     local cert="${CERT_PATH:-}"
     local key="${KEY_PATH:-}"
 
+    if [ "${MIGRATE_REISSUE_CERT:-0}" = "1" ] && [ "${_CERT_REISSUED_DONE:-0}" != "1" ]; then
+        cert=""
+        key=""
+    fi
+
     if [ -n "$cert" ] && [ -n "$key" ] && [ -f "$cert" ] && [ -f "$key" ]; then
         export CERT_PATH="$cert" KEY_PATH="$key"
         return 0
@@ -901,6 +1519,21 @@ resolve_or_issue_xray_cert() {
         fi
     fi
 
+    local _auto_issue_once=0
+    if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+        if [ "${MIGRATE_REISSUE_CERT:-0}" = "1" ] && [ "${_CERT_REISSUED_DONE:-0}" != "1" ]; then
+            log_info ">>> [迁移安装] 已启用 --reissue-cert，即将打开 SSL 证书申请菜单（签发完成后其余节点配置将自动完成）..."
+            _auto_issue_once=1
+        elif [ -f "$default_cert" ] && [ -f "$default_key" ] && { ! command -v openssl >/dev/null 2>&1 || openssl x509 -in "$default_cert" -noout >/dev/null 2>&1; }; then
+            export CERT_PATH="$default_cert" KEY_PATH="$default_key"
+            log_ok "✅ [迁移安装] 自动复用本机已有 TLS 证书: ${CERT_PATH}"
+            return 0
+        else
+            log_info ">>> [迁移安装] 本机尚未检测到有效 TLS 证书，即将打开 SSL 证书申请菜单（签发完成后其余节点配置将自动完成）..."
+            _auto_issue_once=1
+        fi
+    fi
+
     local has_saved_cert=0 choice="" action=""
 
     while true; do
@@ -909,7 +1542,10 @@ resolve_or_issue_xray_cert() {
         choice=""
         action=""
 
-        if [ "$has_saved_cert" -eq 1 ]; then
+        if [ "$_auto_issue_once" -eq 1 ]; then
+            _auto_issue_once=0
+            action="issue"
+        elif [ "$has_saved_cert" -eq 1 ]; then
             local cert_info="" cert_end=""
             if command -v openssl >/dev/null 2>&1; then
                 cert_info=$(openssl x509 -in "$default_cert" -noout -ext subjectAltName 2>/dev/null | tr '\n' ' ' | sed 's/X509v3 Subject Alternative Name://; s/^[[:space:]]*//; s/[[:space:]]*$//' || true)
@@ -982,7 +1618,7 @@ resolve_or_issue_xray_cert() {
                 fi
                 if bash "$cert_script" issue && [ -f "$default_cert" ] && [ -f "$default_key" ]; then
                     [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
-                    export CERT_PATH="$default_cert" KEY_PATH="$default_key"
+                    export _CERT_REISSUED_DONE=1 CERT_PATH="$default_cert" KEY_PATH="$default_key"
                     return 0
                 fi
                 [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
