@@ -197,7 +197,17 @@ xray-xhttp-warp/
 │   ├── install_tunnel.sh              # 容器/NAT穿透模式自动化安装脚本
 │   ├── install_warp.sh                # Cloudflare 官方 WARP SOCKS5 自动化安装脚本
 │   ├── install_xray.sh                # Xray 原生双节点 + WARP 三模式出口分流主装机脚本
-│   └── xm_ctl.sh                      # /usr/local/bin/xm 统一管理工具（单文件自包含，集成 warp）
+│   ├── xm_ctl.sh                      # /usr/local/bin/xm 轻量主入口（自动加载 /usr/local/lib/xm 子模块）
+│   └── xm/                            # xm 模块化功能组件库
+│       ├── core.sh                    # 基础元数据、分享链接/订阅输出、Xray 启停与日志管理
+│       ├── tunnel.sh                  # Cloudflare Tunnel 安装升级、Token 校验与附加隧道管理
+│       ├── hy2.sh                     # Hysteria2 QUIC 入站、证书识别、端口跳跃与 BBR/Brutal 调优
+│       ├── ech.sh                     # TLS ECH 密钥对、优选配置与双栈握手测试
+│       ├── geo_core.sh                # Xray 内核升级、GeoSite/GeoIP 规则库与定时更新
+│       ├── route.sh                   # 分流路由管理引擎与宿主机 IPv4/IPv6 协议栈自适应
+│       ├── warp.sh                    # Cloudflare WARP 客户端与容器内置 WireGuard 管理
+│       ├── system.sh                  # 配置校验、BBR 网络优化、热更新、无损重装、迁移导出与 SSL 证书
+│       └── ssh.sh                     # 防火墙端口放行辅助与 SSH 端口/仅密钥登录安全加固
 ├── systemd/
 │   ├── cloudflared.service            # Cloudflare Tunnel 官方服务配置（EnvironmentFile 模式）
 │   ├── warp-proxy-autoconnect.service # WARP 开机自动连接服务

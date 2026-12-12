@@ -1984,6 +1984,9 @@ install_ctl_script() {
             log_warn "⚠️ 下载 ${script_name} 失败。"
             return 1
         fi
+        if [[ "$caller_dir" == /tmp/* ]] && [ -d "$caller_dir" ]; then
+            cp -f "$tmp_file" "${caller_dir}/${script_name}" 2>/dev/null || true
+        fi
     fi
 
     install -m 755 "$tmp_file" "$dest_path"
@@ -1993,8 +1996,43 @@ install_ctl_script() {
     fi
 }
 
+XM_MODULE_LIST=(core tunnel hy2 ech geo_core route warp system ssh)
+
 install_unified_xm_ctl() {
     local caller_dir="${1:-}"
+    local target_mod_dir="${XM_LIB_DIR:-/usr/local/lib/xm}"
+    local stage_mod_dir _m
+    stage_mod_dir=$(mktemp -d)
+
+    for _m in "${XM_MODULE_LIST[@]}"; do
+        if [ -n "$caller_dir" ] && [ -f "${caller_dir}/xm/${_m}.sh" ]; then
+            cp -f "${caller_dir}/xm/${_m}.sh" "${stage_mod_dir}/${_m}.sh"
+        elif [ -n "$caller_dir" ] && [ -f "${caller_dir}/scripts/xm/${_m}.sh" ]; then
+            cp -f "${caller_dir}/scripts/xm/${_m}.sh" "${stage_mod_dir}/${_m}.sh"
+        else
+            if ! fetch_to_file "${stage_mod_dir}/${_m}.sh" "${REPO_URL}/scripts/xm/${_m}.sh"; then
+                rm -rf "$stage_mod_dir"
+                log_warn "⚠️ 下载 xm 模块 scripts/xm/${_m}.sh 失败。"
+                return 1
+            fi
+            if [[ "$caller_dir" == /tmp/* ]] && [ -d "$caller_dir" ]; then
+                mkdir -p "${caller_dir}/xm" 2>/dev/null || true
+                cp -f "${stage_mod_dir}/${_m}.sh" "${caller_dir}/xm/${_m}.sh" 2>/dev/null || true
+            fi
+        fi
+        if ! bash -n "${stage_mod_dir}/${_m}.sh" 2>/dev/null; then
+            rm -rf "$stage_mod_dir"
+            log_warn "⚠️ xm 模块 scripts/xm/${_m}.sh 语法校验失败。"
+            return 1
+        fi
+    done
+
+    mkdir -p "$target_mod_dir"
+    for _m in "${XM_MODULE_LIST[@]}"; do
+        install -m 644 "${stage_mod_dir}/${_m}.sh" "${target_mod_dir}/${_m}.sh"
+    done
+    rm -rf "$stage_mod_dir"
+
     install_ctl_script "xm_ctl.sh" "/usr/local/bin/xm" "/usr/bin/xm" "$caller_dir" || return 1
     ln -sf "/usr/local/bin/xm" "/usr/local/bin/warp" 2>/dev/null || true
     ln -sf "/usr/local/bin/xm" "/usr/bin/warp" 2>/dev/null || true

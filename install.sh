@@ -280,7 +280,7 @@ uninstall_all() {
           /usr/local/bin/xray /usr/local/bin/cloudflared \
           /var/log/xray.log /var/log/cloudflared.log /var/log/xray-geo-update.log
     cleanup_xray_dir_preserving_cert 0
-    rm -rf /usr/local/share/xray /var/lib/cloudflare-warp
+    rm -rf /usr/local/share/xray /usr/local/lib/xm /var/lib/cloudflare-warp
     is_systemd && systemctl daemon-reload 2>/dev/null || true
 
     if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ]; then
