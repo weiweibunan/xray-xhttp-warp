@@ -230,9 +230,26 @@ _cf_probe_single_protocol() {
     done
 
     if [ "$_PROBE_READY" -eq 1 ] && [ -n "$domain" ]; then
-        sleep 0.3
-        wcode=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warmup_${proto}_$$" 2>/dev/null || echo "000")
-        if _cf_is_tunnel_roundtrip_http_code "$wcode"; then
+        local _hi _ha_cnt _wi warm_ok=0
+        for _hi in $(seq 1 15); do
+            kill -0 "$bpid" 2>/dev/null || break
+            _ha_cnt=$(curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
+                | awk '/^cloudflared_tunnel_ha_connections[[:space:]]/ {printf "%d", $2; exit}')
+            if [ "${_ha_cnt:-0}" -ge 2 ]; then
+                break
+            fi
+            sleep 0.1
+        done
+        for _wi in 1 2 3 4; do
+            wcode=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warmup_${proto}_${_wi}_$$" 2>/dev/null || echo "000")
+            if _cf_is_tunnel_roundtrip_http_code "$wcode"; then
+                warm_ok=1
+                break
+            fi
+            [ "$wcode" = "000" ] && [ "$_wi" -ge 2 ] && break
+            sleep 0.5
+        done
+        if [ "$warm_ok" -eq 1 ]; then
             for i in 1 2 3 4; do
                 res=$(curl -sS -o /dev/null -w '%{http_code} %{time_starttransfer}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_bench_${proto}_${i}_$$" 2>/dev/null || echo "000 0")
                 r_code="${res%% *}"
@@ -283,6 +300,7 @@ cf_tunnel_benchmark_protocol() {
         echo -e "  ${RED}●${PLAIN} H2 (http2 / TCP+BBR) : ${RED}连接超时或失败${PLAIN}"
     fi
 
+    sleep 0.5
     _cf_probe_single_protocol "quic" "$token" "$domain" || true
     h3_ready="$_PROBE_READY"; h3_reg="$_PROBE_REG_MS"; h3_ok="$_PROBE_E2E_OK"; h3_e2e="$_PROBE_E2E_MS"
     if [ "$h3_ready" -eq 1 ]; then
