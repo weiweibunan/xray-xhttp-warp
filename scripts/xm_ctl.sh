@@ -1543,19 +1543,21 @@ cert_compute_der_sha256() {
     printf '%s' "$pin"
 }
 
+hy2_cert_is_ca_signed() {
+    local cert_file="$1" issuer="" subj=""
+    [ -f "$cert_file" ] && command -v openssl >/dev/null 2>&1 || return 1
+    issuer=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//' || true)
+    subj=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//' || true)
+    [ -n "$issuer" ] && [ "$issuer" != "$subj" ]
+}
+
 hy2_cert_is_trusted_domain() {
-    local cert_file="$1" sni="${2:-}" issuer="" subj=""
-    [ -f "$cert_file" ] || return 1
+    local cert_file="$1" sni="${2:-}"
     [ -n "$sni" ] || return 1
     [[ "$sni" == \*.* ]] && return 1
     [[ "$sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && return 1
     [[ "$sni" == *:* ]] && return 1
-    command -v openssl >/dev/null 2>&1 || return 1
-    issuer=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//' || true)
-    subj=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//' || true)
-    [ -z "$issuer" ] && return 1
-    [ "$issuer" = "$subj" ] && return 1
-    return 0
+    hy2_cert_is_ca_signed "$cert_file"
 }
 
 hy2_ensure_cert() {
@@ -1612,14 +1614,14 @@ hy2_ensure_cert() {
     mkdir -p /etc/xray/cert
     local san_ext=""
     if [[ "$ip" == *:* ]] || [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        san_ext="subjectAltName=IP:${ip}"
+        san_ext="subjectAltName=DNS:www.bing.com,IP:${ip}"
     else
         san_ext="subjectAltName=DNS:${ip}"
     fi
     if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -nodes \
-        -subj "/CN=${ip}" -addext "$san_ext" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1 || \
+        -subj "/CN=www.bing.com" -addext "$san_ext" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1 || \
        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -nodes \
-        -subj "/CN=${ip}" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1; then
+        -subj "/CN=www.bing.com" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1; then
         chmod 600 /etc/xray/cert/hy2_self.key
         chmod 644 /etc/xray/cert/hy2_self.crt
         HY2_CERT_FILE="/etc/xray/cert/hy2_self.crt"
@@ -1996,19 +1998,31 @@ hy2_build_share_uri() {
 
     ip="${ip_arg:-$(fetch_public_ip)}"
     sni=$(extract_sni_from_cert "$cert_file")
-    local pin_sha256=""
+    local pin_sha256="" is_ca_ip_cert=0
     if hy2_cert_is_trusted_domain "$cert_file" "$sni"; then
         host_addr=$(format_host_for_url "$sni")
         sni_qs="$sni"
         insecure_flag=0
+    elif hy2_cert_is_ca_signed "$cert_file"; then
+        # CA 签发的泛域名证书 (*.example.com) 或 Let's Encrypt 正式短期 IP 证书
+        host_addr=$(format_host_for_url "$ip")
+        if [[ "$sni" == \*.* ]]; then
+            sni_qs="www.${sni#\*.}"
+        else
+            # 正式 CA IP 证书：走系统根证书 + SAN IP 校验，不写死 pinSHA256 以免 3 天自动续期后指纹变化断连
+            sni_qs=""
+            is_ca_ip_cert=1
+        fi
+        insecure_flag=0
     else
+        # 自签名证书 (hy2_self.crt)
         host_addr=$(format_host_for_url "$ip")
         if [[ "$sni" == \*.* ]]; then
             sni_qs="www.${sni#\*.}"
         elif [ -n "$sni" ] && [[ ! "$sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && [[ "$sni" != *:* ]]; then
             sni_qs="$sni"
         else
-            sni_qs=""
+            sni_qs="www.bing.com"
         fi
         insecure_flag=1
         pin_sha256=$(cert_compute_der_sha256 "$cert_file" || true)
@@ -2021,7 +2035,7 @@ hy2_build_share_uri() {
     fi
     local hy2_ech_keys hy2_ech_cfg=""
     hy2_ech_keys=$(echo "$hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty')
-    if [ -n "$hy2_ech_keys" ]; then
+    if [ -n "$hy2_ech_keys" ] && [ "$is_ca_ip_cert" -eq 0 ]; then
         hy2_ech_cfg=$(ech_derive_config_list "$hy2_ech_keys" 2>/dev/null || true)
         [ -n "$hy2_ech_cfg" ] && qs="${qs:+${qs}&}ech=$(hy2_uri_encode "$hy2_ech_cfg")"
     fi
@@ -2130,14 +2144,8 @@ hy2_show_status() {
     fi
     share_uri=$(hy2_build_share_uri || true)
     if [ -f "$cert_file" ] && command -v openssl >/dev/null 2>&1; then
-        sni_chk=$(extract_sni_from_cert "$cert_file")
-        if ! hy2_cert_is_trusted_domain "$cert_file" "$sni_chk"; then
-            local tmp_der
-            tmp_der=$(mktemp)
-            if openssl x509 -in "$cert_file" -outform der -out "$tmp_der" 2>/dev/null; then
-                pin_sha256=$(compute_sha256 "$tmp_der")
-            fi
-            rm -f "$tmp_der"
+        if ! hy2_cert_is_ca_signed "$cert_file"; then
+            pin_sha256=$(cert_compute_der_sha256 "$cert_file" || true)
         fi
     fi
 
