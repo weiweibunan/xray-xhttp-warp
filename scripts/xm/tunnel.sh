@@ -1,8 +1,13 @@
 #!/bin/bash
-# xm 模块: Cloudflare Tunnel (cloudflared) 安装升级、Token 校验与附加隧道管理
+# xm 模块: Cloudflare Tunnel (cloudflared) 安装升级、Token 校验、H2/H3 自动测速优选与附加隧道管理
 
 write_cloudflared_unit_local() {
-    cat > /etc/systemd/system/cloudflared.service << 'SERVICE'
+    local proto="${1:-${CF_TUNNEL_PROTOCOL:-auto}}"
+    case "$proto" in
+        http2|quic|auto) ;;
+        *) proto="auto" ;;
+    esac
+    cat > /etc/systemd/system/cloudflared.service << SERVICE
 [Unit]
 Description=Cloudflare Tunnel Agent
 After=network-online.target xray.service
@@ -12,7 +17,7 @@ Wants=network-online.target
 Type=simple
 User=root
 EnvironmentFile=/etc/xray/tunnel.env
-ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto run
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol ${proto} run
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1000000
@@ -102,12 +107,7 @@ upgrade_cloudflared() {
     fi
     load_tunnel_meta
     if is_tunnel_active; then
-        if is_systemd; then
-            systemctl restart cloudflared 2>/dev/null || true
-        else
-            stop_proc_graceful cloudflared
-            start_cloudflared_container
-        fi
+        apply_cf_tunnel_service_restart || true
     fi
     echo -e "${GREEN}✅ cloudflared 升级完成！当前版本：$("$CF_BIN" --version 2>/dev/null | head -n1)${PLAIN}"
 }
@@ -158,11 +158,233 @@ normalize_and_validate_cf_tunnel_token_xm() {
     return 0
 }
 
+# ------------------------------------------------------------------------------
+# Cloudflare Tunnel H2 (http2 / TCP+BBR) vs H3 (quic / UDP) 实测对比与协议择优
+# ------------------------------------------------------------------------------
+_cf_now_ms() {
+    local t
+    t=$(date +%s%3N 2>/dev/null || true)
+    if [[ "$t" =~ ^[0-9]+$ ]]; then
+        echo "$t"
+    else
+        echo "$(( $(date +%s) * 1000 ))"
+    fi
+}
+
+_cf_pick_metrics_port() {
+    local p
+    for p in $(seq 43120 43220); do
+        if command -v ss >/dev/null 2>&1; then
+            ss -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" || { echo "$p"; return 0; }
+        elif command -v netstat >/dev/null 2>&1; then
+            netstat -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" || { echo "$p"; return 0; }
+        else
+            echo "$p"
+            return 0
+        fi
+    done
+    echo "43199"
+}
+
+_cf_is_bbr_active() {
+    local cc
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+    [[ "$cc" == bbr* ]]
+}
+
+_cf_is_tunnel_roundtrip_http_code() {
+    local code="${1:-000}"
+    [[ "$code" =~ ^[234][0-9][0-9]$ ]] || [ "$code" = "500" ] || [ "$code" = "502" ] || [ "$code" = "503" ]
+}
+
+_cf_probe_single_protocol() {
+    local proto="$1" token="$2" domain="${3:-}"
+    _PROBE_READY=0
+    _PROBE_REG_MS=99999
+    _PROBE_E2E_OK=0
+    _PROBE_E2E_MS=99999
+
+    [ -x "$CF_BIN" ] || return 1
+    [ -n "$token" ] || return 1
+
+    local mport tmp_log bpid="" t0 i wcode res r_code r_time r_ms sum_ms=0 ok_cnt=0
+    mport=$(_cf_pick_metrics_port)
+    tmp_log=$(mktemp /tmp/cf-probe-${proto}.XXXXXX.log)
+
+    t0=$(_cf_now_ms)
+    TUNNEL_TOKEN="$token" "$CF_BIN" tunnel --no-autoupdate --edge-ip-version auto \
+        --protocol "$proto" --metrics "127.0.0.1:${mport}" run >"$tmp_log" 2>&1 &
+    bpid=$!
+
+    for i in $(seq 1 55); do
+        if ! kill -0 "$bpid" 2>/dev/null; then
+            break
+        fi
+        if curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/ready" >/dev/null 2>&1; then
+            _PROBE_READY=1
+            _PROBE_REG_MS=$(( $(_cf_now_ms) - t0 ))
+            [ "$_PROBE_REG_MS" -lt 1 ] && _PROBE_REG_MS=1
+            break
+        fi
+        sleep 0.1
+    done
+
+    if [ "$_PROBE_READY" -eq 1 ] && [ -n "$domain" ]; then
+        sleep 0.3
+        wcode=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warmup_${proto}_$$" 2>/dev/null || echo "000")
+        if _cf_is_tunnel_roundtrip_http_code "$wcode"; then
+            for i in 1 2 3 4; do
+                res=$(curl -sS -o /dev/null -w '%{http_code} %{time_starttransfer}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_bench_${proto}_${i}_$$" 2>/dev/null || echo "000 0")
+                r_code="${res%% *}"
+                r_time="${res#* }"
+                if _cf_is_tunnel_roundtrip_http_code "$r_code"; then
+                    r_ms=$(awk -v t="$r_time" 'BEGIN { ms = int((t + 0) * 1000 + 0.5); if (ms < 1) ms = 1; print ms }')
+                    sum_ms=$(( sum_ms + r_ms ))
+                    ok_cnt=$(( ok_cnt + 1 ))
+                fi
+            done
+            if [ "$ok_cnt" -gt 0 ]; then
+                _PROBE_E2E_OK="$ok_cnt"
+                _PROBE_E2E_MS=$(( sum_ms / ok_cnt ))
+            fi
+        fi
+    fi
+
+    if [ -n "$bpid" ]; then
+        kill "$bpid" 2>/dev/null || true
+        for i in $(seq 1 15); do
+            kill -0 "$bpid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -9 "$bpid" 2>/dev/null || true
+        wait "$bpid" 2>/dev/null || true
+    fi
+    rm -f "$tmp_log"
+    return 0
+}
+
+cf_tunnel_benchmark_protocol() {
+    local token="$1" domain="${2:-}"
+    _CF_BENCH_WINNER="auto"
+
+    echo -e "\n${CYAN}>>> 正在实测对比 Cloudflare Tunnel H2 (http2/TCP+BBR) 与 H3 (quic/UDP) 性能...${PLAIN}"
+    local h2_ready=0 h2_reg=99999 h2_ok=0 h2_e2e=99999
+    local h3_ready=0 h3_reg=99999 h3_ok=0 h3_e2e=99999
+
+    _cf_probe_single_protocol "http2" "$token" "$domain" || true
+    h2_ready="$_PROBE_READY"; h2_reg="$_PROBE_REG_MS"; h2_ok="$_PROBE_E2E_OK"; h2_e2e="$_PROBE_E2E_MS"
+    if [ "$h2_ready" -eq 1 ]; then
+        if [ "$h2_ok" -gt 0 ]; then
+            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 边缘握手 ${CYAN}${h2_reg}ms${PLAIN} | 端到端往返 ${CYAN}${h2_e2e}ms${PLAIN} (${h2_ok}/4 成功)"
+        else
+            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 边缘握手 ${CYAN}${h2_reg}ms${PLAIN} (域名回环未就绪，按边缘连接评估)"
+        fi
+    else
+        echo -e "  ${RED}●${PLAIN} H2 (http2 / TCP+BBR) : ${RED}连接超时或失败${PLAIN}"
+    fi
+
+    _cf_probe_single_protocol "quic" "$token" "$domain" || true
+    h3_ready="$_PROBE_READY"; h3_reg="$_PROBE_REG_MS"; h3_ok="$_PROBE_E2E_OK"; h3_e2e="$_PROBE_E2E_MS"
+    if [ "$h3_ready" -eq 1 ]; then
+        if [ "$h3_ok" -gt 0 ]; then
+            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 边缘握手 ${CYAN}${h3_reg}ms${PLAIN} | 端到端往返 ${CYAN}${h3_e2e}ms${PLAIN} (${h3_ok}/4 成功)"
+        else
+            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 边缘握手 ${CYAN}${h3_reg}ms${PLAIN} (域名回环未就绪，按边缘连接评估)"
+        fi
+    else
+        echo -e "  ${YELLOW}●${PLAIN} H3 (quic  / UDP)     : ${YELLOW}连接失败或 UDP 7844 受限${PLAIN}"
+    fi
+
+    if [ "$h2_ready" -eq 1 ] && [ "$h3_ready" -eq 0 ]; then
+        _CF_BENCH_WINNER="http2"
+        echo -e "${GREEN}✅ 自动优选结果: H2 (http2) — QUIC/UDP 不可达，已锁定稳定的 TCP+BBR 通道！${PLAIN}"
+    elif [ "$h3_ready" -eq 1 ] && [ "$h2_ready" -eq 0 ]; then
+        _CF_BENCH_WINNER="quic"
+        echo -e "${GREEN}✅ 自动优选结果: H3 (quic) — H2 连接异常，已自动选用 QUIC 通道！${PLAIN}"
+    elif [ "$h2_ready" -eq 0 ] && [ "$h3_ready" -eq 0 ]; then
+        _CF_BENCH_WINNER="auto"
+        echo -e "${YELLOW}⚠️ 两项探测均未在限时内就绪，已回退为 cloudflared 默认 auto 模式。${PLAIN}"
+    else
+        if [ "$h2_ok" -gt 0 ] || [ "$h3_ok" -gt 0 ]; then
+            if [ "$h2_ok" -gt 0 ] && [ "$h3_ok" -eq 0 ]; then
+                _CF_BENCH_WINNER="http2"
+            elif [ "$h3_ok" -gt 0 ] && [ "$h2_ok" -eq 0 ]; then
+                _CF_BENCH_WINNER="quic"
+            else
+                local h2_score h3_score
+                h2_score=$(( (h2_e2e * 80 + h2_reg * 20) / 100 + (4 - h2_ok) * 250 ))
+                h3_score=$(( (h3_e2e * 80 + h3_reg * 20) / 100 + (4 - h3_ok) * 250 ))
+                if [ $(( h3_score + 3 )) -lt "$h2_score" ]; then
+                    _CF_BENCH_WINNER="quic"
+                elif [ $(( h2_score + 3 )) -lt "$h3_score" ]; then
+                    _CF_BENCH_WINNER="http2"
+                elif _cf_is_bbr_active; then
+                    _CF_BENCH_WINNER="http2"
+                elif [ "$h3_score" -lt "$h2_score" ]; then
+                    _CF_BENCH_WINNER="quic"
+                else
+                    _CF_BENCH_WINNER="http2"
+                fi
+            fi
+        else
+            if [ $(( h3_reg + 15 )) -lt "$h2_reg" ]; then
+                _CF_BENCH_WINNER="quic"
+            elif [ $(( h2_reg + 15 )) -lt "$h3_reg" ]; then
+                _CF_BENCH_WINNER="http2"
+            elif _cf_is_bbr_active; then
+                _CF_BENCH_WINNER="http2"
+            elif [ "$h3_reg" -lt "$h2_reg" ]; then
+                _CF_BENCH_WINNER="quic"
+            else
+                _CF_BENCH_WINNER="http2"
+            fi
+        fi
+
+        if [ "$_CF_BENCH_WINNER" = "http2" ]; then
+            echo -e "${GREEN}✅ 自动优选结果: H2 (http2 / 内核 TCP+BBR 更快更稳)${PLAIN}"
+        else
+            echo -e "${GREEN}✅ 自动优选结果: H3 (quic / UDP 响应更快)${PLAIN}"
+        fi
+    fi
+    return 0
+}
+
+cf_normalize_proto_choice() {
+    local raw
+    raw=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    case "$raw" in
+        1|auto|bench|benchmark|test) echo "auto_bench" ;;
+        2|http2|h2|tcp)              echo "http2" ;;
+        3|quic|h3|udp)               echo "quic" ;;
+        4|default|cf-auto)           echo "cf_auto" ;;
+        *)                           return 1 ;;
+    esac
+}
+
+prompt_cf_tunnel_proto_choice() {
+    local cur_p="${CF_TUNNEL_PROTOCOL:-auto}"
+    local cur_m="${CF_TUNNEL_PROTO_MODE:-auto}"
+    echo -e "\n${CYAN}请选择 cloudflared 隧道传输协议 (当前: $(cf_tunnel_proto_label "$cur_p" "$cur_m")):${PLAIN}"
+    echo -e "  ${GREEN}1.${PLAIN} 自动实测对比 H2 (http2) 与 H3 (quic)，哪个更快选哪个 ${GREEN}[默认推荐]${PLAIN}"
+    echo -e "  ${GREEN}2.${PLAIN} 手动指定 ${CYAN}http2${PLAIN} (H2 / TCP 7844，复用系统内核 TCP BBR，低 CPU 抗 UDP 限速)"
+    echo -e "  ${GREEN}3.${PLAIN} 手动指定 ${CYAN}quic${PLAIN}  (H3 / UDP 7844，无 TCP 队头阻塞)"
+    local p_choice=""
+    while true; do
+        read_tty -p "请输入选项 [1-3，回车默认 1]: " p_choice || return 1
+        [ -z "$p_choice" ] && p_choice="1"
+        if _INPUT_CF_PROTO_CHOICE=$(cf_normalize_proto_choice "$p_choice"); then
+            break
+        fi
+        echo -e "${RED}❌ 输入无效，请输入 1、2 或 3！${PLAIN}"
+    done
+}
+
 prompt_tunnel_fields() {
     local ask_port="${1:-0}"
     local default_port="${2:-${CF_LOCAL_PORT:-8080}}"
     local port_xc="${3:-}"
     local port_h3="${4:-}"
+    local ask_proto="${5:-1}"
     local input_token input_domain input_port conflict
 
     while true; do
@@ -223,10 +445,22 @@ prompt_tunnel_fields() {
             break
         done
     fi
+
+    _INPUT_CF_PROTO_CHOICE="auto_bench"
+    if [ "$ask_proto" = "1" ]; then
+        prompt_cf_tunnel_proto_choice || return 1
+    fi
 }
 
 save_tunnel_meta_and_env() {
     local token="$1" domain="$2" port="$3" mode="${4:-0}" enabled="${5:-1}" warp="${6:-1}"
+    local proto="${7:-${CF_TUNNEL_PROTOCOL:-auto}}"
+    local proto_mode="${8:-${CF_TUNNEL_PROTO_MODE:-auto}}"
+    case "$proto" in http2|quic|auto) ;; *) proto="auto" ;; esac
+    case "$proto_mode" in manual|auto) ;; *) proto_mode="auto" ;; esac
+    CF_TUNNEL_PROTOCOL="$proto"
+    CF_TUNNEL_PROTO_MODE="$proto_mode"
+
     mkdir -p "$(dirname "$TUNNEL_CONF")"
     cat > "$TUNNEL_CONF" << EOF
 CF_TUNNEL_DOMAIN="${domain}"
@@ -234,6 +468,8 @@ CF_LOCAL_PORT="${port}"
 TUNNEL_MODE="${mode}"
 CF_TUNNEL_ENABLED="${enabled}"
 WARP_ENABLED="${warp}"
+CF_TUNNEL_PROTOCOL="${proto}"
+CF_TUNNEL_PROTO_MODE="${proto_mode}"
 EOF
     chmod 600 "$TUNNEL_CONF"
 
@@ -241,6 +477,115 @@ EOF
 TUNNEL_TOKEN=${token}
 EOF
     chmod 600 "$TUNNEL_ENV"
+}
+
+stop_cf_tunnel_service_quiet() {
+    if is_systemd; then
+        systemctl stop cloudflared >/dev/null 2>&1 || true
+    else
+        stop_proc_graceful cloudflared
+    fi
+}
+
+apply_cf_tunnel_service_restart() {
+    if is_systemd; then
+        write_cloudflared_unit_local "$CF_TUNNEL_PROTOCOL"
+        systemctl daemon-reload
+        systemctl enable cloudflared 2>/dev/null || true
+        systemctl reset-failed cloudflared >/dev/null 2>&1 || true
+        if ! systemctl restart cloudflared || ! { sleep 1; systemctl is-active --quiet cloudflared; }; then
+            echo -e "${YELLOW}⚠️ cloudflared 启动异常，最近错误日志：${PLAIN}"
+            journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
+            return 1
+        fi
+    else
+        stop_proc_graceful cloudflared
+        start_cloudflared_container
+        sleep 1
+        if ! is_proc_alive cloudflared; then
+            echo -e "${YELLOW}⚠️ cloudflared 进程启动异常，最近错误日志：${PLAIN}"
+            tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
+            return 1
+        fi
+    fi
+    return 0
+}
+
+resolve_cf_proto_choice_with_optional_bench() {
+    local choice="$1" token="$2" domain="$3" pause_active="${4:-0}"
+    _RESOLVED_CF_PROTO="auto"
+    _RESOLVED_CF_PROTO_MODE="auto"
+    case "$choice" in
+        http2)
+            _RESOLVED_CF_PROTO="http2"
+            _RESOLVED_CF_PROTO_MODE="manual"
+            ;;
+        quic)
+            _RESOLVED_CF_PROTO="quic"
+            _RESOLVED_CF_PROTO_MODE="manual"
+            ;;
+        cf_auto)
+            _RESOLVED_CF_PROTO="auto"
+            _RESOLVED_CF_PROTO_MODE="manual"
+            ;;
+        auto_bench|*)
+            if [ "$pause_active" = "1" ]; then
+                stop_cf_tunnel_service_quiet
+                trap 'apply_cf_tunnel_service_restart >/dev/null 2>&1 || true; trap - INT TERM' INT TERM
+            fi
+            cf_tunnel_benchmark_protocol "$token" "$domain"
+            if [ "$pause_active" = "1" ]; then
+                trap - INT TERM
+            fi
+            _RESOLVED_CF_PROTO="$_CF_BENCH_WINNER"
+            _RESOLVED_CF_PROTO_MODE="auto"
+            ;;
+    esac
+}
+
+manage_cf_tunnel_proto() {
+    local arg="${1:-}"
+    load_tunnel_meta
+    if ! is_tunnel_active || [ -z "$TUNNEL_TOKEN" ]; then
+        echo -e "${YELLOW}⚠️ 当前尚未启用 Cloudflare Tunnel 或未配置 Token，请先开启隧道 (xm tunnel enable / xm token)！${PLAIN}"
+        return 1
+    fi
+    [ ! -x "$CF_BIN" ] && { install_cloudflared_local || return 1; }
+
+    local choice=""
+    if [ -n "$arg" ]; then
+        if ! choice=$(cf_normalize_proto_choice "$arg"); then
+            echo -e "${RED}❌ 无效的协议参数: ${arg}${PLAIN}"
+            echo "用法: xm tunnel proto [auto|http2|h2|quic|h3|default]"
+            return 1
+        fi
+    else
+        echo -e "${BLUE}==================================================${PLAIN}"
+        echo -e "${GREEN}     Cloudflare Tunnel H2 / H3 协议测速与切换     ${PLAIN}"
+        echo -e "     当前协议: ${CYAN}$(cf_tunnel_proto_label)${PLAIN}"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        echo -e " ${GREEN}1.${PLAIN} 自动实测对比 H2 (http2) 与 H3 (quic) 并择优切换 ${GREEN}[推荐]${PLAIN}"
+        echo -e " ${GREEN}2.${PLAIN} 手动指定 H2 (${CYAN}http2${PLAIN} - TCP 7844 / 复用系统内核 BBR / 低 CPU)"
+        echo -e " ${GREEN}3.${PLAIN} 手动指定 H3 (${CYAN}quic${PLAIN}  - UDP 7844 / 无 TCP 队头阻塞)"
+        echo -e " ${GREEN}4.${PLAIN} 恢复 cloudflared 原生默认 (${CYAN}auto${PLAIN})"
+        echo -e " ${YELLOW}0.${PLAIN} 返回"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        local c=""
+        read_tty -p "请输入选项 [0-4]: " c || return 1
+        case "$c" in
+            1) choice="auto_bench" ;;
+            2) choice="http2" ;;
+            3) choice="quic" ;;
+            4) choice="cf_auto" ;;
+            0) return 0 ;;
+            *) echo -e "${RED}输入无效！${PLAIN}"; return 1 ;;
+        esac
+    fi
+
+    resolve_cf_proto_choice_with_optional_bench "$choice" "$TUNNEL_TOKEN" "$CF_TUNNEL_DOMAIN" 1
+    save_tunnel_meta_and_env "$TUNNEL_TOKEN" "$CF_TUNNEL_DOMAIN" "${CF_LOCAL_PORT:-8080}" "${TUNNEL_MODE:-0}" "1" "${WARP_ENABLED:-1}" "$_RESOLVED_CF_PROTO" "$_RESOLVED_CF_PROTO_MODE"
+    apply_cf_tunnel_service_restart || return 1
+    echo -e "${GREEN}✅ cloudflared 隧道协议已切换为: $(cf_tunnel_proto_label "$CF_TUNNEL_PROTOCOL" "$CF_TUNNEL_PROTO_MODE")${PLAIN}"
 }
 
 update_tunnel_token() {
@@ -251,35 +596,21 @@ update_tunnel_token() {
     fi
 
     echo -e "${BLUE}==================================================${PLAIN}"
-    echo -e "${GREEN}     更新 Cloudflare Tunnel 隧道密钥与域名        ${PLAIN}"
+    echo -e "${GREEN}     更新 Cloudflare Tunnel 隧道密钥与协议        ${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
-    prompt_tunnel_fields 0 "${CF_LOCAL_PORT:-8080}" || return 1
+    prompt_tunnel_fields 0 "${CF_LOCAL_PORT:-8080}" "" "" 1 || return 1
+
+    [ ! -x "$CF_BIN" ] && { install_cloudflared_local || return 1; }
 
     TUNNEL_TOKEN="$_INPUT_CF_TOKEN"
     CF_TUNNEL_DOMAIN="$_INPUT_CF_DOMAIN"
     CF_TUNNEL_ENABLED="1"
-    save_tunnel_meta_and_env "$TUNNEL_TOKEN" "$CF_TUNNEL_DOMAIN" "${CF_LOCAL_PORT:-8080}" "${TUNNEL_MODE:-0}" "1" "${WARP_ENABLED:-1}"
 
-    if is_systemd; then
-        write_cloudflared_unit_local
-        systemctl daemon-reload
-        systemctl enable cloudflared 2>/dev/null || true
-        systemctl reset-failed cloudflared >/dev/null 2>&1 || true
-        if ! systemctl restart cloudflared || ! { sleep 1; systemctl is-active --quiet cloudflared; }; then
-            echo -e "${YELLOW}⚠️ cloudflared 启动异常，最近错误日志：${PLAIN}"
-            journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
-        fi
-    else
-        stop_proc_graceful cloudflared
-        start_cloudflared_container
-        sleep 1
-        if ! is_proc_alive cloudflared; then
-            echo -e "${YELLOW}⚠️ cloudflared 进程启动异常，最近错误日志：${PLAIN}"
-            tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
-        fi
-    fi
+    resolve_cf_proto_choice_with_optional_bench "$_INPUT_CF_PROTO_CHOICE" "$TUNNEL_TOKEN" "$CF_TUNNEL_DOMAIN" 1
+    save_tunnel_meta_and_env "$TUNNEL_TOKEN" "$CF_TUNNEL_DOMAIN" "${CF_LOCAL_PORT:-8080}" "${TUNNEL_MODE:-0}" "1" "${WARP_ENABLED:-1}" "$_RESOLVED_CF_PROTO" "$_RESOLVED_CF_PROTO_MODE"
 
-    echo -e "${GREEN}✅ Cloudflare 隧道配置已更新并重启！${PLAIN}"
+    apply_cf_tunnel_service_restart || true
+    echo -e "${GREEN}✅ Cloudflare 隧道配置与传输协议已更新并重启！${PLAIN}"
     show_info
 }
 
@@ -289,18 +620,41 @@ manage_native_tunnel() {
     load_tunnel_meta
 
     if [ "$TUNNEL_MODE" = "1" ]; then
-        if [ "$sub" = "status" ]; then
-            status_xray
-            return $?
-        elif [ "$sub" = "update-core" ] || [ "$sub" = "upgrade" ]; then
-            upgrade_cloudflared
-            return $?
+        if [ -z "$sub" ]; then
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "${GREEN}     容器/NAT 模式 Cloudflare Tunnel 隧道管理     ${PLAIN}"
+            echo -e "     绑定域名: ${CYAN}${CF_TUNNEL_DOMAIN:-未知} -> 127.0.0.1:${CF_LOCAL_PORT:-8080}${PLAIN}"
+            echo -e "     回源协议: ${CYAN}$(cf_tunnel_proto_label)${PLAIN}"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e " ${GREEN}1.${PLAIN} 修改 / 更新 Tunnel Token 与域名 (token)"
+            echo -e " ${GREEN}2.${PLAIN} 测速优选 / 手动切换 H2(http2)·H3(quic) 协议 (proto)"
+            echo -e " ${GREEN}3.${PLAIN} 查看隧道运行状态 (status)"
+            echo -e " ${GREEN}4.${PLAIN} 升级 cloudflared 客户端内核 (update-core)"
+            echo -e " ${YELLOW}0.${PLAIN} 返回"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            local tc=""
+            read_tty -p "请输入选项 [0-4]: " tc || return 1
+            case "$tc" in
+                1) sub="update" ;;
+                2) sub="proto" ;;
+                3) sub="status" ;;
+                4) sub="update-core" ;;
+                0) return 0 ;;
+                *) echo -e "${RED}输入无效！${PLAIN}"; return 1 ;;
+            esac
         fi
-        echo -e "${YELLOW}💡 当前处于纯容器/NAT 穿透模式，隧道为基础入栈不可关闭；如需更新 Token/域名请使用 xm token。${PLAIN}"
-        if [ "$sub" = "enable" ] || [ "$sub" = "update" ]; then
-            update_tunnel_token
-        fi
-        return $?
+        case "$sub" in
+            status) status_xray; return $? ;;
+            proto|protocol) manage_cf_tunnel_proto "$flag"; return $? ;;
+            http2|h2|quic|h3|bench|test) manage_cf_tunnel_proto "$sub"; return $? ;;
+            update-core|upgrade) upgrade_cloudflared; return $? ;;
+            enable|update|token) update_tunnel_token; return $? ;;
+            *)
+                echo -e "${YELLOW}💡 当前处于纯容器/NAT 穿透模式，隧道为基础入栈不可关闭。${PLAIN}"
+                echo "用法: xm tunnel [token|proto [auto|http2|quic]|status|update-core]"
+                return 1
+                ;;
+        esac
     fi
 
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先安装 Xray！${PLAIN}"; return 1; }
@@ -315,21 +669,26 @@ manage_native_tunnel() {
         echo -e "${GREEN}     标准 VPS Cloudflare Tunnel 附加隧道管理      ${PLAIN}"
         if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ "$has_xt" = "1" ]; then
             echo -e "     当前状态: ${GREEN}已开启${PLAIN} (${CYAN}${CF_TUNNEL_DOMAIN:-未知} -> 127.0.0.1:${cur_port:-$CF_LOCAL_PORT}${PLAIN})"
+            echo -e "     回源协议: ${CYAN}$(cf_tunnel_proto_label)${PLAIN}"
         else
             echo -e "     当前状态: ${YELLOW}未开启 (仅原生 443/8443 双栈)${PLAIN}"
         fi
         echo -e "${BLUE}==================================================${PLAIN}"
         echo -e " ${GREEN}1.${PLAIN} 开启 / 更新 Cloudflare Tunnel 附加隧道 (enable)"
         echo -e " ${GREEN}2.${PLAIN} 查看附加隧道状态与配置 (status)"
-        echo -e " ${RED}3.${PLAIN} 关闭并移除 Cloudflare Tunnel 附加隧道 (disable)"
+        echo -e " ${GREEN}3.${PLAIN} 测速优选 / 手动切换 H2(http2)·H3(quic) 协议 (proto)"
+        echo -e " ${GREEN}4.${PLAIN} 升级 cloudflared 客户端内核 (update-core)"
+        echo -e " ${RED}5.${PLAIN} 关闭并移除 Cloudflare Tunnel 附加隧道 (disable)"
         echo -e " ${YELLOW}0.${PLAIN} 返回"
         echo -e "${BLUE}==================================================${PLAIN}"
         local c
-        read_tty -p "请输入选项 [0-3]: " c || return 1
+        read_tty -p "请输入选项 [0-5]: " c || return 1
         case "$c" in
             1) sub="enable" ;;
             2) sub="status" ;;
-            3) sub="disable" ;;
+            3) sub="proto" ;;
+            4) sub="update-core" ;;
+            5) sub="disable" ;;
             0) return 0 ;;
             *) echo -e "${RED}输入无效！${PLAIN}"; return 1 ;;
         esac
@@ -343,6 +702,7 @@ manage_native_tunnel() {
             if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ "$has_xt" = "1" ]; then
                 echo -e "  附加隧道状态  : ${GREEN}已启用${PLAIN}"
                 echo -e "  隧道绑定域名  : ${CYAN}${CF_TUNNEL_DOMAIN:-未设置}${PLAIN}"
+                echo -e "  隧道回源协议  : ${CYAN}$(cf_tunnel_proto_label)${PLAIN}"
                 echo -e "  本地回源监听  : ${CYAN}127.0.0.1:${cur_port:-$CF_LOCAL_PORT}${PLAIN}"
                 echo -e "  隧道入站路径  : ${CYAN}${cur_path:-未知}${PLAIN}"
                 echo -e "  Zero Trust配置: ${GREEN}HTTP -> 127.0.0.1:${cur_port:-$CF_LOCAL_PORT}${PLAIN}"
@@ -365,6 +725,12 @@ manage_native_tunnel() {
             fi
             echo -e "${BLUE}==================================================${PLAIN}"
             ;;
+        proto|protocol)
+            manage_cf_tunnel_proto "$flag"
+            ;;
+        http2|h2|quic|h3|bench|test)
+            manage_cf_tunnel_proto "$sub"
+            ;;
         enable|update|on)
             if ! command -v jq >/dev/null 2>&1; then
                 echo -e "${RED}❌ 未检测到 jq，请先安装 jq (apt/yum install -y jq) 后重试！${PLAIN}"
@@ -383,7 +749,7 @@ manage_native_tunnel() {
             echo -e "${BLUE}==================================================${PLAIN}"
             echo -e "${GREEN}     开启 / 更新 Cloudflare Tunnel 附加隧道       ${PLAIN}"
             echo -e "${BLUE}==================================================${PLAIN}"
-            prompt_tunnel_fields 1 "$default_port" "$port_xc" "$port_h3" || return 1
+            prompt_tunnel_fields 1 "$default_port" "$port_xc" "$port_h3" 1 || return 1
 
             [ ! -x "$CF_BIN" ] && { install_cloudflared_local || return 1; }
 
@@ -433,9 +799,10 @@ manage_native_tunnel() {
             mv -f "$tmp_cfg" "$CONFIG"
             rm -rf "$tmp_dir"
 
-            save_tunnel_meta_and_env "$_INPUT_CF_TOKEN" "$_INPUT_CF_DOMAIN" "$_INPUT_CF_PORT" "0" "1" "${WARP_ENABLED:-1}"
+            resolve_cf_proto_choice_with_optional_bench "$_INPUT_CF_PROTO_CHOICE" "$_INPUT_CF_TOKEN" "$_INPUT_CF_DOMAIN" 1
+            save_tunnel_meta_and_env "$_INPUT_CF_TOKEN" "$_INPUT_CF_DOMAIN" "$_INPUT_CF_PORT" "0" "1" "${WARP_ENABLED:-1}" "$_RESOLVED_CF_PROTO" "$_RESOLVED_CF_PROTO_MODE"
             if is_systemd; then
-                write_cloudflared_unit_local
+                write_cloudflared_unit_local "$CF_TUNNEL_PROTOCOL"
                 systemctl daemon-reload
                 systemctl enable cloudflared 2>/dev/null || true
             fi
@@ -492,7 +859,7 @@ manage_native_tunnel() {
             upgrade_cloudflared
             ;;
         *)
-            echo "用法: xm tunnel [enable|status|disable|update-core]"
+            echo "用法: xm tunnel [enable|status|proto [auto|http2|quic]|disable|update-core]"
             return 1
             ;;
     esac

@@ -419,6 +419,9 @@ load_saved_tunnel_params() {
     CF_TOKEN=""
     CF_DOMAIN=""
     LOCAL_PORT=""
+    CF_PROTO=""
+    CF_PROTO_MODE=""
+    CF_PROTO_CHOICE="auto_bench"
 
     if [ -f "$TUNNEL_ENV" ]; then
         CF_TOKEN=$(grep -E '^TUNNEL_TOKEN=' "$TUNNEL_ENV" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
@@ -429,7 +432,30 @@ load_saved_tunnel_params() {
     if [ -f "$TUNNEL_CONF" ]; then
         CF_DOMAIN=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" | tr '[:upper:]' '[:lower:]' || true)
         LOCAL_PORT=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
+        CF_PROTO=$(grep -E '^CF_TUNNEL_PROTOCOL=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_PROTO_MODE=$(grep -E '^CF_TUNNEL_PROTO_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" | tr '[:upper:]' '[:lower:]' || true)
     fi
+    if [ -z "$CF_PROTO" ] && [ -f /etc/systemd/system/cloudflared.service ]; then
+        CF_PROTO=$(sed -nE 's/.*--protocol[=[:space:]]+(http2|quic|auto).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1 || true)
+    fi
+    case "$CF_PROTO" in
+        http2|quic)
+            [ "$CF_PROTO_MODE" = "manual" ] || CF_PROTO_MODE="auto"
+            CF_PROTO_CHOICE="keep"
+            ;;
+        auto)
+            if [ "$CF_PROTO_MODE" = "manual" ]; then
+                CF_PROTO_CHOICE="keep"
+            else
+                CF_PROTO_CHOICE="auto_bench"
+            fi
+            ;;
+        *)
+            CF_PROTO=""
+            CF_PROTO_MODE="auto"
+            CF_PROTO_CHOICE="auto_bench"
+            ;;
+    esac
     if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
         local cfg_port
         cfg_port=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-tunnel-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
@@ -446,6 +472,18 @@ load_saved_tunnel_params() {
     [[ "$CF_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || return 1
     [[ "$LOCAL_PORT" =~ ^[0-9]+$ ]] && [ "$LOCAL_PORT" -ge 1 ] && [ "$LOCAL_PORT" -le 65535 ] || return 1
     return 0
+}
+
+normalize_cf_tunnel_proto_arg() {
+    local raw
+    raw=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    case "$raw" in
+        1|auto|bench|benchmark|test) echo "auto_bench" ;;
+        2|http2|h2|tcp)              echo "http2" ;;
+        3|quic|h3|udp)               echo "quic" ;;
+        4|default|cf-auto)           echo "cf_auto" ;;
+        *)                           return 1 ;;
+    esac
 }
 
 prompt_tunnel_params() {
@@ -511,10 +549,235 @@ prompt_tunnel_params() {
         fi
         log_err "❌ 端口必须是 1-65535 之间的数字！"
     done
+
+    echo -e "\n${CYAN}请选择 cloudflared 隧道传输协议:${PLAIN}"
+    echo -e "  ${GREEN}1.${PLAIN} 自动实测对比 H2 (http2) 与 H3 (quic)，哪个更快选哪个 ${GREEN}[默认推荐]${PLAIN}"
+    echo -e "  ${GREEN}2.${PLAIN} 手动指定 ${CYAN}http2${PLAIN} (H2 / TCP 7844，复用系统内核 TCP BBR，低 CPU 抗 UDP 限速)"
+    echo -e "  ${GREEN}3.${PLAIN} 手动指定 ${CYAN}quic${PLAIN}  (H3 / UDP 7844，无 TCP 队头阻塞)"
+    local input_proto=""
+    while true; do
+        read_tty -p "请输入选项 [1-3，回车默认 1]: " input_proto || return 1
+        [ -z "$input_proto" ] && input_proto="1"
+        if CF_PROTO_CHOICE=$(normalize_cf_tunnel_proto_arg "$input_proto"); then
+            break
+        fi
+        log_err "❌ 输入无效，请输入 1、2 或 3！"
+    done
+}
+
+_cf_common_now_ms() {
+    local t
+    t=$(date +%s%3N 2>/dev/null || true)
+    if [[ "$t" =~ ^[0-9]+$ ]]; then
+        echo "$t"
+    else
+        echo "$(( $(date +%s) * 1000 ))"
+    fi
+}
+
+_cf_common_pick_metrics_port() {
+    local p
+    for p in $(seq 43120 43220); do
+        if command -v ss >/dev/null 2>&1; then
+            ss -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" || { echo "$p"; return 0; }
+        elif command -v netstat >/dev/null 2>&1; then
+            netstat -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" || { echo "$p"; return 0; }
+        else
+            echo "$p"
+            return 0
+        fi
+    done
+    echo "43199"
+}
+
+_cf_common_probe_proto() {
+    local proto="$1" token="$2" domain="${3:-}"
+    _PROBE_READY=0
+    _PROBE_REG_MS=99999
+    _PROBE_E2E_OK=0
+    _PROBE_E2E_MS=99999
+
+    local cf_bin="/usr/local/bin/cloudflared"
+    [ -x "$cf_bin" ] || return 1
+    [ -n "$token" ] || return 1
+
+    local mport tmp_log bpid="" t0 i wcode res r_code r_time r_ms sum_ms=0 ok_cnt=0
+    mport=$(_cf_common_pick_metrics_port)
+    tmp_log=$(mktemp /tmp/cf-probe-${proto}.XXXXXX.log)
+
+    t0=$(_cf_common_now_ms)
+    TUNNEL_TOKEN="$token" "$cf_bin" tunnel --no-autoupdate --edge-ip-version auto \
+        --protocol "$proto" --metrics "127.0.0.1:${mport}" run >"$tmp_log" 2>&1 &
+    bpid=$!
+
+    for i in $(seq 1 55); do
+        kill -0 "$bpid" 2>/dev/null || break
+        if curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/ready" >/dev/null 2>&1; then
+            _PROBE_READY=1
+            _PROBE_REG_MS=$(( $(_cf_common_now_ms) - t0 ))
+            [ "$_PROBE_REG_MS" -lt 1 ] && _PROBE_REG_MS=1
+            break
+        fi
+        sleep 0.1
+    done
+
+    if [ "$_PROBE_READY" -eq 1 ] && [ -n "$domain" ]; then
+        sleep 0.3
+        wcode=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warmup_${proto}_$$" 2>/dev/null || echo "000")
+        if [[ "$wcode" =~ ^[234][0-9][0-9]$ ]] || [ "$wcode" = "500" ] || [ "$wcode" = "502" ] || [ "$wcode" = "503" ]; then
+            for i in 1 2 3 4; do
+                res=$(curl -sS -o /dev/null -w '%{http_code} %{time_starttransfer}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_bench_${proto}_${i}_$$" 2>/dev/null || echo "000 0")
+                r_code="${res%% *}"
+                r_time="${res#* }"
+                if [[ "$r_code" =~ ^[234][0-9][0-9]$ ]] || [ "$r_code" = "500" ] || [ "$r_code" = "502" ] || [ "$r_code" = "503" ]; then
+                    r_ms=$(awk -v t="$r_time" 'BEGIN { ms = int((t + 0) * 1000 + 0.5); if (ms < 1) ms = 1; print ms }')
+                    sum_ms=$(( sum_ms + r_ms ))
+                    ok_cnt=$(( ok_cnt + 1 ))
+                fi
+            done
+            if [ "$ok_cnt" -gt 0 ]; then
+                _PROBE_E2E_OK="$ok_cnt"
+                _PROBE_E2E_MS=$(( sum_ms / ok_cnt ))
+            fi
+        fi
+    fi
+
+    if [ -n "$bpid" ]; then
+        kill "$bpid" 2>/dev/null || true
+        for i in $(seq 1 15); do
+            kill -0 "$bpid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill -9 "$bpid" 2>/dev/null || true
+        wait "$bpid" 2>/dev/null || true
+    fi
+    rm -f "$tmp_log"
+    return 0
+}
+
+benchmark_cf_tunnel_protocol_common() {
+    local token="$1" domain="${2:-}"
+    _CF_BENCH_WINNER="auto"
+
+    log_info ">>> 正在实测对比 Cloudflare Tunnel H2 (http2/TCP+BBR) 与 H3 (quic/UDP) 性能..."
+    local h2_ready=0 h2_reg=99999 h2_ok=0 h2_e2e=99999
+    local h3_ready=0 h3_reg=99999 h3_ok=0 h3_e2e=99999
+    local cc_cur="" bbr_on=0
+    cc_cur=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+    [[ "$cc_cur" == bbr* ]] && bbr_on=1
+
+    _cf_common_probe_proto "http2" "$token" "$domain" || true
+    h2_ready="$_PROBE_READY"; h2_reg="$_PROBE_REG_MS"; h2_ok="$_PROBE_E2E_OK"; h2_e2e="$_PROBE_E2E_MS"
+    if [ "$h2_ready" -eq 1 ]; then
+        if [ "$h2_ok" -gt 0 ]; then
+            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 边缘握手 ${CYAN}${h2_reg}ms${PLAIN} | 端到端往返 ${CYAN}${h2_e2e}ms${PLAIN} (${h2_ok}/4 成功)"
+        else
+            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 边缘握手 ${CYAN}${h2_reg}ms${PLAIN} (域名回环未就绪，按边缘连接评估)"
+        fi
+    else
+        echo -e "  ${RED}●${PLAIN} H2 (http2 / TCP+BBR) : ${RED}连接超时或失败${PLAIN}"
+    fi
+
+    _cf_common_probe_proto "quic" "$token" "$domain" || true
+    h3_ready="$_PROBE_READY"; h3_reg="$_PROBE_REG_MS"; h3_ok="$_PROBE_E2E_OK"; h3_e2e="$_PROBE_E2E_MS"
+    if [ "$h3_ready" -eq 1 ]; then
+        if [ "$h3_ok" -gt 0 ]; then
+            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 边缘握手 ${CYAN}${h3_reg}ms${PLAIN} | 端到端往返 ${CYAN}${h3_e2e}ms${PLAIN} (${h3_ok}/4 成功)"
+        else
+            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 边缘握手 ${CYAN}${h3_reg}ms${PLAIN} (域名回环未就绪，按边缘连接评估)"
+        fi
+    else
+        echo -e "  ${YELLOW}●${PLAIN} H3 (quic  / UDP)     : ${YELLOW}连接失败或 UDP 7844 受限${PLAIN}"
+    fi
+
+    if [ "$h2_ready" -eq 1 ] && [ "$h3_ready" -eq 0 ]; then
+        _CF_BENCH_WINNER="http2"
+        log_ok "✅ 自动优选结果: H2 (http2) — QUIC/UDP 不可达，已锁定稳定的 TCP+BBR 通道！"
+    elif [ "$h3_ready" -eq 1 ] && [ "$h2_ready" -eq 0 ]; then
+        _CF_BENCH_WINNER="quic"
+        log_ok "✅ 自动优选结果: H3 (quic) — H2 连接异常，已自动选用 QUIC 通道！"
+    elif [ "$h2_ready" -eq 0 ] && [ "$h3_ready" -eq 0 ]; then
+        _CF_BENCH_WINNER="auto"
+        log_warn "⚠️ 两项探测均未在限时内就绪，已回退为 cloudflared 默认 auto 模式。"
+    else
+        if [ "$h2_ok" -gt 0 ] || [ "$h3_ok" -gt 0 ]; then
+            if [ "$h2_ok" -gt 0 ] && [ "$h3_ok" -eq 0 ]; then
+                _CF_BENCH_WINNER="http2"
+            elif [ "$h3_ok" -gt 0 ] && [ "$h2_ok" -eq 0 ]; then
+                _CF_BENCH_WINNER="quic"
+            else
+                local h2_score h3_score
+                h2_score=$(( (h2_e2e * 80 + h2_reg * 20) / 100 + (4 - h2_ok) * 250 ))
+                h3_score=$(( (h3_e2e * 80 + h3_reg * 20) / 100 + (4 - h3_ok) * 250 ))
+                if [ $(( h3_score + 3 )) -lt "$h2_score" ]; then
+                    _CF_BENCH_WINNER="quic"
+                elif [ $(( h2_score + 3 )) -lt "$h3_score" ]; then
+                    _CF_BENCH_WINNER="http2"
+                elif [ "$bbr_on" -eq 1 ]; then
+                    _CF_BENCH_WINNER="http2"
+                elif [ "$h3_score" -lt "$h2_score" ]; then
+                    _CF_BENCH_WINNER="quic"
+                else
+                    _CF_BENCH_WINNER="http2"
+                fi
+            fi
+        else
+            if [ $(( h3_reg + 15 )) -lt "$h2_reg" ]; then
+                _CF_BENCH_WINNER="quic"
+            elif [ $(( h2_reg + 15 )) -lt "$h3_reg" ]; then
+                _CF_BENCH_WINNER="http2"
+            elif [ "$bbr_on" -eq 1 ]; then
+                _CF_BENCH_WINNER="http2"
+            elif [ "$h3_reg" -lt "$h2_reg" ]; then
+                _CF_BENCH_WINNER="quic"
+            else
+                _CF_BENCH_WINNER="http2"
+            fi
+        fi
+        if [ "$_CF_BENCH_WINNER" = "http2" ]; then
+            log_ok "✅ 自动优选结果: H2 (http2 / 内核 TCP+BBR 更快更稳)"
+        else
+            log_ok "✅ 自动优选结果: H3 (quic / UDP 响应更快)"
+        fi
+    fi
+}
+
+resolve_install_cf_tunnel_protocol() {
+    local choice="${1:-auto_bench}" token="$2" domain="${3:-}"
+    case "$choice" in
+        keep)
+            case "${CF_PROTO:-}" in http2|quic|auto) ;; *) CF_PROTO="auto" ;; esac
+            case "${CF_PROTO_MODE:-}" in manual|auto) ;; *) CF_PROTO_MODE="auto" ;; esac
+            ;;
+        http2)
+            CF_PROTO="http2"
+            CF_PROTO_MODE="manual"
+            ;;
+        quic)
+            CF_PROTO="quic"
+            CF_PROTO_MODE="manual"
+            ;;
+        cf_auto)
+            CF_PROTO="auto"
+            CF_PROTO_MODE="manual"
+            ;;
+        auto_bench|*)
+            if is_systemd; then
+                systemctl stop cloudflared >/dev/null 2>&1 || true
+            else
+                pkill -x cloudflared >/dev/null 2>&1 || true
+            fi
+            benchmark_cf_tunnel_protocol_common "$token" "$domain"
+            CF_PROTO="$_CF_BENCH_WINNER"
+            CF_PROTO_MODE="auto"
+            ;;
+    esac
 }
 
 write_cloudflared_systemd_unit() {
-    cat > /etc/systemd/system/cloudflared.service << 'SERVICE'
+    local proto="${1:-${CF_PROTO:-auto}}"
+    case "$proto" in http2|quic|auto) ;; *) proto="auto" ;; esac
+    cat > /etc/systemd/system/cloudflared.service << SERVICE
 [Unit]
 Description=Cloudflare Tunnel Agent
 After=network-online.target xray.service
@@ -524,7 +787,7 @@ Wants=network-online.target
 Type=simple
 User=root
 EnvironmentFile=/etc/xray/tunnel.env
-ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto run
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol ${proto} run
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=1000000
@@ -1157,6 +1420,7 @@ print_install_cli_help() {
   --cf-domain <域名>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel 绑定域名
   --cf-port <端口>            (隧道模式/附加隧道) 指定本地回源监听端口 (默认 8080)
   --cf-token <Token>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel Token
+  --cf-proto <auto|http2|quic> (隧道模式/附加隧道) 指定隧道回源协议: auto(自动测速择优) | http2(H2/TCP+BBR) | quic(H3/UDP)
   --path-xt <路径>            (隧道模式/附加隧道) 指定隧道节点 XHTTP 路径
   --routing-b64 <Base64>      指定自定义分流规则紧凑 Base64 串 (.routing: domainStrategy + rules，由 xm migrate 自动导出)
   --routing-json <JSON>       指定自定义分流规则原始 JSON 对象 (与 --routing-b64 等价，便于手工编写)
@@ -1424,6 +1688,15 @@ parse_install_cli_args() {
                     exit 1
                 fi
                 export MIGRATE_CLI_MODE=1 MIGRATE_CF_TOKEN="$norm"
+                shift
+                ;;
+            --cf-proto|--cf-protocol)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_cf_tunnel_proto_arg "$val"); then
+                    log_err "❌ --cf-proto 协议无效: ${val}（可选: auto, http2/h2, quic/h3, default）！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_CF_PROTO="$norm"
                 shift
                 ;;
             --path-xt)

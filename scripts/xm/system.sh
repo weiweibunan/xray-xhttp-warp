@@ -528,6 +528,15 @@ export_migrate_command() {
         cmd_groups+=("--uuid $(xm_shell_quote "$uuid")")
         [ -n "$CF_TUNNEL_DOMAIN" ] && cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${local_port} --path-xt $(xm_shell_quote "$path_xt")")
         [ -n "$TUNNEL_TOKEN" ] && cmd_groups+=("--cf-token $(xm_shell_quote "$TUNNEL_TOKEN")")
+        if [ "$CF_TUNNEL_PROTO_MODE" = "manual" ]; then
+            if [ "$CF_TUNNEL_PROTOCOL" = "http2" ] || [ "$CF_TUNNEL_PROTOCOL" = "quic" ]; then
+                cmd_groups+=("--cf-proto ${CF_TUNNEL_PROTOCOL}")
+            else
+                cmd_groups+=("--cf-proto default")
+            fi
+        else
+            cmd_groups+=("--cf-proto auto")
+        fi
         if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
             cmd_groups+=("--ech-cdn $(xm_shell_quote "$CF_ECH_CONFIG")")
         else
@@ -626,6 +635,15 @@ export_migrate_command() {
             has_opt_cf=1
             cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${opt_port} --path-xt $(xm_shell_quote "$opt_path_xt")")
             cmd_groups+=("--cf-token $(xm_shell_quote "$TUNNEL_TOKEN")")
+            if [ "$CF_TUNNEL_PROTO_MODE" = "manual" ]; then
+                if [ "$CF_TUNNEL_PROTOCOL" = "http2" ] || [ "$CF_TUNNEL_PROTOCOL" = "quic" ]; then
+                    cmd_groups+=("--cf-proto ${CF_TUNNEL_PROTOCOL}")
+                else
+                    cmd_groups+=("--cf-proto default")
+                fi
+            else
+                cmd_groups+=("--cf-proto auto")
+            fi
         fi
     fi
 
@@ -656,7 +674,7 @@ export_migrate_command() {
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "  节点 UUID    : ${CYAN}${uuid}${PLAIN}"
     if [ "$TUNNEL_MODE" = "1" ]; then
-        echo -e "  导出模式     : ${CYAN}容器/NAT 穿透模式 (tunnel)${PLAIN}"
+        echo -e "  导出模式     : ${CYAN}容器/NAT 穿透模式 (tunnel | 协议: $(cf_tunnel_proto_label))${PLAIN}"
     else
         echo -e "  证书策略     : $([ "$reissue_cert" -eq 1 ] && echo "${YELLOW}重新申请证书 (--reissue-cert: 弹出证书菜单，签完自动完成后续安装)${PLAIN}" || echo "${GREEN}优先复用现有证书 (--keep-cert)${PLAIN}")"
         echo -e "  XHTTP 端口   : ${CYAN}TCP/CDN=${port_xc}, H3/UDP=${port_h3}${PLAIN}"
@@ -667,7 +685,7 @@ export_migrate_command() {
             echo -e "  Hysteria2    : ${CYAN}当前未启用${PLAIN}"
         fi
         if [ "$has_opt_cf" -eq 1 ]; then
-            echo -e "  附加隧道     : ${GREEN}已包含 Cloudflare Tunnel (${CF_TUNNEL_DOMAIN})${PLAIN}"
+            echo -e "  附加隧道     : ${GREEN}已包含 Cloudflare Tunnel (${CF_TUNNEL_DOMAIN} | 协议: $(cf_tunnel_proto_label))${PLAIN}"
         fi
     fi
     if [ "$include_routing" -eq 0 ]; then

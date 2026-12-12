@@ -52,6 +52,7 @@ elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ] && [ -n "${MIGRATE_CF_TOKEN:-}" ] && [ -
     CF_TOKEN="$MIGRATE_CF_TOKEN"
     CF_DOMAIN="$MIGRATE_CF_DOMAIN"
     LOCAL_PORT="${MIGRATE_CF_PORT:-8080}"
+    CF_PROTO_CHOICE="${MIGRATE_CF_PROTO:-auto_bench}"
     log_ok "✅ [参数迁移] 自动应用隧道配置 (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
 else
     prompt_tunnel_params 8080
@@ -84,6 +85,7 @@ ensure_dat
 
 log_ok ">>> [TUNNEL 3/6] 下载并安装 Cloudflare 官方 cloudflared 客户端..."
 install_cloudflared
+resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
 
 # ------------------------------------------------------------------------------
 # 辅助函数：通过官方 client 套件或纯官方注册接口获取真实 WARP WireGuard 凭据
@@ -483,6 +485,8 @@ CF_LOCAL_PORT="${LOCAL_PORT}"
 TUNNEL_MODE="1"
 CF_TUNNEL_ENABLED="1"
 WARP_ENABLED="${WARP_ENABLED_FLAG}"
+CF_TUNNEL_PROTOCOL="${CF_PROTO:-auto}"
+CF_TUNNEL_PROTO_MODE="${CF_PROTO_MODE:-auto}"
 EOF
     cat > "$TUNNEL_ENV" << EOF
 TUNNEL_TOKEN=${CF_TOKEN}
@@ -517,7 +521,7 @@ LimitNOFILE=1000000
 WantedBy=multi-user.target
 SERVICE
 
-    write_cloudflared_systemd_unit
+    write_cloudflared_systemd_unit "${CF_PROTO:-auto}"
 
     systemctl daemon-reload
     systemctl enable xray cloudflared
@@ -535,7 +539,7 @@ else
     sleep 0.2
 
     XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup /usr/local/bin/xray run -c /etc/xray/config.json > /var/log/xray.log 2>&1 &
-    ( set -a; . "$TUNNEL_ENV"; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --loglevel warn run ) > /var/log/cloudflared.log 2>&1 &
+    ( set -a; . "$TUNNEL_ENV"; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol "${CF_PROTO:-auto}" --loglevel warn run ) > /var/log/cloudflared.log 2>&1 &
 
     cleanup_autostart_hooks
 
@@ -555,7 +559,9 @@ if [ "$(id -u)" -eq 0 ] && [ ! -f /etc/xray/.stopped ] && [ -f /etc/xray/tunnel.
         XRAY_LOCATION_ASSET=/usr/local/share/xray nohup /usr/local/bin/xray run -c /etc/xray/config.json >/var/log/xray.log 2>&1 &
     fi
     if ! is_alive cloudflared; then
-        ( set -a; . /etc/xray/tunnel.env; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
+        _cf_p=$(grep -E '^CF_TUNNEL_PROTOCOL=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
+        case "$_cf_p" in http2|quic|auto) ;; *) _cf_p="auto" ;; esac
+        ( set -a; . /etc/xray/tunnel.env; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol "$_cf_p" --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
     fi
 fi
 WATCHDOG

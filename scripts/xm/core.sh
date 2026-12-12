@@ -44,6 +44,8 @@ load_tunnel_meta() {
     CF_LOCAL_PORT="8080"
     WARP_ENABLED="1"
     TUNNEL_TOKEN=""
+    CF_TUNNEL_PROTOCOL=""
+    CF_TUNNEL_PROTO_MODE=""
 
     if [ -f "$TUNNEL_CONF" ]; then
         TUNNEL_MODE=$(grep -E '^TUNNEL_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
@@ -51,6 +53,8 @@ load_tunnel_meta() {
         CF_TUNNEL_DOMAIN=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
         CF_LOCAL_PORT=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
         WARP_ENABLED=$(grep -E '^WARP_ENABLED=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
+        CF_TUNNEL_PROTOCOL=$(grep -E '^CF_TUNNEL_PROTOCOL=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" | tr '[:upper:]' '[:lower:]')
+        CF_TUNNEL_PROTO_MODE=$(grep -E '^CF_TUNNEL_PROTO_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" | tr '[:upper:]' '[:lower:]')
         local legacy_token
         legacy_token=$(grep -E '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
         [ -n "$legacy_token" ] && TUNNEL_TOKEN="$legacy_token"
@@ -60,12 +64,48 @@ load_tunnel_meta() {
         env_token=$(grep -E '^TUNNEL_TOKEN=' "$TUNNEL_ENV" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
         [ -n "$env_token" ] && TUNNEL_TOKEN="$env_token"
     fi
+    if [ -z "$CF_TUNNEL_PROTOCOL" ] && [ -f /etc/systemd/system/cloudflared.service ]; then
+        CF_TUNNEL_PROTOCOL=$(sed -nE 's/.*--protocol[=[:space:]]+(http2|quic|auto).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1)
+    fi
+    case "$CF_TUNNEL_PROTOCOL" in
+        http2|quic|auto) ;;
+        *) CF_TUNNEL_PROTOCOL="auto" ;;
+    esac
+    case "$CF_TUNNEL_PROTO_MODE" in
+        manual|auto) ;;
+        *) CF_TUNNEL_PROTO_MODE="auto" ;;
+    esac
     [ -z "$TUNNEL_MODE" ] && TUNNEL_MODE="0"
     if [ -z "$CF_TUNNEL_ENABLED" ]; then
         [ "$TUNNEL_MODE" = "1" ] && CF_TUNNEL_ENABLED="1" || CF_TUNNEL_ENABLED="0"
     fi
     [ -z "$CF_LOCAL_PORT" ] && CF_LOCAL_PORT="8080"
     [ -z "$WARP_ENABLED" ] && WARP_ENABLED="1"
+    return 0
+}
+
+cf_tunnel_proto_label() {
+    local p="${1:-${CF_TUNNEL_PROTOCOL:-auto}}"
+    local m="${2:-${CF_TUNNEL_PROTO_MODE:-auto}}"
+    local m_txt="自动测速优选"
+    [ "$m" = "manual" ] && m_txt="手动指定"
+    case "$p" in
+        http2) echo "H2 (http2 / TCP+BBR | ${m_txt})" ;;
+        quic)  echo "H3 (quic / UDP | ${m_txt})" ;;
+        *)     echo "auto (cloudflared 默认 QUIC 优先)" ;;
+    esac
+}
+
+cf_tunnel_proto_short_badge() {
+    local p="${1:-${CF_TUNNEL_PROTOCOL:-auto}}"
+    local m="${2:-${CF_TUNNEL_PROTO_MODE:-auto}}"
+    local tag="自动"
+    [ "$m" = "manual" ] && tag="手动"
+    case "$p" in
+        http2) echo "H2:${tag}" ;;
+        quic)  echo "H3:${tag}" ;;
+        *)     echo "auto" ;;
+    esac
 }
 
 is_tunnel_active() {
@@ -94,6 +134,7 @@ load_ech_meta() {
     [ "$DIRECT_ECH_DISABLED" = "1" ] || DIRECT_ECH_DISABLED="0"
     [ "$HY2_ECH_DISABLED" = "1" ] || HY2_ECH_DISABLED="0"
     [ -z "$CF_ECH_CONFIG" ] && CF_ECH_CONFIG="$ECH_DEFAULT_CF_CONFIG"
+    return 0
 }
 
 save_ech_meta() {
@@ -297,6 +338,7 @@ show_info() {
         echo -e "  运行模式      : ${CYAN}容器/NAT 穿透模式 (Cloudflare Tunnel 隧道入栈)${PLAIN}"
         echo -e "  Xray 服务状态 : $x_status"
         echo -e "  隧道服务状态  : $cf_status"
+        echo -e "  隧道回源协议  : ${CYAN}$(cf_tunnel_proto_label)${PLAIN}"
         echo -e "  分流出站配置  : $warp_desc"
         echo -e "  隧道绑定域名  : ${CYAN}${domain}${PLAIN}"
         echo -e "  本地监听端口  : ${CYAN}127.0.0.1:${port_local}${PLAIN} (免证书/本地回环)"
@@ -399,6 +441,7 @@ show_info() {
         echo -e "  运行模式      : ${CYAN}标准原生 VPS + CF 隧道双模式${PLAIN}"
         echo -e "  Xray 服务状态 : $x_status"
         echo -e "  隧道服务状态  : $cf_status"
+        echo -e "  隧道回源协议  : ${CYAN}$(cf_tunnel_proto_label)${PLAIN}"
     else
         echo -e "  运行模式      : ${CYAN}标准原生 VPS 模式${PLAIN}"
         echo -e "  Xray 服务状态 : $x_status"
@@ -588,8 +631,10 @@ ensure_tunnel_env_file() {
 
 start_cloudflared_container() {
     ensure_tunnel_env_file
+    local proto="${CF_TUNNEL_PROTOCOL:-auto}"
+    case "$proto" in http2|quic|auto) ;; *) proto="auto" ;; esac
     if [ -f "$TUNNEL_ENV" ]; then
-        ( set -a; . "$TUNNEL_ENV"; exec nohup "$CF_BIN" tunnel --no-autoupdate --edge-ip-version auto --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
+        ( set -a; . "$TUNNEL_ENV"; exec nohup "$CF_BIN" tunnel --no-autoupdate --edge-ip-version auto --protocol "$proto" --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
     fi
 }
 

@@ -127,6 +127,7 @@ elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
         CF_TOKEN="$MIGRATE_CF_TOKEN"
         CF_DOMAIN="$MIGRATE_CF_DOMAIN"
         LOCAL_PORT="${MIGRATE_CF_PORT:-8080}"
+        CF_PROTO_CHOICE="${MIGRATE_CF_PROTO:-auto_bench}"
         log_ok "✅ [参数迁移] 自动启用附加 Cloudflare Tunnel (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
     else
         OPT_CF_TUNNEL=false
@@ -162,6 +163,7 @@ if [ "$OPT_CF_TUNNEL" = "true" ]; then
     done
     log_info ">>> 下载并校验安装 Cloudflare 官方 cloudflared 客户端..."
     install_cloudflared
+    resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
 fi
 
 resolve_install_uuid "$XRAY_CONFIG"
@@ -547,6 +549,8 @@ CF_LOCAL_PORT="${LOCAL_PORT}"
 TUNNEL_MODE="0"
 CF_TUNNEL_ENABLED="1"
 WARP_ENABLED="1"
+CF_TUNNEL_PROTOCOL="${CF_PROTO:-auto}"
+CF_TUNNEL_PROTO_MODE="${CF_PROTO_MODE:-auto}"
 EOF
         cat > "$TUNNEL_ENV" << EOF
 TUNNEL_TOKEN=${CF_TOKEN}
@@ -554,7 +558,7 @@ EOF
     )
     chmod 600 "$TUNNEL_CONF" "$TUNNEL_ENV"
 
-    write_cloudflared_systemd_unit
+    write_cloudflared_systemd_unit "${CF_PROTO:-auto}"
 else
     # 未启用可选隧道时清理残留隧道配置，避免 xm 状态误判
     systemctl stop cloudflared 2>/dev/null || true

@@ -174,9 +174,9 @@ menu() {
         echo -e "--------------------------------------------------"
         echo -e " ${GREEN}7.${PLAIN} 更换/自定义 用户 UUID (uuid)"
         if [ "$TUNNEL_MODE" = "1" ]; then
-            echo -e " ${GREEN}8.${PLAIN} 修改/更新 Cloudflare Tunnel Token (token)"
+            echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 隧道与 H2/H3 协议 (tunnel) ${GREEN}[$(cf_tunnel_proto_short_badge)]${PLAIN}"
         elif [ "$CF_TUNNEL_ENABLED" = "1" ]; then
-            echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${GREEN}[已开启]${PLAIN}"
+            echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${GREEN}[已开启 | $(cf_tunnel_proto_short_badge)]${PLAIN}"
         else
             echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${YELLOW}[未开启]${PLAIN}"
         fi
@@ -229,13 +229,7 @@ menu() {
             5) status_xray ;;
             6) show_log ;;
             7) reset_uuid ;;
-            8)
-                if [ "$TUNNEL_MODE" = "1" ]; then
-                    update_tunnel_token
-                else
-                    manage_native_tunnel
-                fi
-                ;;
+            8) manage_native_tunnel ;;
             9) upgrade_core ;;
             10) manage_geo ;;
             11) test_config ;;
@@ -281,7 +275,7 @@ case "${1:-}" in
     loglevel) set_loglevel "${2:-}" ;;
     uuid) reset_uuid "${2:-}" ;;
     token) update_tunnel_token ;;
-    tunnel) manage_native_tunnel "${2:-}" "${3:-}" ;;
+    tunnel) shift; manage_native_tunnel "$@" ;;
     cert) manage_cert "${2:-}" ;;
     warp) shift; manage_warp "$@" ;;
     update-core) upgrade_core ;;
