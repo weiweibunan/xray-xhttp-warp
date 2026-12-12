@@ -29,6 +29,8 @@ if [ "$_INSTALL_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
                   MIGRATE_HY2_HOP MIGRATE_HY2_ECH_KEYS MIGRATE_HY2_ECH \
                   MIGRATE_CF_DOMAIN MIGRATE_CF_PORT MIGRATE_CF_TOKEN MIGRATE_CF_PROTO MIGRATE_CF_IP_VERSION MIGRATE_CF_CDN \
                   OPT_CF_IP_VERSION OPT_CF_CDN MIGRATE_PATH_XT \
+                  OPT_WARP_MODE OPT_WARP_LICENSE OPT_WARP_ENDPOINT \
+                  MIGRATE_WARP_MODE MIGRATE_WARP_LICENSE WARP_INSTALLED_ENGINE \
                   MIGRATE_WARP_ENDPOINT MIGRATE_WARP_PORT MIGRATE_LOGLEVEL \
                   MIGRATE_ROUTING_B64 MIGRATE_ROUTING_JSON MIGRATE_IP_STACK; do
             if [ "${!_v+set}" = "set" ]; then
@@ -132,7 +134,7 @@ install_cert_only() {
 
 install_warp_only() {
     get_subscript "install_warp.sh"
-    bash "$SUBSCRIPT_PATH"
+    bash "$SUBSCRIPT_PATH" "$@"
     ensure_ctl
 }
 
@@ -163,7 +165,7 @@ install_all() {
     enable_bbr
 
     echo -e "\n${BLUE}==================================================${PLAIN}"
-    echo -e "${GREEN}>>> 步骤二：部署 Cloudflare 官方 WARP SOCKS5 (40000)...${PLAIN}"
+    echo -e "${GREEN}>>> 步骤二：部署 Cloudflare WARP 双栈出口 (自适应官方客户端 / 内置用户态 WireGuard)...${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     install_warp_only
 
@@ -216,7 +218,20 @@ reinstall_existing() {
         fi
         log_info ">>> 检测到当前为【标准原生 VPS 模式】，正在保持现有参数重装..."
         enable_bbr
-        if command -v warp-cli >/dev/null 2>&1 || [ -f /etc/systemd/system/warp-proxy-autoconnect.service ]; then
+        local _cur_has_wg=0
+        if [ -f "$XRAY_CONFIG" ]; then
+            if command -v jq >/dev/null 2>&1; then
+                jq -e '(.outbounds // []) | any(.protocol == "wireguard")' "$XRAY_CONFIG" >/dev/null 2>&1 && _cur_has_wg=1
+            elif grep -q '"wireguard"' "$XRAY_CONFIG" 2>/dev/null; then
+                _cur_has_wg=1
+            fi
+        fi
+        if [ "$_cur_has_wg" -eq 1 ] && [ "${OPT_WARP_MODE:-}" != "client" ]; then
+            export OPT_WARP_MODE="${OPT_WARP_MODE:-wg}"
+            install_warp_only --mode wg || true
+        elif [ "${OPT_WARP_MODE:-}" = "wg" ]; then
+            install_warp_only --mode wg || true
+        elif command -v warp-cli >/dev/null 2>&1 || [ -f /etc/systemd/system/warp-proxy-autoconnect.service ] || [ "${OPT_WARP_MODE:-}" = "client" ]; then
             install_warp_only
         fi
         install_xray_only
@@ -402,7 +417,7 @@ case "${1:-}" in
         ;;
     tunnel|container) shift; parse_install_cli_args "$@"; install_tunnel_only ;;
     reinstall|rebuild) reinstall_existing ;;
-    warp) install_warp_only ;;
+    warp) shift; install_warp_only "$@" ;;
     xray) shift; parse_install_cli_args "$@"; install_xray_only ;;
     cert) install_cert_only "${2:-}" ;;
     bbr) enable_bbr ;;

@@ -241,15 +241,45 @@ xm_detect_host_ip_stack() {
         v6|ipv6|6) echo "0 1"; return 0 ;;
         dual|v4v6|both) echo "1 1"; return 0 ;;
     esac
-    local v4=0 v6=0
-    curl -fsS4 --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 && v4=1
+    local v4=0 v6=0 _u
+    for _u in \
+        "https://1.1.1.1/cdn-cgi/trace" \
+        "https://www.cloudflare.com/cdn-cgi/trace" \
+        "https://cloudflare.com/cdn-cgi/trace" \
+        "https://ipv4.icanhazip.com" \
+        "https://api4.ipify.org" \
+        "https://1.0.0.1/cdn-cgi/trace"; do
+        if curl -fsS4 --connect-timeout 2 --max-time 4 "$_u" >/dev/null 2>&1; then
+            v4=1
+            break
+        fi
+    done
     if xm_has_kernel_ipv6; then
-        curl -fsS6 --connect-timeout 3 --max-time 5 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1 && v6=1
+        for _u in \
+            "https://[2606:4700:4700::1111]/cdn-cgi/trace" \
+            "https://www.cloudflare.com/cdn-cgi/trace" \
+            "https://cloudflare.com/cdn-cgi/trace" \
+            "https://ipv6.icanhazip.com" \
+            "https://api6.ipify.org" \
+            "https://[2606:4700:4700::1001]/cdn-cgi/trace"; do
+            if curl -fsS6 --connect-timeout 2 --max-time 4 "$_u" >/dev/null 2>&1; then
+                v6=1
+                break
+            fi
+        done
     fi
     if [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ]; then
         if command -v ip >/dev/null 2>&1; then
-            ip -4 route show default 2>/dev/null | grep -q . && v4=1
-            xm_has_kernel_ipv6 && ip -6 route show default 2>/dev/null | grep -q . && v6=1
+            if ip -4 route show default 2>/dev/null | grep -q . && ip -4 addr show scope global 2>/dev/null | grep -q 'inet '; then
+                v4=1
+            elif ip -4 route show default 2>/dev/null | grep -q .; then
+                v4=1
+            fi
+            if xm_has_kernel_ipv6 && ip -6 route show default 2>/dev/null | grep -q .; then
+                if ip -6 addr show scope global 2>/dev/null | grep -qiE 'inet6 [23][0-9a-f]{0,3}:' || ! ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 '; then
+                    v6=1
+                fi
+            fi
         fi
         [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
     fi

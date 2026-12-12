@@ -1,24 +1,1083 @@
 #!/bin/bash
-# xm 模块: Cloudflare WARP 客户端 (warp-cli) 与容器内置 WireGuard 管理
+# xm 模块: Cloudflare WARP 双引擎管理 (Xray 内置用户态 WireGuard + 官方 warp-cli SOCKS5)
+
+: "${RED:=\033[31m}"
+: "${GREEN:=\033[32m}"
+: "${YELLOW:=\033[33m}"
+: "${BLUE:=\033[34m}"
+: "${CYAN:=\033[36m}"
+: "${PLAIN:=\033[0m}"
+: "${XRAY_BIN:=/usr/local/bin/xray}"
+: "${XRAY_ASSET_DIR:=/usr/local/share/xray}"
+: "${CONFIG:=/etc/xray/config.json}"
+: "${TUNNEL_CONF:=/etc/xray/tunnel.conf}"
+: "${WARP_CACHE_FILE:=/etc/xray/warp-tunnel.json}"
+: "${WARP_API_BASE:=https://api.cloudflareclient.com/v0a2158}"
+: "${_CALLER_NAME:=xm}"
+
+if ! declare -F read_tty >/dev/null 2>&1; then
+    read_tty() {
+        if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
+            read "$@" </dev/tty
+        else
+            read "$@"
+        fi
+    }
+fi
+
+if ! declare -F is_systemd >/dev/null 2>&1; then
+    is_systemd() {
+        [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
+    }
+fi
+
+_warp_args_want_help() {
+    local _prev="" _a
+    for _a in "$@"; do
+        case "$_prev" in
+            --license|--key|--endpoint|-e)
+                _prev=""
+                continue
+                ;;
+        esac
+        case "$_a" in
+            help|-h|--help) return 0 ;;
+        esac
+        _prev="$_a"
+    done
+    return 1
+}
 
 warp_print_help() {
-    echo "=================================================="
-    echo "       Cloudflare WARP 管理 (已集成至 xm warp)    "
-    echo "=================================================="
-    echo "xm warp               打开交互式 WARP 管理菜单"
-    echo "xm warp status        查看当前连接状态 (兼容 warp status)"
-    echo "xm warp test [端口]   测试 IPv4 & IPv6 出口 (兼容 warp test)"
-    echo "xm warp info          查看注册信息与设备 ID"
-    echo "xm warp start         启动连接 (connect)"
-    echo "xm warp stop          断开连接 (disconnect)"
-    echo "xm warp restart       重启连接"
-    echo "xm warp port 40000    修改 SOCKS5 端口并同步 Xray 配置"
-    echo "xm warp register      注册 WARP 客户端"
-    echo "xm warp unregister    注销当前注册设备"
-    echo "xm warp autostart on|off  开关开机自动连接服务"
-    echo "xm warp logs [行数]   查看 warp-svc 后台日志"
-    echo "xm warp update        无 GUI 精简升级官方 cloudflare-warp"
-    echo "=================================================="
+    cat << 'EOF'
+====================================================================
+      Cloudflare WARP 双引擎分流管理中心 (xm warp / xm 15 / warp)
+====================================================================
+用法:
+  xm warp                                  打开交互式双引擎 WARP 管理中心
+  xm warp status                           查看当前引擎状态、隧道地址、Endpoint 与分流规则
+  xm warp info                             查看 WARP 设备注册 ID、账户类型 (Free/WARP+) 与凭据摘要
+  xm warp mode [wg|client|status] [选项]   在内置 WireGuard 与官方 warp-cli 客户端之间无损切换
+      wg                                   切换至 Xray 内置用户态 WireGuard (免 warp-svc 省 ~100MB 内存，全发行版通用)
+      client                               切换至官方 warp-cli 本地 SOCKS5 代理模式 (127.0.0.1:40000)
+      --endpoint <HOST:PORT>               切换至 wg 模式时指定自定义 Endpoint
+      --license <KEY>                      切换模式时同步绑定 WARP+ 许可证密钥
+      --port <1-65535>                     切换至 client 模式时指定本地 SOCKS5 端口 (默认 40000)
+      --keep-svc                           切换至 wg 模式时不自动停止后台 warp-svc 服务
+      --yes | -y                           免交互直接执行切换
+  xm warp license <KEY>                    绑定 WARP+ 许可证密钥并热更新凭据 (wg 与 client 双模式均支持)
+  xm warp endpoint [auto|<HOST:PORT>] [--apply]
+                                           切换或自动并发优选最低延迟 WARP Endpoint (绕过 UDP 2408 封锁)
+  xm warp test [--ai] [端口]               真机实测双栈 WARP 连通性 (加 --ai 并发探测 ChatGPT/Claude/Gemini/Netflix/YouTube)
+  xm warp register                         重新向 Cloudflare 注册刷新干净 WARP 设备与出口 IP
+  xm warp unregister [--yes]               注销当前 WARP 设备凭据
+  xm warp start / stop / restart           启动 / 停止 / 重启或重载当前 WARP 引擎连接
+  xm warp port <1-65535>                   修改 client 模式 SOCKS5 端口并同步 Xray 配置
+  xm warp autostart <on|off>               开关 client 模式开机自动连接服务
+  xm warp logs [行数|-f]                   查看 warp-svc 服务日志
+  xm warp update                           无 GUI 精简升级官方 cloudflare-warp 客户端包
+  xm warp --help | -h | help               显示本帮助信息
+====================================================================
+EOF
+}
+
+warp_wg_print_help() {
+    warp_print_help
+}
+
+_warp_json_escape() {
+    local s="${1:-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+_warp_mask_secret() {
+    local s="${1:-}" len=0
+    len="${#s}"
+    if [ "$len" -eq 0 ]; then
+        printf '未绑定'
+    elif [ "$len" -le 8 ]; then
+        printf '%s****' "${s:0:2}"
+    else
+        printf '%s****%s' "${s:0:4}" "${s: -4}"
+    fi
+}
+
+is_valid_warp_wg_key() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+}
+
+is_using_builtin_warp_wg() {
+    if [ -f "$CONFIG" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            if jq -e '([.outbounds[]? | select(.protocol=="wireguard")] | length > 0) and ([.outbounds[]? | select(.tag=="socks-warp")] | length == 0)' "$CONFIG" >/dev/null 2>&1; then
+                return 0
+            fi
+            if [ "${TUNNEL_MODE:-0}" = "1" ] && ! jq -e '.outbounds[]? | select(.tag=="socks-warp")' "$CONFIG" >/dev/null 2>&1; then
+                return 0
+            fi
+        else
+            if grep -qE '"protocol"[[:space:]]*:[[:space:]]*"wireguard"' "$CONFIG" 2>/dev/null && \
+               ! grep -qE '"tag"[[:space:]]*:[[:space:]]*"socks-warp"' "$CONFIG" 2>/dev/null; then
+                return 0
+            fi
+            if [ "${TUNNEL_MODE:-0}" = "1" ] && ! grep -qE '"tag"[[:space:]]*:[[:space:]]*"socks-warp"' "$CONFIG" 2>/dev/null; then
+                return 0
+            fi
+        fi
+    elif [ "${TUNNEL_MODE:-0}" = "1" ]; then
+        return 0
+    fi
+    return 1
+}
+
+warp_has_client_outbound() {
+    [ -f "$CONFIG" ] || return 1
+    if command -v jq >/dev/null 2>&1; then
+        jq -e '.outbounds[]? | select(.tag=="socks-warp")' "$CONFIG" >/dev/null 2>&1
+    else
+        grep -qE '"tag"[[:space:]]*:[[:space:]]*"socks-warp"' "$CONFIG" 2>/dev/null
+    fi
+}
+
+warp_detect_engine_mode() {
+    if is_using_builtin_warp_wg; then
+        echo "wg"
+    elif warp_has_client_outbound; then
+        echo "client"
+    elif [ ! -f "$CONFIG" ] && command -v warp-cli >/dev/null 2>&1; then
+        echo "client"
+    elif [ -f "$WARP_CACHE_FILE" ] && ! command -v warp-cli >/dev/null 2>&1; then
+        echo "wg"
+    else
+        echo "none"
+    fi
+}
+
+_warp_detect_host_stack() {
+    local hint="${1:-${XM_FORCE_HOST_STACK:-auto}}"
+    case "$hint" in
+        "1 0"|v4|ipv4|4) echo "1 0"; return 0 ;;
+        "0 1"|v6|ipv6|6) echo "0 1"; return 0 ;;
+        "1 1"|dual|v4v6|both) echo "1 1"; return 0 ;;
+    esac
+    if declare -F xm_detect_host_ip_stack >/dev/null 2>&1; then
+        xm_detect_host_ip_stack "auto"
+        return 0
+    fi
+    if declare -F detect_host_ip_stack >/dev/null 2>&1; then
+        detect_host_ip_stack
+        return 0
+    fi
+    local v4=0 v6=0
+    if curl -fsS4 --connect-timeout 3 --max-time 4 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 || \
+       curl -fsS4 --connect-timeout 3 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1 || \
+       curl -fsS4 --connect-timeout 3 --max-time 4 https://api4.ipify.org >/dev/null 2>&1; then
+        v4=1
+    fi
+    if [ -f /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" != "1" ]; then
+        if curl -fsS6 --connect-timeout 3 --max-time 4 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1 || \
+           curl -fsS6 --connect-timeout 3 --max-time 4 https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1 || \
+           curl -fsS6 --connect-timeout 3 --max-time 4 https://ipv6.icanhazip.com >/dev/null 2>&1; then
+            v6=1
+        fi
+    fi
+    if [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && command -v ip >/dev/null 2>&1; then
+        ip -4 route show default 2>/dev/null | grep -q . && v4=1
+        [ -f /proc/net/if_inet6 ] && ip -6 route show default 2>/dev/null | grep -q . && v6=1
+    fi
+    [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
+    echo "${v4} ${v6}"
+}
+
+warp_wg_decode_reserved() {
+    local b64="${1:-}"
+    [ -n "$b64" ] || return 0
+    local bytes
+    bytes=$(printf '%s' "$b64" | base64 -d 2>/dev/null | od -An -tu1 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' || true)
+    # shellcheck disable=SC2086
+    set -- $bytes
+    if [ "$#" -eq 3 ]; then
+        echo "[${1}, ${2}, ${3}]"
+    fi
+}
+
+_warp_normalize_ep_v4() {
+    local ep="${1:-}"
+    ep=$(printf '%s' "$ep" | tr -d ' \t\r\n"')
+    if [ -z "$ep" ]; then
+        echo "162.159.192.1:2408"
+        return 0
+    fi
+    ep="${ep%:0}"
+    [[ "$ep" == *:* ]] || ep="${ep}:2408"
+    echo "$ep"
+}
+
+_warp_normalize_ep_v6() {
+    local ep="${1:-}"
+    ep=$(printf '%s' "$ep" | tr -d ' \t\r\n"')
+    if [ -z "$ep" ]; then
+        echo "[2606:4700:d0::a29f:c001]:2408"
+        return 0
+    fi
+    ep="${ep%:0}"
+    if [[ "$ep" != \[* ]]; then
+        # Check if trailing :port exists on unbracketed IPv6 or bare IPv6
+        if [[ "$ep" =~ ^([0-9a-fA-F:]+):([0-9]{2,5})$ ]] && [[ "${BASH_REMATCH[1]}" == *:*:* ]]; then
+            # Wait: 2606:4700:d0::a29f:c001 ends with c001 (hex, not pure digits) whereas :2408 is decimal port,
+            # safest rule for Cloudflare API v6 endpoint (which returns "[2606:...]:0" or "2606:4700:d0::a29f:c001"):
+            ep="[${ep}]"
+        else
+            ep="[${ep}]"
+        fi
+    fi
+    [[ "$ep" == *]:* ]] || ep="${ep}:2408"
+    ep="${ep%:0}"
+    [[ "$ep" == *]:* ]] || ep="${ep}:2408"
+    echo "$ep"
+}
+
+warp_select_stack_endpoint() {
+    local ep4 ep6 cur_ep="${3:-}" host_v4=1 host_v6=0
+    ep4=$(_warp_normalize_ep_v4 "${1:-}")
+    ep6=$(_warp_normalize_ep_v6 "${2:-}")
+    read -r host_v4 host_v6 <<< "$(_warp_detect_host_stack)"
+
+    if [ -n "$cur_ep" ] && warp_wg_validate_endpoint "$cur_ep" >/dev/null 2>&1; then
+        local cur_is_v6=0 cur_is_v4=0 cur_port="${cur_ep##*:}"
+        [[ "$cur_ep" == \[* ]] && cur_is_v6=1
+        [[ "$cur_ep" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]] && cur_is_v4=1
+        [[ "$cur_port" =~ ^[0-9]+$ ]] || cur_port="2408"
+        if [ "$cur_is_v6" -eq 1 ] && [ "$host_v6" -eq 0 ] && [ "$host_v4" -eq 1 ]; then
+            echo "${ep4%:*}:${cur_port}"
+            return 0
+        elif [ "$cur_is_v4" -eq 1 ] && [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+            echo "${ep6%:*}:${cur_port}"
+            return 0
+        fi
+        echo "$cur_ep"
+        return 0
+    fi
+
+    if [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+        echo "$ep6"
+    else
+        echo "$ep4"
+    fi
+}
+
+_warp_reset_mem_state() {
+    _WARP_PRIV_KEY=""
+    _WARP_PUB_KEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    _WARP_V4="172.16.0.2"
+    _WARP_V6=""
+    _WARP_RESERVED=""
+    _WARP_CLIENT_ID=""
+    _WARP_ENDPOINT=""
+    _WARP_EP_V4="162.159.192.1:2408"
+    _WARP_EP_V6="[2606:4700:d0::a29f:c001]:2408"
+    _WARP_DEVICE_ID=""
+    _WARP_ACCESS_TOKEN=""
+    _WARP_LICENSE_KEY=""
+    _WARP_ACCOUNT_TYPE="free"
+}
+
+_warp_extract_config_wg_meta() {
+    [ -f "$CONFIG" ] || return 1
+    local raw=""
+    if command -v jq >/dev/null 2>&1; then
+        raw=$(jq -r '
+            ([.outbounds[]? | select(.protocol=="wireguard")][0]) as $w
+            | if $w == null then empty else
+                "1",
+                ($w.settings.secretKey // ""),
+                ($w.settings.peers[0].publicKey // ""),
+                (([($w.settings.address // [])[] | select(contains("."))][0] // "") | sub("/[0-9]+$"; "")),
+                (([($w.settings.address // [])[] | select(contains(":"))][0] // "") | sub("/[0-9]+$"; "")),
+                (if ($w.settings.reserved | type) == "array" and ($w.settings.reserved | length) == 3 then ($w.settings.reserved | @json) else "" end),
+                ($w.settings.peers[0].endpoint // "")
+              end
+        ' "$CONFIG" 2>/dev/null || true)
+    else
+        raw=$(awk '
+            function json_str(src, key,    pat, s, i, ch, out) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+                if (!match(src, pat)) return ""
+                s = substr(src, RSTART + RLENGTH)
+                out = ""
+                for (i = 1; i <= length(s); i++) {
+                    ch = substr(s, i, 1)
+                    if (ch == "\\") { i++; out = out substr(s, i, 1) }
+                    else if (ch == "\"") break
+                    else out = out ch
+                }
+                return out
+            }
+            { full = full $0 "\n" }
+            END {
+                in_str = 0; esc = 0; depth = 0; blk = ""; found = ""
+                for (i = 1; i <= length(full); i++) {
+                    c = substr(full, i, 1)
+                    if (in_str) {
+                        if (depth >= 2) blk = blk c
+                        if (esc) esc = 0
+                        else if (c == "\\") esc = 1
+                        else if (c == "\"") in_str = 0
+                        continue
+                    }
+                    if (c == "\"") { in_str = 1; if (depth >= 2) blk = blk c }
+                    else if (c == "{") { depth++; if (depth == 2) blk = "{"; else if (depth > 2) blk = blk c }
+                    else if (c == "}") {
+                        if (depth >= 2) blk = blk c
+                        if (depth == 2) {
+                            if (blk ~ /"protocol"[[:space:]]*:[[:space:]]*"wireguard"/) { found = blk; break }
+                            blk = ""
+                        }
+                        if (depth > 0) depth--
+                    } else if (depth >= 2) blk = blk c
+                }
+                if (found == "") exit 0
+                v4 = ""; v6 = ""; res = ""
+                if (match(found, /"address"[[:space:]]*:[[:space:]]*\[[^\]]*\]/)) {
+                    ab = substr(found, RSTART, RLENGTH)
+                    if (match(ab, /"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?"/)) {
+                        v4 = substr(ab, RSTART + 1, RLENGTH - 2)
+                        sub(/\/[0-9]+$/, "", v4)
+                    }
+                    if (match(ab, /"[0-9a-fA-F:]*:[0-9a-fA-F:]+(\/[0-9]+)?"/)) {
+                        v6 = substr(ab, RSTART + 1, RLENGTH - 2)
+                        sub(/\/[0-9]+$/, "", v6)
+                    }
+                }
+                if (match(found, /"reserved"[[:space:]]*:[[:space:]]*\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]/)) {
+                    res = substr(found, RSTART, RLENGTH)
+                    sub(/^"reserved"[[:space:]]*:[[:space:]]*/, "", res)
+                    gsub(/[[:space:]]+/, " ", res)
+                }
+                print "1"
+                print json_str(found, "secretKey")
+                print json_str(found, "publicKey")
+                print v4
+                print v6
+                print res
+                print json_str(found, "endpoint")
+            }
+        ' "$CONFIG" 2>/dev/null || true)
+    fi
+    [ -n "$raw" ] || return 1
+    local _f="" _sk="" _pk="" _v4="" _v6="" _res="" _ep=""
+    {
+        IFS= read -r _f
+        IFS= read -r _sk
+        IFS= read -r _pk
+        IFS= read -r _v4
+        IFS= read -r _v6
+        IFS= read -r _res
+        IFS= read -r _ep
+    } <<< "$raw"
+    [ "$_f" = "1" ] || return 1
+    [ -n "$_sk" ] && _WARP_PRIV_KEY="$_sk"
+    [ -n "$_pk" ] && _WARP_PUB_KEY="$_pk"
+    [ -n "$_v4" ] && _WARP_V4="$_v4"
+    [ -n "$_v6" ] && _WARP_V6="$_v6"
+    [ -n "$_res" ] && _WARP_RESERVED="$_res"
+    [ -n "$_ep" ] && _WARP_ENDPOINT="$_ep"
+    return 0
+}
+
+warp_load_cache_json() {
+    _warp_reset_mem_state
+    local loaded_file=0
+    if [ -f "$WARP_CACHE_FILE" ]; then
+        local raw=""
+        if command -v jq >/dev/null 2>&1; then
+            raw=$(jq -r '
+                "1",
+                (.private_key // .secret_key // ""),
+                (.public_key // ""),
+                ((.v4 // "") | sub("/[0-9]+$"; "")),
+                ((.v6 // "") | sub("/[0-9]+$"; "")),
+                (if (.reserved | type) == "array" and (.reserved | length) == 3 then (.reserved | @json) else "" end),
+                (.client_id // ""),
+                (.endpoint // ""),
+                (.endpoint_v4 // ""),
+                (.endpoint_v6 // ""),
+                (.device_id // .id // ""),
+                (.access_token // .token // ""),
+                (.license_key // .license // ""),
+                (.account_type // "")
+            ' "$WARP_CACHE_FILE" 2>/dev/null || true)
+        else
+            raw=$(awk '
+                function json_str(src, key,    pat, s, i, ch, out) {
+                    pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+                    if (!match(src, pat)) return ""
+                    s = substr(src, RSTART + RLENGTH)
+                    out = ""
+                    for (i = 1; i <= length(s); i++) {
+                        ch = substr(s, i, 1)
+                        if (ch == "\\") { i++; out = out substr(s, i, 1) }
+                        else if (ch == "\"") break
+                        else out = out ch
+                    }
+                    return out
+                }
+                { full = full $0 "\n" }
+                END {
+                    if (full == "") exit 0
+                    pk = json_str(full, "private_key")
+                    if (pk == "") pk = json_str(full, "secret_key")
+                    v4 = json_str(full, "v4"); sub(/\/[0-9]+$/, "", v4)
+                    v6 = json_str(full, "v6"); sub(/\/[0-9]+$/, "", v6)
+                    res = ""
+                    if (match(full, /"reserved"[[:space:]]*:[[:space:]]*\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]/)) {
+                        res = substr(full, RSTART, RLENGTH)
+                        sub(/^"reserved"[[:space:]]*:[[:space:]]*/, "", res)
+                    }
+                    did = json_str(full, "device_id"); if (did == "") did = json_str(full, "id")
+                    tok = json_str(full, "access_token"); if (tok == "") tok = json_str(full, "token")
+                    lic = json_str(full, "license_key"); if (lic == "") lic = json_str(full, "license")
+                    print "1"
+                    print pk
+                    print json_str(full, "public_key")
+                    print v4
+                    print v6
+                    print res
+                    print json_str(full, "client_id")
+                    print json_str(full, "endpoint")
+                    print json_str(full, "endpoint_v4")
+                    print json_str(full, "endpoint_v6")
+                    print did
+                    print tok
+                    print lic
+                    print json_str(full, "account_type")
+                }
+            ' "$WARP_CACHE_FILE" 2>/dev/null || true)
+        fi
+        if [ -n "$raw" ]; then
+            local _f="" _sk="" _pk="" _v4="" _v6="" _res="" _cid="" _ep="" _ep4="" _ep6="" _did="" _tok="" _lic="" _atype=""
+            {
+                IFS= read -r _f
+                IFS= read -r _sk
+                IFS= read -r _pk
+                IFS= read -r _v4
+                IFS= read -r _v6
+                IFS= read -r _res
+                IFS= read -r _cid
+                IFS= read -r _ep
+                IFS= read -r _ep4
+                IFS= read -r _ep6
+                IFS= read -r _did
+                IFS= read -r _tok
+                IFS= read -r _lic
+                IFS= read -r _atype
+            } <<< "$raw"
+            if [ "$_f" = "1" ]; then
+                loaded_file=1
+                [ -n "$_sk" ] && _WARP_PRIV_KEY="$_sk"
+                [ -n "$_pk" ] && _WARP_PUB_KEY="$_pk"
+                [ -n "$_v4" ] && _WARP_V4="$_v4"
+                [ -n "$_v6" ] && _WARP_V6="$_v6"
+                [ -n "$_res" ] && _WARP_RESERVED="$_res"
+                [ -n "$_cid" ] && _WARP_CLIENT_ID="$_cid"
+                [ -n "$_ep" ] && _WARP_ENDPOINT="$_ep"
+                [ -n "$_ep4" ] && _WARP_EP_V4=$(_warp_normalize_ep_v4 "$_ep4")
+                [ -n "$_ep6" ] && _WARP_EP_V6=$(_warp_normalize_ep_v6 "$_ep6")
+                [ -n "$_did" ] && _WARP_DEVICE_ID="$_did"
+                [ -n "$_tok" ] && _WARP_ACCESS_TOKEN="$_tok"
+                [ -n "$_lic" ] && _WARP_LICENSE_KEY="$_lic"
+                if [ -n "$_atype" ]; then
+                    case "$(printf '%s' "$_atype" | tr '[:upper:]' '[:lower:]')" in
+                        plus|unlimited|team|warp+|warp_plus) _WARP_ACCOUNT_TYPE="plus" ;;
+                        *) _WARP_ACCOUNT_TYPE="free" ;;
+                    esac
+                elif [ -n "$_lic" ]; then
+                    _WARP_ACCOUNT_TYPE="plus"
+                fi
+            fi
+        fi
+    fi
+
+    if [ -z "$_WARP_RESERVED" ] && [ -n "$_WARP_CLIENT_ID" ]; then
+        _WARP_RESERVED=$(warp_wg_decode_reserved "$_WARP_CLIENT_ID")
+    fi
+
+    if ! is_valid_warp_wg_key "$_WARP_PRIV_KEY" || [[ "$_WARP_V6" != *:* ]]; then
+        _warp_extract_config_wg_meta || true
+    fi
+
+    if [ -z "$_WARP_ENDPOINT" ]; then
+        _WARP_ENDPOINT=$(warp_select_stack_endpoint "$_WARP_EP_V4" "$_WARP_EP_V6" "")
+    fi
+
+    [ "$loaded_file" -eq 1 ] || is_valid_warp_wg_key "$_WARP_PRIV_KEY" || return 1
+    is_valid_warp_wg_key "$_WARP_PRIV_KEY" && is_valid_warp_wg_key "$_WARP_PUB_KEY" && [[ "$_WARP_V6" == *:* ]]
+}
+
+warp_save_cache_json() {
+    mkdir -p "$(dirname "$WARP_CACHE_FILE")"
+    local res_lit="null"
+    if [[ "${_WARP_RESERVED:-}" =~ ^\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]$ ]]; then
+        res_lit="$_WARP_RESERVED"
+    elif [ -n "${_WARP_CLIENT_ID:-}" ]; then
+        local _dec
+        _dec=$(warp_wg_decode_reserved "$_WARP_CLIENT_ID")
+        [ -n "$_dec" ] && res_lit="$_dec"
+    fi
+    [ -z "${_WARP_V4:-}" ] && _WARP_V4="172.16.0.2"
+    [ -z "${_WARP_PUB_KEY:-}" ] && _WARP_PUB_KEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    _WARP_EP_V4=$(_warp_normalize_ep_v4 "${_WARP_EP_V4:-}")
+    _WARP_EP_V6=$(_warp_normalize_ep_v6 "${_WARP_EP_V6:-}")
+    if [ -z "${_WARP_ENDPOINT:-}" ]; then
+        _WARP_ENDPOINT=$(warp_select_stack_endpoint "$_WARP_EP_V4" "$_WARP_EP_V6" "")
+    fi
+    case "${_WARP_ACCOUNT_TYPE:-free}" in
+        plus|unlimited|team) _WARP_ACCOUNT_TYPE="plus" ;;
+        *) [ -n "${_WARP_LICENSE_KEY:-}" ] && _WARP_ACCOUNT_TYPE="plus" || _WARP_ACCOUNT_TYPE="free" ;;
+    esac
+
+    local tmp_f
+    tmp_f=$(umask 077 && mktemp "${WARP_CACHE_FILE}.XXXXXX")
+    if command -v jq >/dev/null 2>&1; then
+        jq -n \
+            --arg pk "$_WARP_PRIV_KEY" \
+            --arg srv_pk "$_WARP_PUB_KEY" \
+            --arg v4 "$_WARP_V4" \
+            --arg v6 "$_WARP_V6" \
+            --argjson res "$res_lit" \
+            --arg cid "${_WARP_CLIENT_ID:-}" \
+            --arg ep "$_WARP_ENDPOINT" \
+            --arg ep4 "$_WARP_EP_V4" \
+            --arg ep6 "$_WARP_EP_V6" \
+            --arg did "${_WARP_DEVICE_ID:-}" \
+            --arg tok "${_WARP_ACCESS_TOKEN:-}" \
+            --arg lic "${_WARP_LICENSE_KEY:-}" \
+            --arg atype "$_WARP_ACCOUNT_TYPE" \
+            '{
+                private_key: $pk,
+                secret_key: $pk,
+                public_key: $srv_pk,
+                v4: $v4,
+                v6: $v6,
+                reserved: $res,
+                client_id: $cid,
+                endpoint: $ep,
+                endpoint_v4: $ep4,
+                endpoint_v6: $ep6,
+                device_id: $did,
+                access_token: $tok,
+                license_key: $lic,
+                account_type: $atype
+            }' > "$tmp_f"
+    else
+        cat > "$tmp_f" << EOF
+{
+  "private_key": "$(_warp_json_escape "$_WARP_PRIV_KEY")",
+  "secret_key": "$(_warp_json_escape "$_WARP_PRIV_KEY")",
+  "public_key": "$(_warp_json_escape "$_WARP_PUB_KEY")",
+  "v4": "$(_warp_json_escape "$_WARP_V4")",
+  "v6": "$(_warp_json_escape "$_WARP_V6")",
+  "reserved": ${res_lit},
+  "client_id": "$(_warp_json_escape "${_WARP_CLIENT_ID:-}")",
+  "endpoint": "$(_warp_json_escape "$_WARP_ENDPOINT")",
+  "endpoint_v4": "$(_warp_json_escape "$_WARP_EP_V4")",
+  "endpoint_v6": "$(_warp_json_escape "$_WARP_EP_V6")",
+  "device_id": "$(_warp_json_escape "${_WARP_DEVICE_ID:-}")",
+  "access_token": "$(_warp_json_escape "${_WARP_ACCESS_TOKEN:-}")",
+  "license_key": "$(_warp_json_escape "${_WARP_LICENSE_KEY:-}")",
+  "account_type": "$(_warp_json_escape "$_WARP_ACCOUNT_TYPE")"
+}
+EOF
+    fi
+    chmod 600 "$tmp_f" 2>/dev/null || true
+    mv -f "$tmp_f" "$WARP_CACHE_FILE"
+    chmod 600 "$WARP_CACHE_FILE" 2>/dev/null || true
+}
+
+_warp_parse_cf_api_response() {
+    local resp="${1:-}"
+    [ -n "$resp" ] || return 1
+    _CF_API_ERR=""
+    _CF_API_ID=""
+    _CF_API_TOKEN=""
+    _CF_API_V4=""
+    _CF_API_V6=""
+    _CF_API_PUB=""
+    _CF_API_EP4=""
+    _CF_API_EP6=""
+    _CF_API_CID=""
+    _CF_API_ATYPE=""
+    _CF_API_LIC=""
+
+    local parsed=""
+    if command -v jq >/dev/null 2>&1; then
+        parsed=$(printf '%s' "$resp" | jq -r '
+            (if (.success == false) or ((.errors // []) | length > 0) then ((.errors[0].message // "API error") | tostring) else "" end),
+            ((.result // .) as $r | ($r.id // "")),
+            ((.result // .) as $r | ($r.token // "")),
+            ((.result // .) as $r | ($r.config.interface.addresses.v4 // "")),
+            ((.result // .) as $r | ($r.config.interface.addresses.v6 // "")),
+            ((.result // .) as $r | ($r.config.peers[0].public_key // "")),
+            ((.result // .) as $r | ($r.config.peers[0].endpoint.v4 // "")),
+            ((.result // .) as $r | ($r.config.peers[0].endpoint.v6 // "")),
+            ((.result // .) as $r | ($r.config.client_id // "")),
+            ((.result // .) as $r | (if ($r.account.warp_plus == true) or ($r.warp_plus == true) or (($r.account.account_type // $r.account_type // "") | ascii_downcase | test("plus|unlimited|team")) then "plus" elif (($r.account.account_type // $r.account_type // "") != "") then "free" else "" end)),
+            ((.result // .) as $r | ($r.account.license // $r.license // ""))
+        ' 2>/dev/null || true)
+    else
+        parsed=$(printf '%s' "$resp" | awk '
+            function json_str_first(src, key,    pat, s, i, ch, out) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+                if (!match(src, pat)) return ""
+                s = substr(src, RSTART + RLENGTH)
+                out = ""
+                for (i = 1; i <= length(s); i++) {
+                    ch = substr(s, i, 1)
+                    if (ch == "\\") { i++; out = out substr(s, i, 1) }
+                    else if (ch == "\"") break
+                    else out = out ch
+                }
+                return out
+            }
+            { full = full $0 "\n" }
+            END {
+                err = ""
+                if (full ~ /"success"[[:space:]]*:[[:space:]]*false/ || full ~ /"errors"[[:space:]]*:[[:space:]]*\[[[:space:]]*\{/) {
+                    err = json_str_first(full, "message")
+                    if (err == "") err = "Cloudflare API rejected request"
+                }
+                # Top-level id vs account.id: top-level "id" or first "id" before "account" if possible,
+                # or match root id:
+                did = ""
+                if (match(full, /"account"[[:space:]]*:[[:space:]]*\{[^\}]*\}/)) {
+                    acc_blk = substr(full, RSTART, RLENGTH)
+                    no_acc = substr(full, 1, RSTART - 1) substr(full, RSTART + RLENGTH)
+                    did = json_str_first(no_acc, "id")
+                    if (did == "") did = json_str_first(full, "id")
+                } else {
+                    acc_blk = full
+                    did = json_str_first(full, "id")
+                }
+                tok = json_str_first(full, "token")
+                v4 = ""; v6 = ""; ep4 = ""; ep6 = ""
+                if (match(full, /"addresses"[[:space:]]*:[[:space:]]*\{[^\}]*\}/)) {
+                    ab = substr(full, RSTART, RLENGTH)
+                    v4 = json_str_first(ab, "v4")
+                    v6 = json_str_first(ab, "v6")
+                }
+                if (match(full, /"endpoint"[[:space:]]*:[[:space:]]*\{[^\}]*\}/)) {
+                    eb = substr(full, RSTART, RLENGTH)
+                    ep4 = json_str_first(eb, "v4")
+                    ep6 = json_str_first(eb, "v6")
+                }
+                pub = json_str_first(full, "public_key")
+                cid = json_str_first(full, "client_id")
+                lic = json_str_first(acc_blk, "license")
+                if (lic == "") lic = json_str_first(full, "license")
+                at_raw = tolower(json_str_first(acc_blk, "account_type"))
+                if (at_raw == "") at_raw = tolower(json_str_first(full, "account_type"))
+                atype = ""
+                if (full ~ /"warp_plus"[[:space:]]*:[[:space:]]*true/ || at_raw ~ /plus|unlimited|team/) atype = "plus"
+                else if (at_raw != "") atype = "free"
+
+                print err
+                print did
+                print tok
+                print v4
+                print v6
+                print pub
+                print ep4
+                print ep6
+                print cid
+                print atype
+                print lic
+            }
+        ' 2>/dev/null || true)
+    fi
+    [ -n "$parsed" ] || return 1
+    {
+        IFS= read -r _CF_API_ERR
+        IFS= read -r _CF_API_ID
+        IFS= read -r _CF_API_TOKEN
+        IFS= read -r _CF_API_V4
+        IFS= read -r _CF_API_V6
+        IFS= read -r _CF_API_PUB
+        IFS= read -r _CF_API_EP4
+        IFS= read -r _CF_API_EP6
+        IFS= read -r _CF_API_CID
+        IFS= read -r _CF_API_ATYPE
+        IFS= read -r _CF_API_LIC
+    } <<< "$parsed"
+    [ -z "$_CF_API_ERR" ]
+}
+
+_warp_generate_wg_keypair() {
+    _WG_GEN_PRIV=""
+    _WG_GEN_PUB=""
+    if [ -x "$XRAY_BIN" ] || command -v "$XRAY_BIN" >/dev/null 2>&1; then
+        local wg_out
+        wg_out=$("$XRAY_BIN" wg 2>/dev/null || true)
+        _WG_GEN_PRIV=$(printf '%s\n' "$wg_out" | awk '/^(Private|PrivateKey)/{print $NF}' | head -n1 | tr -d '\r\n')
+        _WG_GEN_PUB=$(printf '%s\n' "$wg_out" | awk '/^(Public|Password)/{print $NF}' | head -n1 | tr -d '\r\n')
+    fi
+    if { [ -z "$_WG_GEN_PRIV" ] || [ -z "$_WG_GEN_PUB" ]; } && command -v wg >/dev/null 2>&1; then
+        _WG_GEN_PRIV=$(wg genkey 2>/dev/null | tr -d '\r\n' || true)
+        [ -n "$_WG_GEN_PRIV" ] && _WG_GEN_PUB=$(printf '%s' "$_WG_GEN_PRIV" | wg pubkey 2>/dev/null | tr -d '\r\n' || true)
+    fi
+    is_valid_warp_wg_key "$_WG_GEN_PRIV" && is_valid_warp_wg_key "$_WG_GEN_PUB"
+}
+
+_warp_wg_api_register_only() {
+    local keep_ep="${1:-}"
+    if ! _warp_generate_wg_keypair; then
+        echo -e "${RED}❌ 调用 'xray wg' 生成 Curve25519 密钥对失败（请确认 $XRAY_BIN 可执行）！${PLAIN}"
+        return 1
+    fi
+
+    local install_id tos payload resp
+    install_id=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 22)
+    tos=$(date -u +%Y-%m-%dT%H:%M:%S.000+00:00)
+    payload="{\"key\":\"$(_warp_json_escape "$_WG_GEN_PUB")\",\"install_id\":\"${install_id}\",\"fcm_token\":\"${install_id}:APA91b${install_id}\",\"warp_enabled\":true,\"tos\":\"${tos}\",\"type\":\"Android\",\"locale\":\"en_US\"}"
+
+    resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
+        -X POST "${WARP_API_BASE}/reg" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "User-Agent: okhttp/3.12.1" \
+        --data "$payload" 2>/dev/null || true)
+    if [ -z "$resp" ]; then
+        echo -e "${RED}❌ 请求 Cloudflare 官方注册接口 (${WARP_API_BASE}/reg) 失败，请检查出站网络！${PLAIN}"
+        return 1
+    fi
+    if ! _warp_parse_cf_api_response "$resp"; then
+        echo -e "${RED}❌ Cloudflare 注册接口返回错误: ${_CF_API_ERR:-未知错误}${PLAIN}"
+        return 1
+    fi
+    if [[ "$_CF_API_V6" != *:* ]]; then
+        echo -e "${RED}❌ 注册响应未返回有效 WARP IPv6 地址！${PLAIN}"
+        return 1
+    fi
+
+    _WARP_PRIV_KEY="$_WG_GEN_PRIV"
+    _WARP_PUB_KEY="${_CF_API_PUB:-bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=}"
+    _WARP_V4="${_CF_API_V4:-172.16.0.2}"
+    _WARP_V4="${_WARP_V4%%/*}"
+    _WARP_V6="${_CF_API_V6%%/*}"
+    _WARP_EP_V4=$(_warp_normalize_ep_v4 "$_CF_API_EP4")
+    _WARP_EP_V6=$(_warp_normalize_ep_v6 "$_CF_API_EP6")
+    _WARP_CLIENT_ID="$_CF_API_CID"
+    _WARP_RESERVED=$(warp_wg_decode_reserved "$_CF_API_CID")
+    _WARP_DEVICE_ID="$_CF_API_ID"
+    _WARP_ACCESS_TOKEN="$_CF_API_TOKEN"
+    _WARP_LICENSE_KEY="$_CF_API_LIC"
+    _WARP_ACCOUNT_TYPE="${_CF_API_ATYPE:-free}"
+    _WARP_ENDPOINT=$(warp_select_stack_endpoint "$_WARP_EP_V4" "$_WARP_EP_V6" "$keep_ep")
+
+    warp_save_cache_json
+    return 0
+}
+
+# 无损重写 config.json 中的 WARP 出站引擎 (wg <-> client)，100% 保留 .inbounds、自定义 .outbounds 与 .routing.rules
+_warp_rewrite_config_engine() {
+    local target_engine="$1" socks_port="${2:-40000}" do_backup="${3:-1}"
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG！${PLAIN}"; return 1; }
+    [[ "$socks_port" =~ ^[0-9]+$ ]] || socks_port="40000"
+
+    if [ "$target_engine" = "wg" ]; then
+        if ! is_valid_warp_wg_key "${_WARP_PRIV_KEY:-}" || ! is_valid_warp_wg_key "${_WARP_PUB_KEY:-}" || [[ "${_WARP_V6:-}" != *:* ]]; then
+            echo -e "${RED}❌ 缺少完整 WireGuard 凭据，无法写入内置 WireGuard 出站！${PLAIN}"
+            return 1
+        fi
+    fi
+
+    local res_lit="null"
+    if [[ "${_WARP_RESERVED:-}" =~ ^\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]$ ]]; then
+        res_lit="$_WARP_RESERVED"
+    fi
+    local ep_use="${_WARP_ENDPOINT:-162.159.192.1:2408}"
+    local v4_cidr="${_WARP_V4:-172.16.0.2}/32"
+    local v6_cidr="${_WARP_V6}/128"
+
+    local tmp_dir tmp_cfg err_out=""
+    tmp_dir=$(mktemp -d)
+    tmp_cfg="${tmp_dir}/config.json"
+
+    if command -v jq >/dev/null 2>&1; then
+        if [ "$target_engine" = "wg" ]; then
+            local wg_obj
+            wg_obj=$(jq -cn \
+                --arg sk "$_WARP_PRIV_KEY" \
+                --arg v4 "$v4_cidr" \
+                --arg v6 "$v6_cidr" \
+                --arg pk "$_WARP_PUB_KEY" \
+                --arg ep "$ep_use" \
+                --argjson res "$res_lit" '
+                {
+                    tag: "warp-out",
+                    protocol: "wireguard",
+                    settings: (
+                        {
+                            noKernelTun: true,
+                            secretKey: $sk,
+                            address: [$v4, $v6],
+                            peers: [{publicKey: $pk, endpoint: $ep, keepAlive: 25}],
+                            mtu: 1280
+                        } + (if $res != null then {reserved: $res} else {} end)
+                    )
+                }
+            ')
+            if ! jq --argjson wgo "$wg_obj" '
+                [
+                    {"tag":"warp-ipv6-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6","dialerProxy":"warp-out"}}},
+                    {"tag":"warp-v6v4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6v4","dialerProxy":"warp-out"}}},
+                    {"tag":"warp-ipv4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4","dialerProxy":"warp-out"}}},
+                    $wgo
+                ] as $bundle
+                | .outbounds = (
+                    ((.outbounds // []) | map(select(.tag != "warp-ipv6-out" and .tag != "warp-v6v4-out" and .tag != "warp-ipv4-out" and .tag != "warp-out" and .tag != "socks-warp" and .protocol != "wireguard")))
+                    | if ([.[] | select(.tag == "block")] | length) > 0 then
+                        reduce .[] as $o ([]; if $o.tag == "block" then . + $bundle + [$o] else . + [$o] end)
+                      else
+                        . + $bundle
+                      end
+                  )
+                | if (.routing.rules | type) == "array" then
+                    .routing.rules |= map(if .outboundTag == "socks-warp" then .outboundTag = "warp-out" else . end)
+                    | if ([.routing.rules[] | select((.outboundTag // "") | startswith("warp-"))] | length) == 0 then
+                        .routing.rules = (
+                            .routing.rules
+                            | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
+                            | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
+                            | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
+                        )
+                      else . end
+                  else . end
+            ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
+                rm -rf "$tmp_dir"
+                echo -e "${RED}❌ 生成内置 WireGuard 配置失败！${PLAIN}"
+                return 1
+            fi
+        else
+            if ! jq --argjson sp "$socks_port" '
+                [
+                    {"tag":"warp-ipv6-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6","dialerProxy":"socks-warp"}}},
+                    {"tag":"warp-v6v4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6v4","dialerProxy":"socks-warp"}}},
+                    {"tag":"warp-ipv4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4","dialerProxy":"socks-warp"}}},
+                    {"tag":"socks-warp","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":$sp}]}}
+                ] as $bundle
+                | .outbounds = (
+                    ((.outbounds // []) | map(select(.tag != "warp-ipv6-out" and .tag != "warp-v6v4-out" and .tag != "warp-ipv4-out" and .tag != "warp-out" and .tag != "socks-warp" and .protocol != "wireguard")))
+                    | if ([.[] | select(.tag == "block")] | length) > 0 then
+                        reduce .[] as $o ([]; if $o.tag == "block" then . + $bundle + [$o] else . + [$o] end)
+                      else
+                        . + $bundle
+                      end
+                  )
+                | if (.routing.rules | type) == "array" then
+                    .routing.rules |= map(if .outboundTag == "warp-out" then .outboundTag = "socks-warp" else . end)
+                    | if ([.routing.rules[] | select(((.outboundTag // "") | startswith("warp-")) or (.outboundTag == "socks-warp"))] | length) == 0 then
+                        .routing.rules = (
+                            .routing.rules
+                            | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
+                            | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
+                            | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
+                        )
+                      else . end
+                  else . end
+            ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
+                rm -rf "$tmp_dir"
+                echo -e "${RED}❌ 生成 SOCKS5 客户端出站配置失败！${PLAIN}"
+                return 1
+            fi
+        fi
+    else
+        local bundle_json="" remap_from="" remap_to=""
+        if [ "$target_engine" = "wg" ]; then
+            local res_field=""
+            [ "$res_lit" != "null" ] && res_field="\"reserved\":${res_lit},"
+            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-out\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"secretKey\":\"$(_warp_json_escape "$_WARP_PRIV_KEY")\",\"address\":[\"$(_warp_json_escape "$v4_cidr")\",\"$(_warp_json_escape "$v6_cidr")\"],${res_field}\"peers\":[{\"publicKey\":\"$(_warp_json_escape "$_WARP_PUB_KEY")\",\"endpoint\":\"$(_warp_json_escape "$ep_use")\",\"keepAlive\":25}],\"mtu\":1280}}"
+            remap_from="socks-warp"
+            remap_to="warp-out"
+        else
+            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"socks-warp\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":${socks_port}}]}}"
+            remap_from="warp-out"
+            remap_to="socks-warp"
+        fi
+
+        if ! awk -v bundle="$bundle_json" -v rfrom="$remap_from" -v rto="$remap_to" '
+            function json_str(src, key,    pat, s, i, ch, out) {
+                pat = "\"" key "\"[[:space:]]*:[[:space:]]*\""
+                if (!match(src, pat)) return ""
+                s = substr(src, RSTART + RLENGTH)
+                out = ""
+                for (i = 1; i <= length(s); i++) {
+                    ch = substr(s, i, 1)
+                    if (ch == "\\") { i++; out = out substr(s, i, 1) }
+                    else if (ch == "\"") break
+                    else out = out ch
+                }
+                return out
+            }
+            { full = full $0 "\n" }
+            END {
+                if (!match(full, /"outbounds"[[:space:]]*:[[:space:]]*\[/)) exit 1
+                arr_open = RSTART + RLENGTH - 1
+                prefix = substr(full, 1, arr_open - 1)
+                in_str = 0; esc = 0; bdepth = 0; adepth = 0; arr_close = 0
+                n_elem = 0; elem = ""
+                for (i = arr_open; i <= length(full); i++) {
+                    c = substr(full, i, 1)
+                    if (in_str) {
+                        if (adepth >= 1 && bdepth >= 1) elem = elem c
+                        if (esc) esc = 0
+                        else if (c == "\\") esc = 1
+                        else if (c == "\"") in_str = 0
+                        continue
+                    }
+                    if (c == "\"") {
+                        in_str = 1
+                        if (adepth >= 1 && bdepth >= 1) elem = elem c
+                    } else if (c == "[") {
+                        adepth++
+                        if (adepth > 1 && bdepth >= 1) elem = elem c
+                    } else if (c == "]") {
+                        if (adepth > 1 && bdepth >= 1) elem = elem c
+                        adepth--
+                        if (adepth == 0) { arr_close = i; break }
+                    } else if (c == "{") {
+                        bdepth++
+                        if (adepth == 1 && bdepth == 1) elem = "{"
+                        else if (adepth >= 1 && bdepth > 1) elem = elem c
+                    } else if (c == "}") {
+                        if (adepth >= 1 && bdepth >= 1) elem = elem c
+                        bdepth--
+                        if (adepth == 1 && bdepth == 0) {
+                            elems[++n_elem] = elem
+                            elem = ""
+                        }
+                    } else if (adepth >= 1 && bdepth >= 1) {
+                        elem = elem c
+                    }
+                }
+                if (arr_close == 0) exit 1
+                suffix = substr(full, arr_close + 1)
+
+                out_list = ""
+                inserted = 0
+                for (k = 1; k <= n_elem; k++) {
+                    t = json_str(elems[k], "tag")
+                    p = json_str(elems[k], "protocol")
+                    if (t == "warp-ipv6-out" || t == "warp-v6v4-out" || t == "warp-ipv4-out" || t == "warp-out" || t == "socks-warp" || p == "wireguard") {
+                        continue
+                    }
+                    if (t == "block" && !inserted) {
+                        out_list = out_list (out_list == "" ? "" : ",") bundle
+                        inserted = 1
+                    }
+                    out_list = out_list (out_list == "" ? "" : ",") elems[k]
+                }
+                if (!inserted) {
+                    out_list = out_list (out_list == "" ? "" : ",") bundle
+                }
+
+                pat_tag = "\"outboundTag\"[[:space:]]*:[[:space:]]*\"" rfrom "\""
+                rep_tag = "\"outboundTag\": \"" rto "\""
+                gsub(pat_tag, rep_tag, suffix)
+                gsub(pat_tag, rep_tag, prefix)
+
+                if (suffix !~ /"outboundTag"[[:space:]]*:[[:space:]]*"(warp-|socks-warp)/ && prefix !~ /"outboundTag"[[:space:]]*:[[:space:]]*"(warp-|socks-warp)/) {
+                    ai_rule = "{\"type\":\"field\",\"outboundTag\":\"warp-ipv6-out\",\"domain\":[\"geosite:openai\",\"geosite:google-deepmind\"]},"
+                    if (match(suffix, /"rules"[[:space:]]*:[[:space:]]*\[/)) {
+                        rpos = RSTART + RLENGTH
+                        suffix = substr(suffix, 1, rpos - 1) ai_rule substr(suffix, rpos)
+                    }
+                }
+
+                printf "%s[%s]%s", prefix, out_list, suffix
+            }
+        ' "$CONFIG" > "$tmp_cfg" 2>/dev/null || [ ! -s "$tmp_cfg" ]; then
+            rm -rf "$tmp_dir"
+            echo -e "${RED}❌ 重写配置文件出站结构失败！${PLAIN}"
+            return 1
+        fi
+    fi
+
+    if [ -x "$XRAY_BIN" ] || command -v "$XRAY_BIN" >/dev/null 2>&1; then
+        if ! err_out=$(XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" 2>&1); then
+            rm -rf "$tmp_dir"
+            echo -e "${RED}❌ Xray 配置校验失败，已自动回滚未做任何更改：${PLAIN}"
+            [ -n "$err_out" ] && echo "$err_out"
+            return 1
+        fi
+    fi
+
+    chmod 600 "$tmp_cfg" 2>/dev/null || true
+    mv -f "$tmp_cfg" "$CONFIG"
+    rm -rf "$tmp_dir"
+
+    if [ -f "$TUNNEL_CONF" ]; then
+        sed -i 's/^WARP_ENABLED=.*/WARP_ENABLED="1"/' "$TUNNEL_CONF" 2>/dev/null || true
+    fi
+    if declare -F restart_xray_only >/dev/null 2>&1; then
+        restart_xray_only || return 1
+    fi
+    return 0
+}
+
+_warp_update_config_wg_endpoint() {
+    local new_ep="$1"
+    [ -f "$CONFIG" ] || return 0
+    local tmp_dir tmp_cfg
+    tmp_dir=$(mktemp -d)
+    tmp_cfg="${tmp_dir}/config.json"
+    if command -v jq >/dev/null 2>&1; then
+        if ! jq --arg ep "$new_ep" '
+            (.outbounds // []) |= map(if .protocol == "wireguard" and (.settings.peers | length) > 0 then .settings.peers[0].endpoint = $ep else . end)
+        ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+    else
+        local e_ep
+        e_ep=$(_warp_json_escape "$new_ep")
+        if ! awk -v nep="$e_ep" '
+            { full = full $0 "\n" }
+            END {
+                if (match(full, /"protocol"[[:space:]]*:[[:space:]]*"wireguard"/)) {
+                    pre = substr(full, 1, RSTART - 1)
+                    rest = substr(full, RSTART)
+                    if (match(rest, /"endpoint"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                        rest = substr(rest, 1, RSTART - 1) "\"endpoint\": \"" nep "\"" substr(rest, RSTART + RLENGTH)
+                        printf "%s%s", pre, rest
+                        exit 0
+                    }
+                }
+                exit 1
+            }
+        ' "$CONFIG" > "$tmp_cfg" 2>/dev/null || [ ! -s "$tmp_cfg" ]; then
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+    fi
+
+    if [ -x "$XRAY_BIN" ] || command -v "$XRAY_BIN" >/dev/null 2>&1; then
+        if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+            rm -rf "$tmp_dir"
+            echo -e "${RED}❌ Xray 配置校验失败，已保留原 Endpoint！${PLAIN}"
+            return 1
+        fi
+    fi
+    chmod 600 "$tmp_cfg" 2>/dev/null || true
+    mv -f "$tmp_cfg" "$CONFIG"
+    rm -rf "$tmp_dir"
+    if declare -F restart_xray_only >/dev/null 2>&1; then
+        restart_xray_only || true
+    fi
+    return 0
 }
 
 warp_detect_socks_port() {
@@ -40,20 +1099,27 @@ warp_detect_socks_port() {
 warp_sync_xray_socks_port() {
     local new_port="$1"
     [ -f "$CONFIG" ] || return 0
-    command -v jq >/dev/null 2>&1 || return 0
-    jq -e '.outbounds[]? | select(.tag == "socks-warp")' "$CONFIG" >/dev/null 2>&1 || return 0
+    warp_has_client_outbound || return 0
 
     local tmp_dir tmp_cfg
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
-    jq --argjson p "$new_port" '
-        .outbounds |= map(if .tag == "socks-warp" and (.settings.servers | length) > 0 then .settings.servers[0].port = $p else . end)
-    ' "$CONFIG" > "$tmp_cfg"
-    if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+    if command -v jq >/dev/null 2>&1; then
+        jq --argjson p "$new_port" '
+            .outbounds |= map(if .tag == "socks-warp" and (.settings.servers | length) > 0 then .settings.servers[0].port = $p else . end)
+        ' "$CONFIG" > "$tmp_cfg"
+    else
+        _warp_rewrite_config_engine "client" "$new_port" 0
+        rm -rf "$tmp_dir"
+        return $?
+    fi
+    if [ ! -x "$XRAY_BIN" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
         chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
-        restart_xray_only
+        if declare -F restart_xray_only >/dev/null 2>&1; then
+            restart_xray_only
+        fi
         echo -e "${GREEN}✅ 已同步更新 Xray socks-warp 出站端口为 ${new_port} 并重载服务。${PLAIN}"
     else
         rm -rf "$tmp_dir"
@@ -62,22 +1128,23 @@ warp_sync_xray_socks_port() {
 }
 
 warp_upgrade_pkg() {
-    local cli="$1"
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local cli="${1:-$(command -v warp-cli || true)}"
     if ! command -v apt-get >/dev/null 2>&1; then
-        echo -e "${RED}❌ 当前系统不支持 apt-get 更新！${PLAIN}"
+        echo -e "${YELLOW}💡 当前发行版非 Debian/Ubuntu (无 apt-get)，无需安装官方 warp-svc 包；推荐直接执行 'xm warp mode wg' 使用跨平台内置 WireGuard 引擎！${PLAIN}"
         return 1
     fi
     local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
     local script_dir tmp_common="" rc=0
     script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-    if [ -f "${script_dir}/common.sh" ]; then
+    if [ -f "${script_dir}/../common.sh" ]; then
         (
-            . "${script_dir}/common.sh"
+            . "${script_dir}/../common.sh"
             setup_cloudflare_warp_repo && install_cloudflare_warp_headless
         ) || rc=$?
-    elif [ -f "${script_dir}/scripts/common.sh" ]; then
+    elif [ -f "${script_dir}/common.sh" ]; then
         (
-            . "${script_dir}/scripts/common.sh"
+            . "${script_dir}/common.sh"
             setup_cloudflare_warp_repo && install_cloudflare_warp_headless
         ) || rc=$?
     else
@@ -95,130 +1162,90 @@ warp_upgrade_pkg() {
     fi
     [ "$rc" -eq 0 ] || return "$rc"
 
-    systemctl restart warp-svc 2>/dev/null || true
-    for _i in $(seq 1 15); do
-        "$cli" --accept-tos status >/dev/null 2>&1 && break
-        sleep 1
-    done
-    "$cli" --accept-tos connect 2>/dev/null || true
+    cli=$(command -v warp-cli || true)
+    is_systemd && systemctl restart warp-svc 2>/dev/null || true
+    if [ -n "$cli" ]; then
+        local _i
+        for _i in $(seq 1 15); do
+            "$cli" --accept-tos status >/dev/null 2>&1 && break
+            sleep 1
+        done
+        "$cli" --accept-tos connect 2>/dev/null || true
+    fi
 }
 
-warp_wg_decode_reserved() {
-    local b64="$1"
-    [ -z "$b64" ] && return 0
-    local bytes
-    bytes=$(printf '%s' "$b64" | base64 -d 2>/dev/null | od -An -tu1 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//' || true)
-    set -- $bytes
-    if [ "$#" -eq 3 ]; then
-        echo "[${1}, ${2}, ${3}]"
+warp_show_wg_status() {
+    warp_load_cache_json >/dev/null 2>&1 || _warp_extract_config_wg_meta >/dev/null 2>&1 || true
+    local mode_title="Xray 内置用户态 WireGuard (noKernelTun)"
+    [ "${TUNNEL_MODE:-0}" = "1" ] && mode_title="Xray 内置用户态 WireGuard (容器/穿透模式)"
+    local acc_badge="${CYAN}WARP Free${PLAIN}"
+    if [ "${_WARP_ACCOUNT_TYPE:-free}" = "plus" ]; then
+        acc_badge="${GREEN}WARP+ ($(_warp_mask_secret "${_WARP_LICENSE_KEY:-}")) ${PLAIN}"
     fi
+
+    echo -e "${BLUE}==================================================${PLAIN}"
+    echo -e "${GREEN}          Cloudflare WARP 内置 WireGuard 状态     ${PLAIN}"
+    echo -e "${BLUE}==================================================${PLAIN}"
+    if is_using_builtin_warp_wg; then
+        local wg_ep="${_WARP_ENDPOINT:-未知}" wg_addrs="${_WARP_V4:-172.16.0.2}/32, ${_WARP_V6:-未知}/128"
+        local wg_outs="warp-ipv6-out(ForceIPv6), warp-v6v4-out(ForceIPv6v4), warp-ipv4-out(ForceIPv4)"
+        local wg_rules=""
+        if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+            wg_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // "'"$wg_ep"'"' "$CONFIG" 2>/dev/null)
+            wg_addrs=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | (.settings.address // []) | join(", ")][0]) // "'"$wg_addrs"'"' "$CONFIG" 2>/dev/null)
+            wg_outs=$(jq -r '[.outbounds[]? | select(.tag=="warp-ipv6-out" or .tag=="warp-v6v4-out" or .tag=="warp-ipv4-out") | "\(.tag)(\(.streamSettings.sockopt.domainStrategy // "AsIs"))"] | join(", ")' "$CONFIG" 2>/dev/null)
+            wg_rules=$(jq -r '[(.routing.rules // [])[] | select((.outboundTag // "") | startswith("warp-")) | "\(.outboundTag): \((.domain // .ip // ["custom"]) | join(","))"] | join(" | ")' "$CONFIG" 2>/dev/null)
+        fi
+        echo -e "  当前引擎 : ${GREEN}[内置WG]${PLAIN} ${CYAN}${mode_title}${PLAIN} — 零守护进程省内存"
+        echo -e "  账户等级 : ${acc_badge}${_WARP_DEVICE_ID:+ | 设备 ID: ${CYAN}${_WARP_DEVICE_ID:0:8}...${PLAIN}}"
+        echo -e "  隧道地址 : ${CYAN}${wg_addrs}${PLAIN}"
+        echo -e "  Endpoint : ${CYAN}${wg_ep}${PLAIN}"
+        echo -e "  策略出口 : ${GREEN}${wg_outs:-warp-out}${PLAIN}"
+        [ -n "$wg_rules" ] && echo -e "  当前分流 : ${YELLOW}${wg_rules}${PLAIN}"
+    else
+        echo -e "  当前状态 : ${YELLOW}未激活内置 WireGuard 出站${PLAIN}"
+        if [ -f "$WARP_CACHE_FILE" ] && [ -n "${_WARP_V6:-}" ]; then
+            echo -e "  本地缓存 : ${GREEN}已缓存凭据${PLAIN} (${_WARP_V6} | ${acc_badge})"
+        fi
+        echo -e "  启用方式 : 执行 ${GREEN}xm warp mode wg${PLAIN} 或 ${GREEN}xm warp register${PLAIN} 一键启用内置 WireGuard！"
+    fi
+    echo -e "${BLUE}==================================================${PLAIN}"
 }
 
 warp_show_container_wireguard() {
-    echo -e "${BLUE}==================================================${PLAIN}"
-    echo -e "${GREEN}    WARP 内置 WireGuard 出站状态 (容器/穿透模式)  ${PLAIN}"
-    echo -e "${BLUE}==================================================${PLAIN}"
-    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '.outbounds[]? | select(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1; then
-        local wg_ep wg_addrs wg_outs wg_rules
-        wg_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // "未知"' "$CONFIG" 2>/dev/null)
-        wg_addrs=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | (.settings.address // []) | join(", ")][0]) // "未知"' "$CONFIG" 2>/dev/null)
-        wg_outs=$(jq -r '[.outbounds[]? | select(.tag=="warp-ipv6-out" or .tag=="warp-v6v4-out" or .tag=="warp-ipv4-out") | "\(.tag)(\(.streamSettings.sockopt.domainStrategy // "AsIs"))"] | join(", ")' "$CONFIG" 2>/dev/null)
-        wg_rules=$(jq -r '[(.routing.rules // [])[] | select(.outboundTag | startswith("warp-")) | "\(.outboundTag): \((.domain // .ip // ["custom"]) | join(","))"] | join(" | ")' "$CONFIG" 2>/dev/null)
-        echo -e "  运行方式 : ${CYAN}Xray 内置用户态 WireGuard (noKernelTun)${PLAIN} — 免 warp-svc"
-        echo -e "  隧道地址 : ${CYAN}${wg_addrs}${PLAIN}"
-        echo -e "  Endpoint : ${CYAN}${wg_ep}${PLAIN}"
-        echo -e "  可用出口 : ${GREEN}${wg_outs:-warp-out}${PLAIN}"
-        echo -e "  当前分流 : ${YELLOW}${wg_rules:-未配置}${PLAIN}"
-    else
-        echo -e "  当前状态 : ${YELLOW}未启用内置 WireGuard WARP 出站${PLAIN}"
-        echo -e "  启用方式 : 执行 ${GREEN}xm warp register${PLAIN} 可一键向 Cloudflare 注册并启用 WARP 分流！"
-    fi
-    echo -e "${BLUE}==================================================${PLAIN}"
+    warp_show_wg_status
 }
 
-warp_wg_test() {
-    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
-    local wg_out
-    wg_out=$(jq -c '([.outbounds[]? | select(.protocol=="wireguard")][0]) // empty' "$CONFIG" 2>/dev/null || true)
-    if [ -z "$wg_out" ]; then
-        echo -e "${RED}❌ 当前配置未包含 WireGuard WARP 出站，请先执行 'xm warp register' 注册启用！${PLAIN}"
+warp_show_info_details() {
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local eng
+    eng=$(warp_detect_engine_mode)
+    if [ "$eng" = "client" ] && command -v warp-cli >/dev/null 2>&1; then
+        warp-cli --accept-tos registration show
+        return $?
+    fi
+    if ! warp_load_cache_json >/dev/null 2>&1; then
+        echo -e "${YELLOW}⚠️ 未检测到本地 WARP WireGuard 注册凭据 ($WARP_CACHE_FILE)，可执行 'xm warp register' 注册。${PLAIN}"
         return 1
     fi
-    local ep
-    ep=$(echo "$wg_out" | jq -r '.settings.peers[0].endpoint // "未知"')
-    echo -e "${CYAN}>>> 正在启动轻量沙箱测试内置 WireGuard WARP (Endpoint: ${ep}) 双栈连通性...${PLAIN}"
-    (
-        set +e
-        local tmp_dir tmp_cfg tmp_log tmp_pid="" p_test v4_out="" v6_out="" rc_test=0
-        tmp_dir=$(mktemp -d /tmp/xm-wg-test.XXXXXX)
-        tmp_cfg="${tmp_dir}/wg_test.json"
-        tmp_log="${tmp_dir}/wg_test.log"
-        _wg_test_cleanup() {
-            if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
-                kill "$tmp_pid" 2>/dev/null || true
-                wait "$tmp_pid" 2>/dev/null || true
-            fi
-            rm -rf "$tmp_dir"
-        }
-        trap _wg_test_cleanup EXIT
-
-        p_test=$(ech_pick_free_local_port "")
-        jq -cn --argjson p "$p_test" --argjson wg "$wg_out" '
-            ($wg | .tag = "wg-test-out") as $wgo
-            | {
-                log: {loglevel: "warning"},
-                inbounds: [{tag: "socks-in", listen: "127.0.0.1", port: $p, protocol: "socks", settings: {udp: true}}],
-                outbounds: [$wgo],
-                routing: {domainStrategy: "AsIs", rules: [{type: "field", inboundTag: ["socks-in"], outboundTag: "wg-test-out"}]}
-              }
-        ' > "$tmp_cfg"
-
-        if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-            echo -e "${RED}❌ WireGuard 沙箱配置校验失败！${PLAIN}"
-            exit 1
-        fi
-        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
-        tmp_pid=$!
-
-        local _i
-        for _i in $(seq 1 20); do
-            kill -0 "$tmp_pid" 2>/dev/null || break
-            if (command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${p_test}[[:space:]]") || \
-               (command -v netstat >/dev/null 2>&1 && netstat -tln 2>/dev/null | grep -qE ":${p_test}[[:space:]]"); then
-                break
-            fi
-            sleep 0.15
-        done
-
-        echo "--- IPv4 检测 ---"
-        v4_out=$(curl -fsS --connect-timeout 6 --max-time 10 -x "socks5h://127.0.0.1:${p_test}" "https://1.1.1.1/cdn-cgi/trace" 2>/dev/null | grep -E '^(ip|loc|warp)=' || true)
-        if [ -n "$v4_out" ]; then
-            echo "$v4_out"
-        else
-            echo -e "${YELLOW}IPv4 检测超时或未通${PLAIN}"
-            rc_test=1
-        fi
-
-        echo "--- IPv6 检测 (AI 分流核心通道) ---"
-        v6_out=$(curl -fsS --connect-timeout 6 --max-time 10 -x "socks5h://127.0.0.1:${p_test}" "https://[2606:4700:4700::1111]/cdn-cgi/trace" 2>/dev/null | grep -E '^(ip|loc|warp)=' || true)
-        if [ -n "$v6_out" ]; then
-            echo "$v6_out"
-        else
-            echo -e "${YELLOW}IPv6 检测超时或未通${PLAIN}"
-            rc_test=1
-        fi
-
-        if [ -z "$v4_out" ] && [ -z "$v6_out" ]; then
-            echo -e "${YELLOW}💡 提示: 若双栈均超时，常见原因是容器宿主机封禁了默认 UDP 2408 端口；可执行 'xm warp endpoint' 切换为 500 / 1701 / 4500 端口重试！${PLAIN}"
-            exit 1
-        fi
-        exit "$rc_test"
-    )
+    echo -e "${BLUE}==================================================${PLAIN}"
+    echo -e "${GREEN}          Cloudflare WARP 设备注册凭据详情        ${PLAIN}"
+    echo -e "${BLUE}==================================================${PLAIN}"
+    echo -e "  引擎模式   : ${GREEN}内置用户态 WireGuard (wg)${PLAIN}"
+    echo -e "  设备 ID    : ${CYAN}${_WARP_DEVICE_ID:-旧版缓存(无 device_id，绑卡时自动刷新)}${PLAIN}"
+    echo -e "  账户类型   : $( [ "${_WARP_ACCOUNT_TYPE:-free}" = "plus" ] && echo "${GREEN}WARP+ (plus)${PLAIN}" || echo "${CYAN}WARP Free (free)${PLAIN}" )"
+    echo -e "  许可证密钥 : ${YELLOW}$(_warp_mask_secret "${_WARP_LICENSE_KEY:-}")${PLAIN}"
+    echo -e "  内网 IPv4  : ${CYAN}${_WARP_V4}/32${PLAIN}"
+    echo -e "  内网 IPv6  : ${CYAN}${_WARP_V6}/128${PLAIN}"
+    echo -e "  Reserved   : ${CYAN}${_WARP_RESERVED:-无}${PLAIN}"
+    echo -e "  当前接入点 : ${CYAN}${_WARP_ENDPOINT}${PLAIN}"
+    echo -e "  凭据文件   : ${CYAN}${WARP_CACHE_FILE} (0600)${PLAIN}"
+    echo -e "${BLUE}==================================================${PLAIN}"
 }
 
 warp_wg_validate_endpoint() {
     local ep
-    ep=$(echo "${1:-}" | tr -d ' \t\r\n"'\''')
+    ep=$(printf '%s' "${1:-}" | tr -d ' \t\r\n"'\''')
     [ -n "$ep" ] || return 1
     local host="" port=""
     if [[ "$ep" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
@@ -230,49 +1257,623 @@ warp_wg_validate_endpoint() {
     else
         return 1
     fi
-    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] 2>/dev/null || return 1
     echo "${host}:${port}"
 }
 
-warp_wg_set_endpoint() {
-    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
-    if ! jq -e '.outbounds[]? | select(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1; then
-        echo -e "${RED}❌ 当前配置未包含 WireGuard WARP 出站，请先执行 'xm warp register'！${PLAIN}"
+warp_wg_register() {
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local cur_ep="" prev_lic=""
+    if warp_load_cache_json >/dev/null 2>&1; then
+        cur_ep="$_WARP_ENDPOINT"
+        prev_lic="$_WARP_LICENSE_KEY"
+    fi
+    echo -e "${CYAN}>>> 正在生成 Curve25519 密钥对并向 Cloudflare 官方接口申请新 WARP WireGuard 凭据...${PLAIN}"
+    _warp_wg_api_register_only "$cur_ep" || return 1
+
+    if [ -n "$prev_lic" ]; then
+        echo -e "${CYAN}>>> 检测到原先已绑定 WARP+ 许可证，正在为新设备自动续绑...${PLAIN}"
+        warp_set_license "$prev_lic" --mode wg --no-reload || echo -e "${YELLOW}⚠️ 原 WARP+ 许可证自动续绑未成功（可能设备数已满），已保持 WARP Free 凭据可用。${PLAIN}"
+    fi
+
+    if [ -f "$CONFIG" ]; then
+        _warp_rewrite_config_engine "wg" "40000" 1 || return 1
+    fi
+    echo -e "${GREEN}✅ 已成功注册并启用全新 WARP WireGuard 凭据 (IPv6: ${_WARP_V6}, Endpoint: ${_WARP_ENDPOINT})！${PLAIN}"
+}
+
+warp_set_license() {
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local lic_key="" force_mode="" no_reload=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --mode|-m)
+                [ "$#" -ge 2 ] || { echo -e "${RED}❌ --mode 缺少参数 (wg|client)！${PLAIN}"; return 1; }
+                force_mode="$2"; shift 2 ;;
+            --wg) force_mode="wg"; shift ;;
+            --client) force_mode="client"; shift ;;
+            --no-reload) no_reload=1; shift ;;
+            --yes|-y) shift ;;
+            -*)
+                echo -e "${RED}❌ 未知选项: $1${PLAIN}"; return 1 ;;
+            *)
+                [ -z "$lic_key" ] && lic_key="$1"
+                shift ;;
+        esac
+    done
+
+    if [ -z "$lic_key" ]; then
+        read_tty -r -p "请输入 Cloudflare WARP+ 许可证密钥 (格式如 xxxxxxxx-xxxxxxxx-xxxxxxxx，输入 0 取消): " lic_key || return 1
+        lic_key=$(printf '%s' "$lic_key" | tr -d ' \t\r\n"'\''')
+        [ -z "$lic_key" ] || [ "$lic_key" = "0" ] && { echo -e "${YELLOW}已取消绑定。${PLAIN}"; return 0; }
+    else
+        lic_key=$(printf '%s' "$lic_key" | tr -d ' \t\r\n"'\''')
+    fi
+
+    if [[ ! "$lic_key" =~ ^[A-Za-z0-9-]{8,64}$ ]]; then
+        echo -e "${RED}❌ WARP+ 许可证密钥格式无效 (${lic_key})！应为 8-64 位字母、数字与连字符组合。${PLAIN}"
         return 1
     fi
-    local input_ep="${1:-}" chosen="" cur_ep
-    cur_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // "未知"' "$CONFIG" 2>/dev/null)
+
+    local eng="${force_mode:-$(warp_detect_engine_mode)}"
+    [ "$eng" = "none" ] && { command -v warp-cli >/dev/null 2>&1 && eng="client" || eng="wg"; }
+
+    if [ "$eng" = "client" ]; then
+        local cli
+        cli=$(command -v warp-cli || true)
+        if [ -z "$cli" ]; then
+            echo -e "${RED}❌ 未检测到 warp-cli，请改用 'xm warp mode wg' 后绑定许可证！${PLAIN}"
+            return 1
+        fi
+        if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+            systemctl start warp-svc 2>/dev/null || true
+            sleep 1
+        fi
+        local cur_port
+        cur_port=$(warp_detect_socks_port "" "$cli")
+        "$cli" --accept-tos registration show >/dev/null 2>&1 || "$cli" --accept-tos registration new >/dev/null 2>&1 || true
+        if ! "$cli" --accept-tos registration license "$lic_key" 2>/dev/null && \
+           ! "$cli" --accept-tos set-license "$lic_key" 2>/dev/null; then
+            echo -e "${RED}❌ warp-cli 绑定 WARP+ 许可证失败，请确认密钥有效且关联设备未超上限 (最多 5 台)！${PLAIN}"
+            return 1
+        fi
+        "$cli" --accept-tos mode proxy >/dev/null 2>&1 || true
+        "$cli" --accept-tos proxy port "$cur_port" >/dev/null 2>&1 || true
+        "$cli" --accept-tos connect >/dev/null 2>&1 || true
+        if [ -f "$WARP_CACHE_FILE" ] && warp_load_cache_json >/dev/null 2>&1; then
+            _WARP_LICENSE_KEY="$lic_key"
+            _WARP_ACCOUNT_TYPE="plus"
+            warp_save_cache_json
+        fi
+        echo -e "${GREEN}✅ 官方 warp-cli 已成功绑定 WARP+ 许可证 ($(_warp_mask_secret "$lic_key"))！${PLAIN}"
+        "$cli" --accept-tos registration show 2>/dev/null || true
+        return 0
+    fi
+
+    # 内置用户态 WireGuard (wg) 模式绑定 WARP+ 许可证
+    warp_load_cache_json >/dev/null 2>&1 || true
+    if [ -z "${_WARP_DEVICE_ID:-}" ] || [ -z "${_WARP_ACCESS_TOKEN:-}" ] || ! is_valid_warp_wg_key "${_WARP_PRIV_KEY:-}"; then
+        echo -e "${CYAN}>>> 本地凭据缺少 device_id / access_token，正在自动注册新 WARP 设备后再绑定许可证...${PLAIN}"
+        _warp_wg_api_register_only "${_WARP_ENDPOINT:-}" || return 1
+    fi
+
+    local put_payload put_resp get_resp
+    put_payload="{\"license\":\"$(_warp_json_escape "$lic_key")\"}"
+    echo -e "${CYAN}>>> 正在向 Cloudflare 官方接口绑定 WARP+ 许可证 ($(_warp_mask_secret "$lic_key"))...${PLAIN}"
+    put_resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
+        -X PUT "${WARP_API_BASE}/reg/${_WARP_DEVICE_ID}/account" \
+        -H "Authorization: Bearer ${_WARP_ACCESS_TOKEN}" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "User-Agent: okhttp/3.12.1" \
+        --data "$put_payload" 2>/dev/null || true)
+    if [ -z "$put_resp" ]; then
+        echo -e "${RED}❌ WARP+ 许可证绑定失败（密钥可能无效、已过期或绑定设备数超过 5 台上限）！${PLAIN}"
+        return 1
+    fi
+    if ! _warp_parse_cf_api_response "$put_resp"; then
+        echo -e "${RED}❌ WARP+ 许可证绑定被拒绝: ${_CF_API_ERR:-无效密钥}${PLAIN}"
+        return 1
+    fi
+
+    get_resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
+        -X GET "${WARP_API_BASE}/reg/${_WARP_DEVICE_ID}" \
+        -H "Authorization: Bearer ${_WARP_ACCESS_TOKEN}" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "User-Agent: okhttp/3.12.1" 2>/dev/null || true)
+    if [ -n "$get_resp" ] && _warp_parse_cf_api_response "$get_resp"; then
+        [ -n "$_CF_API_V4" ] && _WARP_V4="${_CF_API_V4%%/*}"
+        [[ "$_CF_API_V6" == *:* ]] && _WARP_V6="${_CF_API_V6%%/*}"
+        is_valid_warp_wg_key "$_CF_API_PUB" && _WARP_PUB_KEY="$_CF_API_PUB"
+        [ -n "$_CF_API_EP4" ] && _WARP_EP_V4=$(_warp_normalize_ep_v4 "$_CF_API_EP4")
+        [ -n "$_CF_API_EP6" ] && _WARP_EP_V6=$(_warp_normalize_ep_v6 "$_CF_API_EP6")
+        if [ -n "$_CF_API_CID" ]; then
+            _WARP_CLIENT_ID="$_CF_API_CID"
+            _WARP_RESERVED=$(warp_wg_decode_reserved "$_CF_API_CID")
+        fi
+    fi
+
+    _WARP_LICENSE_KEY="$lic_key"
+    _WARP_ACCOUNT_TYPE="plus"
+    warp_save_cache_json
+
+    if [ "$no_reload" -eq 0 ] && [ -f "$CONFIG" ] && is_using_builtin_warp_wg; then
+        _warp_rewrite_config_engine "wg" "40000" 0 || return 1
+    fi
+    echo -e "${GREEN}✅ WARP+ 许可证绑定成功 (账户等级: WARP+, 密钥: $(_warp_mask_secret "$lic_key"))！${PLAIN}"
+    return 0
+}
+
+warp_manage_mode() {
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local target="" opt_ep="" opt_lic="" opt_port="" keep_svc=0 auto_yes=0 force_flag=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            wg|wireguard|builtin) target="wg"; shift ;;
+            client|cli|socks|socks5|warp-cli) target="client"; shift ;;
+            status|info|show) target="status"; shift ;;
+            --endpoint|-e)
+                [ "$#" -ge 2 ] || { echo -e "${RED}❌ --endpoint 缺少参数！${PLAIN}"; return 1; }
+                opt_ep="$2"; shift 2 ;;
+            --license|-l)
+                [ "$#" -ge 2 ] || { echo -e "${RED}❌ --license 缺少参数！${PLAIN}"; return 1; }
+                opt_lic="$2"; shift 2 ;;
+            --port|-p)
+                [ "$#" -ge 2 ] || { echo -e "${RED}❌ --port 缺少参数！${PLAIN}"; return 1; }
+                opt_port="$2"; shift 2 ;;
+            --keep-svc) keep_svc=1; shift ;;
+            --force) force_flag=1; shift ;;
+            --yes|-y) auto_yes=1; shift ;;
+            *)
+                echo -e "${RED}❌ 未知模式或参数: $1（用法: xm warp mode [wg|client|status]）${PLAIN}"
+                return 1 ;;
+        esac
+    done
+
+    local cur_eng svc_state="未运行"
+    cur_eng=$(warp_detect_engine_mode)
+    if is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; then
+        svc_state="运行中 (warp-svc)"
+    fi
+
+    if [ "$target" = "status" ]; then
+        echo -e "${BLUE}==================================================${PLAIN}"
+        echo -e "${GREEN}           Cloudflare WARP 双引擎模式状态         ${PLAIN}"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        case "$cur_eng" in
+            wg)     echo -e "  当前激活引擎 : ${GREEN}wg — Xray 内置用户态 WireGuard (noKernelTun)${PLAIN}" ;;
+            client) echo -e "  当前激活引擎 : ${CYAN}client — 官方 warp-cli 本地 SOCKS5 代理${PLAIN}" ;;
+            *)      echo -e "  当前激活引擎 : ${YELLOW}未配置 WARP 出站${PLAIN}" ;;
+        esac
+        echo -e "  warp-svc 进程: ${CYAN}${svc_state}${PLAIN}"
+        echo -e "  warp-cli 命令: $(command -v warp-cli >/dev/null 2>&1 && echo "${GREEN}已安装${PLAIN}" || echo "${YELLOW}未安装 (内置 wg 模式无需安装)${PLAIN}")"
+        echo -e "  WG 凭据缓存  : $([ -f "$WARP_CACHE_FILE" ] && echo "${GREEN}已就绪 (${WARP_CACHE_FILE})${PLAIN}" || echo "${YELLOW}尚未生成${PLAIN}")"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        return 0
+    fi
+
+    if [ -z "$target" ]; then
+        warp_manage_mode status
+        echo -e "请选择要切换的 WARP 出站引擎："
+        echo -e "  ${GREEN}1.${PLAIN} Xray 内置用户态 WireGuard (${GREEN}wg${PLAIN})     — 免守护进程省 ~100MB 内存，Alpine/Rocky/Debian 全通用 $([ "$cur_eng" = "wg" ] && echo "${YELLOW}👈 [当前]${PLAIN}")"
+        echo -e "  ${GREEN}2.${PLAIN} 官方客户端 SOCKS5 代理 (${CYAN}client${PLAIN}) — 使用官方 warp-svc 守护进程 (支持 MASQUE 协议) $([ "$cur_eng" = "client" ] && echo "${YELLOW}👈 [当前]${PLAIN}")"
+        echo -e "  ${YELLOW}0.${PLAIN} 取消返回"
+        local sel=""
+        read_tty -r -p "请选择 [0-2]: " sel || return 0
+        sel=$(printf '%s' "$sel" | tr -d ' \t\r\n')
+        case "$sel" in
+            1|wg) target="wg" ;;
+            2|client) target="client" ;;
+            *) return 0 ;;
+        esac
+    fi
+
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到 Xray 配置文件 ($CONFIG)，请先安装 Xray 后再切换出站引擎！${PLAIN}"; return 1; }
+
+    if [ "$target" = "wg" ]; then
+        local valid_ep=""
+        if [ -n "$opt_ep" ]; then
+            if ! valid_ep=$(warp_wg_validate_endpoint "$opt_ep"); then
+                echo -e "${RED}❌ --endpoint 格式无效 (${opt_ep})！${PLAIN}"
+                return 1
+            fi
+        fi
+
+        if ! warp_load_cache_json >/dev/null 2>&1; then
+            echo -e "${CYAN}>>> 未检测到现成 WireGuard 凭据缓存，正在自动向 Cloudflare 官方接口申请...${PLAIN}"
+            _warp_wg_api_register_only "$valid_ep" || return 1
+        elif [ -n "$valid_ep" ]; then
+            _WARP_ENDPOINT="$valid_ep"
+            if [[ "$valid_ep" == \[* ]]; then
+                _WARP_EP_V6="$valid_ep"
+            else
+                _WARP_EP_V4="$valid_ep"
+            fi
+            warp_save_cache_json
+        fi
+
+        if [ -n "$opt_lic" ]; then
+            warp_set_license "$opt_lic" --mode wg --no-reload || return 1
+            warp_load_cache_json >/dev/null 2>&1 || true
+        fi
+
+        _warp_rewrite_config_engine "wg" "40000" 1 || return 1
+
+        if [ "$keep_svc" -eq 0 ] && is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; then
+            local stop_svc="y"
+            if [ "$auto_yes" -ne 1 ] && { [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; }; then
+                read_tty -r -p "是否同时停止并禁用官方 warp-svc 后台服务以立即释放 ~100MB 内存？[Y/n]: " stop_svc || stop_svc="y"
+            fi
+            if [[ -z "$stop_svc" || "$stop_svc" == "y" || "$stop_svc" == "Y" ]]; then
+                command -v warp-cli >/dev/null 2>&1 && warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
+                systemctl disable --now warp-proxy-autoconnect.service >/dev/null 2>&1 || true
+                systemctl disable --now warp-svc.service >/dev/null 2>&1 || true
+                echo -e "${GREEN}✅ 已停止并关闭后台 warp-svc 服务，内存已释放。${PLAIN}"
+            fi
+        fi
+        echo -e "${GREEN}✅ 已无损切换至 Xray 内置用户态 WireGuard 引擎 (Endpoint: ${_WARP_ENDPOINT}，全部分流规则已完整保留)！${PLAIN}"
+        return 0
+    fi
+
+    # target == client
+    if [ "${TUNNEL_MODE:-0}" = "1" ] && ! is_systemd && [ "$force_flag" -eq 0 ] && [ "${XM_WARP_ALLOW_NO_CLI:-0}" != "1" ]; then
+        echo -e "${RED}❌ 当前为无 Systemd 纯容器环境，官方 warp-svc 守护进程无法运行，请保持使用 'xm warp mode wg'！${PLAIN}"
+        return 1
+    fi
+
+    local cli socks_port
+    cli=$(command -v warp-cli || true)
+    if [ -z "$cli" ] && [ "$force_flag" -eq 0 ] && [ "${XM_WARP_ALLOW_NO_CLI:-0}" != "1" ]; then
+        if command -v apt-get >/dev/null 2>&1 && is_systemd && [ "$auto_yes" -ne 1 ]; then
+            local inst_ans=""
+            read_tty -r -p "未检测到官方 warp-cli 客户端，是否现在通过 apt 自动安装官方无 GUI 版 cloudflare-warp？[Y/n]: " inst_ans || inst_ans="n"
+            if [[ -z "$inst_ans" || "$inst_ans" == "y" || "$inst_ans" == "Y" ]]; then
+                warp_upgrade_pkg "" || return 1
+                cli=$(command -v warp-cli || true)
+            fi
+        fi
+        if [ -z "$cli" ]; then
+            echo -e "${RED}❌ 未安装官方 warp-cli 客户端（非 Debian/Ubuntu 系统请直接使用跨平台的 'xm warp mode wg'）！${PLAIN}"
+            return 1
+        fi
+    fi
+
+    socks_port=$(warp_detect_socks_port "$opt_port" "$cli")
+    if [[ ! "$socks_port" =~ ^[0-9]+$ ]] || [ "$socks_port" -lt 1 ] || [ "$socks_port" -gt 65535 ]; then
+        echo -e "${RED}❌ 无效 SOCKS5 端口: ${socks_port}${PLAIN}"
+        return 1
+    fi
+
+    if [ -n "$cli" ]; then
+        if is_systemd; then
+            systemctl enable --now warp-svc.service >/dev/null 2>&1 || systemctl start warp-svc >/dev/null 2>&1 || true
+            local _i
+            for _i in $(seq 1 10); do
+                "$cli" --accept-tos status >/dev/null 2>&1 && break
+                sleep 1
+            done
+        fi
+        if ! "$cli" --accept-tos registration show >/dev/null 2>&1; then
+            "$cli" --accept-tos registration new >/dev/null 2>&1 || true
+        fi
+        if [ -n "$opt_lic" ]; then
+            "$cli" --accept-tos registration license "$opt_lic" >/dev/null 2>&1 || "$cli" --accept-tos set-license "$opt_lic" >/dev/null 2>&1 || true
+        fi
+        "$cli" --accept-tos tunnel protocol set MASQUE >/dev/null 2>&1 || true
+        "$cli" --accept-tos mode proxy >/dev/null 2>&1 || true
+        "$cli" --accept-tos proxy port "$socks_port" >/dev/null 2>&1 || true
+        "$cli" --accept-tos connect >/dev/null 2>&1 || true
+        local st_out="" _w
+        for _w in $(seq 1 6); do
+            st_out=$("$cli" --accept-tos status 2>/dev/null || true)
+            [ -z "$st_out" ] && break
+            printf '%s\n' "$st_out" | grep -qi "Connected" && break
+            sleep 1
+        done
+    fi
+
+    _warp_rewrite_config_engine "client" "$socks_port" 1 || return 1
+    echo -e "${GREEN}✅ 已无损切换至官方 warp-cli SOCKS5 客户端引擎 (127.0.0.1:${socks_port}，全部分流规则与 WG 凭据缓存已完整保留)！${PLAIN}"
+    return 0
+}
+
+_warp_pick_free_local_ports() {
+    local count="${1:-1}" listen_snap="" p got=0
+    if [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
+        listen_snap=$(awk '
+            function hex2dec(h,    i, c, v, n) {
+                h = toupper(h); n = 0
+                for (i = 1; i <= length(h); i++) {
+                    c = substr(h, i, 1); v = index("0123456789ABCDEF", c) - 1
+                    if (v >= 0) n = n * 16 + v
+                }
+                return n
+            }
+            $4 == "0A" { split($2, a, ":"); printf ":%d \n", hex2dec(a[2]) }
+        ' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true)
+    elif command -v ss >/dev/null 2>&1; then
+        listen_snap=$(ss -tln 2>/dev/null || true)
+    elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; then
+        listen_snap=$(netstat -tln 2>/dev/null || true)
+    fi
+    for p in $(seq 43451 43699); do
+        if ! printf '%s\n' "$listen_snap" | grep -qE ":${p}[[:space:]]"; then
+            echo "$p"
+            got=$((got + 1))
+            [ "$got" -ge "$count" ] && return 0
+        fi
+    done
+    return 1
+}
+
+_warp_is_local_port_listening() {
+    local p="$1" hex_p=""
+    if [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
+        hex_p=$(printf '%04X' "$p")
+        awk -v hp=":${hex_p}$" '$4 == "0A" && toupper($2) ~ hp {found=1; exit} END{exit !found}' /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+    elif command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" && return 0
+    elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; then
+        netstat -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" && return 0
+    fi
+    return 1
+}
+
+warp_wg_scan_endpoints() {
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local apply_now=0 auto_yes=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --apply|-a) apply_now=1; shift ;;
+            --yes|-y)   apply_now=1; auto_yes=1; shift ;;
+            auto)       shift ;;
+            *)          echo -e "${RED}❌ 未知参数: $1（用法: xm warp endpoint auto [--apply]）${PLAIN}"; return 1 ;;
+        esac
+    done
+
+    if ! warp_load_cache_json >/dev/null 2>&1; then
+        echo -e "${RED}❌ 未找到有效的 WireGuard WARP 凭据，请先执行 'xm warp mode wg' 或 'xm warp register'！${PLAIN}"
+        return 1
+    fi
+    if [ ! -x "$XRAY_BIN" ] && ! command -v "$XRAY_BIN" >/dev/null 2>&1; then
+        echo -e "${RED}❌ 未找到可执行 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+        return 1
+    fi
+
+    local host_v4=1 host_v6=0
+    read -r host_v4 host_v6 <<< "$(_warp_detect_host_stack)"
+    local -a cands=()
+    if [ -n "${WARP_ENDPOINT_CANDIDATES:-}" ]; then
+        local _c
+        for _c in $WARP_ENDPOINT_CANDIDATES; do
+            cands+=("$_c")
+        done
+    else
+        if [ "$host_v4" -eq 1 ]; then
+            cands+=(
+                "162.159.192.1:2408" "162.159.192.1:500" "162.159.192.1:1701" "162.159.192.1:4500"
+                "162.159.193.1:2408" "162.159.193.1:500"
+                "188.114.96.1:2408"  "188.114.96.1:500"
+                "188.114.98.1:2408"  "188.114.98.1:4500"
+            )
+        fi
+        if [ "$host_v6" -eq 1 ]; then
+            cands+=(
+                "[2606:4700:d0::a29f:c001]:2408" "[2606:4700:d0::a29f:c001]:500"
+                "[2606:4700:d0::a29f:c001]:1701" "[2606:4700:d0::a29f:c001]:4500"
+                "[2606:4700:d1::a29f:c001]:2408" "[2606:4700:d1::a29f:c001]:500"
+            )
+        fi
+    fi
+
+    local total="${#cands[@]}"
+    [ "$total" -gt 0 ] || { echo -e "${RED}❌ 无可用候选 Endpoint！${PLAIN}"; return 1; }
+
+    echo -e "${CYAN}>>> 正在并发实测 ${total} 个官方 WARP Endpoint (端口 2408/500/1701/4500 真实 WireGuard 握手与 RTT)...${PLAIN}"
+    local scan_out="" best_ep=""
+    scan_out=$(
+        set +e
+        local tmp_dir="" tmp_cfg="" tmp_log="" tmp_pid="" _cleaned=0
+        _ep_scan_cleanup() {
+            [ "$_cleaned" -eq 1 ] && return 0
+            _cleaned=1
+            if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
+                kill "$tmp_pid" 2>/dev/null || true
+                wait "$tmp_pid" 2>/dev/null || true
+            fi
+            [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+        }
+        trap '_ep_scan_cleanup; exit 130' INT TERM
+        trap '_ep_scan_cleanup' EXIT
+
+        tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/xm-warp-scan.XXXXXX" 2>/dev/null || mktemp -d)
+        tmp_cfg="${tmp_dir}/scan.json"
+        tmp_log="${tmp_dir}/scan.log"
+
+        local -a ports=()
+        while IFS= read -r _p; do
+            [ -n "$_p" ] && ports+=("$_p")
+        done < <(_warp_pick_free_local_ports "$total")
+        if [ "${#ports[@]}" -lt "$total" ]; then
+            exit 1
+        fi
+
+        local res_field=""
+        if [[ "${_WARP_RESERVED:-}" =~ ^\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]$ ]]; then
+            res_field="\"reserved\":${_WARP_RESERVED},"
+        fi
+        local e_sk e_pk e_v4 e_v6 inbs="" outs="" rules="" idx=0 ep sp e_ep
+        e_sk=$(_warp_json_escape "$_WARP_PRIV_KEY")
+        e_pk=$(_warp_json_escape "$_WARP_PUB_KEY")
+        e_v4=$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")
+        e_v6=$(_warp_json_escape "${_WARP_V6}/128")
+
+        for idx in $(seq 0 $((total - 1))); do
+            ep="${cands[$idx]}"
+            sp="${ports[$idx]}"
+            e_ep=$(_warp_json_escape "$ep")
+            inbs="${inbs:+${inbs},}{\"tag\":\"in-${idx}\",\"listen\":\"127.0.0.1\",\"port\":${sp},\"protocol\":\"socks\",\"settings\":{\"udp\":true}}"
+            outs="${outs:+${outs},}{\"tag\":\"wg-${idx}\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"secretKey\":\"${e_sk}\",\"address\":[\"${e_v4}\",\"${e_v6}\"],${res_field}\"peers\":[{\"publicKey\":\"${e_pk}\",\"endpoint\":\"${e_ep}\",\"keepAlive\":25}],\"mtu\":1280}}"
+            rules="${rules:+${rules},}{\"type\":\"field\",\"inboundTag\":[\"in-${idx}\"],\"outboundTag\":\"wg-${idx}\"}"
+        done
+
+        printf '{"log":{"loglevel":"error"},"inbounds":[%s],"outbounds":[%s],"routing":{"domainStrategy":"AsIs","rules":[%s]}}\n' "$inbs" "$outs" "$rules" > "$tmp_cfg"
+        if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+            exit 1
+        fi
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
+        tmp_pid=$!
+
+        local can_chk=0 _i
+        if [ -r /proc/net/tcp ] || command -v ss >/dev/null 2>&1 || { [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; }; then
+            can_chk=1
+        fi
+        if [ "$can_chk" -eq 1 ]; then
+            for _i in $(seq 1 20); do
+                kill -0 "$tmp_pid" 2>/dev/null || break
+                _warp_is_local_port_listening "${ports[0]}" && break
+                sleep 0.15
+            done
+        else
+            sleep 0.15
+        fi
+
+        local trace_url="${WARP_SCAN_TRACE_URL:-https://1.1.1.1/cdn-cgi/trace}"
+        [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ] && [ -z "${WARP_SCAN_TRACE_URL:-}" ] && trace_url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
+
+        local -a pids=()
+        for idx in $(seq 0 $((total - 1))); do
+            ep="${cands[$idx]}"
+            sp="${ports[$idx]}"
+            (
+                local out t_tot ms colo w_st
+                out=$(curl -fsS --connect-timeout 3 --max-time 5 -x "socks5h://127.0.0.1:${sp}" -w '\n__TIME__:%{time_total}' "$trace_url" 2>/dev/null || true)
+                if printf '%s\n' "$out" | grep -qE '^warp=(on|plus)$'; then
+                    t_tot=$(printf '%s\n' "$out" | sed -n 's/^__TIME__://p' | tail -n1)
+                    colo=$(printf '%s\n' "$out" | sed -n 's/^colo=//p' | head -n1)
+                    w_st=$(printf '%s\n' "$out" | sed -n 's/^warp=//p' | head -n1)
+                    ms=$(awk -v t="${t_tot:-9}" 'BEGIN { printf "%05d", (t + 0) * 1000 }')
+                    printf '%s|%s|%s|%s\n' "$ms" "$ep" "${colo:-CF}" "${w_st:-on}" > "${tmp_dir}/ok_${idx}"
+                fi
+            ) &
+            pids+=("$!")
+        done
+        for _p in "${pids[@]}"; do
+            wait "$_p" 2>/dev/null || true
+        done
+
+        if ls "${tmp_dir}"/ok_* >/dev/null 2>&1; then
+            sort "${tmp_dir}"/ok_*
+            exit 0
+        fi
+        exit 1
+    ) || true
+
+    if [ -n "$scan_out" ]; then
+        printf '%s\n' "$scan_out" | awk -F'|' '
+            BEGIN { rank = 0 }
+            NF == 4 && $1 ~ /^[0-9]+$/ {
+                rank++
+                if (rank == 1) {
+                    print "------------------------------------------------------------"
+                    printf "  %-4s %-34s %-10s %-8s\n", "排名", "候选 Endpoint", "握手延迟", "边缘机房"
+                    print "------------------------------------------------------------"
+                }
+                printf "  #%-3d %-34s %4d ms    %s (warp=%s)\n", rank, $2, $1 + 0, $3, $4
+            }
+            END {
+                if (rank > 0) print "------------------------------------------------------------"
+            }
+        '
+        best_ep=$(printf '%s\n' "$scan_out" | head -n1 | cut -d'|' -f2 | tr -d ' \t\r\n')
+    fi
+    if [ -z "$best_ep" ]; then
+        echo -e "${RED}❌ 所有候选官方 Endpoint 握手均超时！请检查宿主机 UDP 出站防火墙限制，或手动输入第三方优选反代 Endpoint。${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${GREEN}🏆 扫描完成！当前最快可用 WARP Endpoint: ${CYAN}${best_ep}${PLAIN}"
+    if [ "$apply_now" -eq 1 ]; then
+        warp_wg_set_endpoint "$best_ep"
+        return $?
+    fi
+    if [ "$auto_yes" -eq 0 ] && { [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; }; then
+        local ans=""
+        read_tty -r -p "是否立即切换并应用最优 Endpoint (${best_ep})？[Y/n]: " ans || ans="n"
+        if [[ -z "$ans" || "$ans" == "y" || "$ans" == "Y" ]]; then
+            warp_wg_set_endpoint "$best_ep"
+            return $?
+        fi
+    else
+        echo -e "${YELLOW}💡 提示: 执行 'xm warp endpoint auto --apply' 可免确认直接应用最优 Endpoint。${PLAIN}"
+    fi
+    return 0
+}
+
+warp_wg_set_endpoint() {
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local first="${1:-}"
+    if [ "$first" = "auto" ] || [ "$first" = "scan" ] || [ "$first" = "--apply" ]; then
+        warp_wg_scan_endpoints "$@"
+        return $?
+    fi
+
+    local input_ep=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --apply|-a|--yes|-y) shift ;;
+            *) [ -z "$input_ep" ] && input_ep="$1"; shift ;;
+        esac
+    done
+
+    warp_load_cache_json >/dev/null 2>&1 || true
+    if [ -f "$CONFIG" ] && ! is_using_builtin_warp_wg && [ ! -f "$WARP_CACHE_FILE" ]; then
+        echo -e "${RED}❌ 当前处于 client 模式且无内置 WireGuard 配置，请先执行 'xm warp mode wg' 切换至内置 WireGuard 引擎！${PLAIN}"
+        return 1
+    fi
+
+    local host_v4=1 host_v6=0 def_choice="2" cur_ep="${_WARP_ENDPOINT:-未知}" chosen=""
+    read -r host_v4 host_v6 <<< "$(_warp_detect_host_stack)"
+    if [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+        def_choice="6"
+    fi
 
     if [ -n "$input_ep" ]; then
         if ! chosen=$(warp_wg_validate_endpoint "$input_ep"); then
-            echo -e "${RED}❌ Endpoint 格式无效: ${input_ep}（示例: 162.159.192.1:500 或 [2606:4700:d0::a29f:c001]:2408）${PLAIN}"
+            echo -e "${RED}❌ Endpoint 格式无效: ${input_ep}（示例: 162.159.192.1:500、auto 或 [2606:4700:d0::a29f:c001]:2408）${PLAIN}"
             return 1
         fi
     else
+        local stack_label="IPv4 + IPv6 双栈"
+        [ "$host_v4" -eq 1 ] && [ "$host_v6" -eq 0 ] && stack_label="纯 IPv4 宿主机"
+        [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ] && stack_label="纯 IPv6 宿主机 (默认推荐 IPv6 节点)"
         echo -e "${BLUE}--------------------------------------------------${PLAIN}"
-        echo -e "当前 WireGuard Endpoint: ${CYAN}${cur_ep}${PLAIN}"
-        echo -e "请选择 Cloudflare WARP 官方接入点 (UDP 2408 被阻断时推荐切 500/1701/4500)："
+        echo -e "当前 WireGuard Endpoint: ${CYAN}${cur_ep}${PLAIN} | 宿主机网络: ${YELLOW}${stack_label}${PLAIN}"
+        echo -e "请选择 Cloudflare WARP 官方接入点 (UDP 2408 被阻断时推荐切 500/1701/4500 或选 a 自动优选)："
+        echo -e "  ${GREEN}a.${PLAIN} 自动并发扫描最低延迟可用 Endpoint (auto) ${GREEN}[强烈推荐]${PLAIN}"
         echo -e "  ${GREEN}1.${PLAIN} 162.159.192.1:2408                 ${CYAN}[IPv4 默认端口]${PLAIN}"
         echo -e "  ${GREEN}2.${PLAIN} 162.159.192.1:500                  ${CYAN}[IPv4 防封推荐 - IKEv2 端口]${PLAIN}"
         echo -e "  ${GREEN}3.${PLAIN} 162.159.192.1:1701                 ${CYAN}[IPv4 备选 - L2TP 端口]${PLAIN}"
         echo -e "  ${GREEN}4.${PLAIN} 162.159.192.1:4500                 ${CYAN}[IPv4 备选 - NAT-T 端口]${PLAIN}"
-        echo -e "  ${GREEN}5.${PLAIN} [2606:4700:d0::a29f:c001]:2408     ${CYAN}[纯 IPv6 容器默认]${PLAIN}"
-        echo -e "  ${GREEN}6.${PLAIN} [2606:4700:d0::a29f:c001]:500      ${CYAN}[纯 IPv6 容器 500 端口]${PLAIN}"
-        echo -e "  ${GREEN}7.${PLAIN} 手动输入自定义优选 WARP Endpoint (IP:端口 或 域名:端口)"
-        echo -e "  ${GREEN}0.${PLAIN} 取消"
+        echo -e "  ${GREEN}5.${PLAIN} [2606:4700:d0::a29f:c001]:2408     ${CYAN}[纯 IPv6 默认端口]${PLAIN}"
+        echo -e "  ${GREEN}6.${PLAIN} [2606:4700:d0::a29f:c001]:500      ${CYAN}[纯 IPv6 防封推荐 - 500 端口]${PLAIN}"
+        echo -e "  ${GREEN}7.${PLAIN} [2606:4700:d0::a29f:c001]:4500     ${CYAN}[纯 IPv6 备选 - 4500 端口]${PLAIN}"
+        echo -e "  ${GREEN}8.${PLAIN} 手动输入自定义优选 WARP Endpoint (IP:端口 或 [IPv6]:端口)"
+        echo -e "  ${YELLOW}0.${PLAIN} 取消"
         local c="" raw_ep=""
-        read_tty -p "请选择 [0-7，默认 2]: " c || return 0
-        c=$(echo "$c" | tr -d ' \t\r\n')
-        [ -z "$c" ] && c="2"
+        read_tty -r -p "请选择 [a/1-8/0，直接回车默认 ${def_choice}]: " c || return 0
+        c=$(printf '%s' "$c" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+        [ -z "$c" ] && c="$def_choice"
         case "$c" in
+            a|auto) warp_wg_scan_endpoints --apply; return $? ;;
             1) chosen="162.159.192.1:2408" ;;
             2) chosen="162.159.192.1:500" ;;
             3) chosen="162.159.192.1:1701" ;;
             4) chosen="162.159.192.1:4500" ;;
             5) chosen="[2606:4700:d0::a29f:c001]:2408" ;;
             6) chosen="[2606:4700:d0::a29f:c001]:500" ;;
-            7)
-                read_tty -p "请输入 Endpoint (如 162.159.193.10:2408): " raw_ep || return 0
+            7) chosen="[2606:4700:d0::a29f:c001]:4500" ;;
+            8)
+                read_tty -r -p "请输入 Endpoint (如 162.159.193.10:2408 或 [2606:4700:d0::a29f:c001]:500): " raw_ep || return 0
                 if ! chosen=$(warp_wg_validate_endpoint "$raw_ep"); then
                     echo -e "${RED}❌ Endpoint 格式无效！${PLAIN}"
                     return 1
@@ -283,331 +1884,509 @@ warp_wg_set_endpoint() {
         esac
     fi
 
-    if route_apply_jq '(.outbounds // []) |= map(if .protocol == "wireguard" and (.settings.peers | length) > 0 then .settings.peers[0].endpoint = $ep else . end)' --arg ep "$chosen"; then
-        if [ -f "$WARP_CACHE_FILE" ]; then
-            local tmp_cache
-            tmp_cache=$(mktemp)
-            if [[ "$chosen" == \[* ]]; then
-                jq --arg ep "$chosen" '.endpoint_v6 = $ep' "$WARP_CACHE_FILE" > "$tmp_cache" 2>/dev/null && chmod 600 "$tmp_cache" && mv -f "$tmp_cache" "$WARP_CACHE_FILE" || rm -f "$tmp_cache"
-            else
-                jq --arg ep "$chosen" '.endpoint_v4 = $ep' "$WARP_CACHE_FILE" > "$tmp_cache" 2>/dev/null && chmod 600 "$tmp_cache" && mv -f "$tmp_cache" "$WARP_CACHE_FILE" || rm -f "$tmp_cache"
-            fi
-        fi
-        echo -e "${GREEN}✅ WireGuard Endpoint 已切换为 ${chosen} 并重载 Xray！可执行 'xm warp test' 验证连通性。${PLAIN}"
-    fi
-}
-
-warp_wg_register() {
-    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
-    [ -x "$XRAY_BIN" ] || { echo -e "${RED}❌ 未找到 Xray 内核 ($XRAY_BIN)！${PLAIN}"; return 1; }
-
-    echo -e "${CYAN}>>> 正在生成 Curve25519 密钥对并向 Cloudflare 官方接口申请新 WARP WireGuard 凭据...${PLAIN}"
-    local wg_out priv_key pub_key install_id tos payload resp
-    wg_out=$("$XRAY_BIN" wg 2>/dev/null || true)
-    priv_key=$(echo "$wg_out" | awk '/^(Private|PrivateKey)/{print $NF}' | head -n1 | tr -d '\r')
-    pub_key=$(echo "$wg_out" | awk '/^(Public|Password)/{print $NF}' | head -n1 | tr -d '\r')
-    if [ -z "$priv_key" ] || [ -z "$pub_key" ]; then
-        echo -e "${RED}❌ 调用 'xray wg' 生成密钥对失败！${PLAIN}"
-        return 1
+    if [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ] && [[ "$chosen" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+: ]]; then
+        echo -e "${YELLOW}⚠️ 警告: 当前宿主机无可用 IPv4 出站，选择 IPv4 Endpoint (${chosen}) 可能导致连接超时，建议使用 IPv6 Endpoint！${PLAIN}"
     fi
 
-    install_id=$(head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | head -c 22)
-    tos=$(date -u +%Y-%m-%dT%H:%M:%S.000+00:00)
-    payload=$(jq -n --arg key "$pub_key" --arg iid "$install_id" --arg fcm "${install_id}:APA91b${install_id}" --arg tos "$tos" \
-        '{key:$key, install_id:$iid, fcm_token:$fcm, warp_enabled:true, tos:$tos, type:"Android", locale:"en_US"}')
-
-    resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
-        -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
-        -H "Content-Type: application/json; charset=UTF-8" \
-        -H "User-Agent: okhttp/3.12.1" \
-        --data "$payload" 2>/dev/null || true)
-    if [ -z "$resp" ]; then
-        echo -e "${RED}❌ 请求 Cloudflare 官方注册接口失败，请检查容器出站网络！${PLAIN}"
-        return 1
+    if [ -f "$CONFIG" ] && is_using_builtin_warp_wg; then
+        _warp_update_config_wg_endpoint "$chosen" || return 1
     fi
-
-    local v4 v6 srv_pub ep4 ep6 cid res_json
-    v4=$(echo "$resp" | jq -r '.config.interface.addresses.v4 // empty' 2>/dev/null || true)
-    v6=$(echo "$resp" | jq -r '.config.interface.addresses.v6 // empty' 2>/dev/null || true)
-    srv_pub=$(echo "$resp" | jq -r '.config.peers[0].public_key // empty' 2>/dev/null || true)
-    ep4=$(echo "$resp" | jq -r '.config.peers[0].endpoint.v4 // empty' 2>/dev/null || true)
-    ep6=$(echo "$resp" | jq -r '.config.peers[0].endpoint.v6 // empty' 2>/dev/null || true)
-    cid=$(echo "$resp" | jq -r '.config.client_id // empty' 2>/dev/null || true)
-
-    [ -z "$srv_pub" ] && srv_pub="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    [ -z "$v4" ] && v4="172.16.0.2"
-    if [[ "$v6" != *:* ]]; then
-        echo -e "${RED}❌ 注册响应未返回有效 WARP IPv6 地址！${PLAIN}"
-        return 1
-    fi
-    if [ -n "$ep4" ]; then
-        ep4="${ep4%:0}"
-        [[ "$ep4" == *:* ]] || ep4="${ep4}:2408"
-    else
-        ep4="162.159.192.1:2408"
-    fi
-    if [ -n "$ep6" ]; then
-        ep6="${ep6%:0}"
-        [[ "$ep6" == \[* ]] || ep6="[${ep6}]:2408"
-        [[ "$ep6" == *]:* ]] || ep6="${ep6}:2408"
-    else
-        ep6="[2606:4700:d0::a29f:c001]:2408"
-    fi
-    res_json=$(warp_wg_decode_reserved "$cid")
-    [ -z "$res_json" ] && res_json="null"
-
-    mkdir -p "$(dirname "$WARP_CACHE_FILE")"
-    (
-        umask 077
-        jq -n --arg sk "$priv_key" --arg v4 "$v4" --arg v6 "$v6" --arg pk "$srv_pub" --arg ep4 "$ep4" --arg ep6 "$ep6" --arg cid "$cid" \
-            '{secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid}' > "$WARP_CACHE_FILE"
-    )
-    chmod 600 "$WARP_CACHE_FILE"
-
-    local host_v4 host_v6 chosen_ep cur_ep
-    read -r host_v4 host_v6 <<< "$(xm_detect_host_ip_stack)"
-    cur_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
-    if [ -n "$cur_ep" ]; then
-        local cur_is_v6=0 cur_is_v4=0 cur_port="${cur_ep##*:}"
-        [[ "$cur_ep" == \[* ]] && cur_is_v6=1
-        [[ "$cur_ep" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]] && cur_is_v4=1
-        [[ "$cur_port" =~ ^[0-9]+$ ]] || cur_port="2408"
-        if [ "$cur_is_v6" -eq 1 ] && [ "$host_v6" -eq 0 ] && [ "$host_v4" -eq 1 ]; then
-            chosen_ep="${ep4%:*}:${cur_port}"
-        elif [ "$cur_is_v4" -eq 1 ] && [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
-            chosen_ep="${ep6%:*}:${cur_port}"
+    if [ -f "$WARP_CACHE_FILE" ] || is_valid_warp_wg_key "${_WARP_PRIV_KEY:-}"; then
+        _WARP_ENDPOINT="$chosen"
+        if [[ "$chosen" == \[* ]]; then
+            _WARP_EP_V6="$chosen"
         else
-            chosen_ep="$cur_ep"
+            _WARP_EP_V4="$chosen"
         fi
-    elif [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
-        chosen_ep="$ep6"
+        warp_save_cache_json
+    fi
+    echo -e "${GREEN}✅ WireGuard Endpoint 已切换为 ${chosen}！可执行 'xm warp test' 验证连通性。${PLAIN}"
+    return 0
+}
+
+_warp_run_socks_probe_suite() {
+    local socks_port="$1" check_ai="$2" engine_desc="$3"
+    local proxy="socks5h://127.0.0.1:${socks_port}"
+    local ua="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    echo -e "${BLUE}==================================================${PLAIN}"
+    echo -e "${GREEN}      Cloudflare WARP 出口连通性与解锁真机实测    ${PLAIN}"
+    echo -e "  测试通道 : ${CYAN}${engine_desc}${PLAIN}"
+    echo -e "${BLUE}==================================================${PLAIN}"
+
+    local v4_raw v6_raw v4_ok=0 v6_ok=0 v4_ip="" v4_loc="" v4_colo="" v4_w="" v4_ms=""
+    local v6_ip="" v6_loc="" v6_colo="" v6_w="" v6_ms="" t_raw=""
+
+    v4_raw=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -w '\n__TIME__:%{time_total}' "${WARP_TEST_V4_URL:-https://1.1.1.1/cdn-cgi/trace}" 2>/dev/null || true)
+    if [ -n "$v4_raw" ]; then
+        v4_ip=$(printf '%s\n' "$v4_raw" | sed -n 's/^ip=//p' | head -n1)
+        v4_loc=$(printf '%s\n' "$v4_raw" | sed -n 's/^loc=//p' | head -n1)
+        v4_colo=$(printf '%s\n' "$v4_raw" | sed -n 's/^colo=//p' | head -n1)
+        v4_w=$(printf '%s\n' "$v4_raw" | sed -n 's/^warp=//p' | head -n1)
+        t_raw=$(printf '%s\n' "$v4_raw" | sed -n 's/^__TIME__://p' | tail -n1)
+        v4_ms=$(awk -v t="${t_raw:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }')
+        [[ "$v4_w" == "on" || "$v4_w" == "plus" ]] && v4_ok=1
+    fi
+
+    v6_raw=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -w '\n__TIME__:%{time_total}' "${WARP_TEST_V6_URL:-https://[2606:4700:4700::1111]/cdn-cgi/trace}" 2>/dev/null || true)
+    if [ -n "$v6_raw" ]; then
+        v6_ip=$(printf '%s\n' "$v6_raw" | sed -n 's/^ip=//p' | head -n1)
+        v6_loc=$(printf '%s\n' "$v6_raw" | sed -n 's/^loc=//p' | head -n1)
+        v6_colo=$(printf '%s\n' "$v6_raw" | sed -n 's/^colo=//p' | head -n1)
+        v6_w=$(printf '%s\n' "$v6_raw" | sed -n 's/^warp=//p' | head -n1)
+        t_raw=$(printf '%s\n' "$v6_raw" | sed -n 's/^__TIME__://p' | tail -n1)
+        v6_ms=$(awk -v t="${t_raw:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }')
+        [[ "$v6_w" == "on" || "$v6_w" == "plus" ]] && v6_ok=1
+    fi
+
+    if [ "$v4_ok" -eq 1 ]; then
+        echo -e "  ${GREEN}✅ IPv4 出口${PLAIN} : ${CYAN}${v4_ip}${PLAIN} | 地区: ${GREEN}${v4_loc:-?}${PLAIN} | 机房: ${CYAN}${v4_colo:-?}${PLAIN} | warp=${GREEN}${v4_w}${PLAIN} (${v4_ms}ms)"
+    elif [ -n "$v4_w" ]; then
+        echo -e "  ${RED}❌ IPv4 出口${PLAIN} : ${v4_ip:-未知} | warp=${RED}${v4_w}${PLAIN} (流量未经过 WARP 隧道！)"
     else
-        chosen_ep="$ep4"
+        echo -e "  ${YELLOW}❌ IPv4 出口${PLAIN} : 检测超时或未通"
     fi
 
-    local wg_obj jq_prog
-    wg_obj=$(jq -cn --arg sk "$priv_key" --arg v4 "${v4}/32" --arg v6 "${v6}/128" --arg pk "$srv_pub" --arg ep "$chosen_ep" --argjson res "$res_json" '
-        {
-            tag: "warp-out",
-            protocol: "wireguard",
-            settings: (
-                {
-                    noKernelTun: true,
-                    secretKey: $sk,
-                    address: [$v4, $v6],
-                    peers: [{publicKey: $pk, endpoint: $ep, keepAlive: 25}],
-                    mtu: 1280
-                } + (if $res != null then {reserved: $res} else {} end)
-            )
-        }
-    ')
-    jq_prog=$(
-        cat << 'JQ'
-    (([.outbounds[]? | select(.protocol == "wireguard") | .tag][0]) // "warp-out") as $wg_tag
-    | [
-        {"tag":"warp-ipv6-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6","dialerProxy":$wg_tag}}},
-        {"tag":"warp-v6v4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6v4","dialerProxy":$wg_tag}}},
-        {"tag":"warp-ipv4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4","dialerProxy":$wg_tag}}}
-      ] as $wrappers
-    | ($wrappers + [$wgo]) as $warp_bundle
-    | if ([.outbounds[]? | select(.protocol == "wireguard")] | length) > 0 then
-        .outbounds |= map(if .protocol == "wireguard" then (.settings = $wgo.settings) else . end)
-        | ([.outbounds[]?.tag]) as $existing_tags
-        | ([$wrappers[] | select(.tag as $t | ($existing_tags | index($t)) == null)]) as $missing_wrappers
-        | if ($missing_wrappers | length) > 0 then
-            .outbounds = (reduce .outbounds[] as $o ([]; if $o.tag == $wg_tag then . + $missing_wrappers + [$o] else . + [$o] end))
-          else . end
-      else
-        .outbounds = (
-          ((.outbounds // []) | map(select(.tag != "warp-ipv6-out" and .tag != "warp-v6v4-out" and .tag != "warp-ipv4-out" and .tag != "warp-out")))
-          | if ([.[] | select(.tag == "block")] | length) > 0 then
-              reduce .[] as $o ([]; if $o.tag == "block" then . + $warp_bundle + [$o] else . + [$o] end)
-            else
-              . + $warp_bundle
-            end
-        )
-      end
-    | if ([(.routing.rules // [])[] | select(.outboundTag | startswith("warp-"))] | length) == 0 then
-        .routing.rules = (
-          (.routing.rules // [])
-          | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
-          | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
-          | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
-        )
-      else . end
-JQ
-    )
-    if route_apply_jq "$jq_prog" --argjson wgo "$wg_obj"; then
-        if [ -f "$TUNNEL_CONF" ]; then
-            sed -i 's/^WARP_ENABLED=.*/WARP_ENABLED="1"/' "$TUNNEL_CONF" 2>/dev/null || true
-        fi
-        echo -e "${GREEN}✅ 已成功注册并启用全新 WARP WireGuard 凭据 (IPv6: ${v6}, Endpoint: ${chosen_ep})！${PLAIN}"
+    if [ "$v6_ok" -eq 1 ]; then
+        echo -e "  ${GREEN}✅ IPv6 出口${PLAIN} : ${CYAN}${v6_ip}${PLAIN} | 地区: ${GREEN}${v6_loc:-?}${PLAIN} | 机房: ${CYAN}${v6_colo:-?}${PLAIN} | warp=${GREEN}${v6_w}${PLAIN} (${v6_ms}ms) ${CYAN}[AI 分流主通道]${PLAIN}"
+    elif [ -n "$v6_w" ]; then
+        echo -e "  ${RED}❌ IPv6 出口${PLAIN} : ${v6_ip:-未知} | warp=${RED}${v6_w}${PLAIN} (流量未经过 WARP 隧道！)"
+    else
+        echo -e "  ${YELLOW}❌ IPv6 出口${PLAIN} : 检测超时或未通"
     fi
-}
 
-warp_wg_print_help() {
-    echo "=================================================="
-    echo "   内置 WireGuard WARP 管理 (容器/穿透模式 xm warp)"
-    echo "=================================================="
-    echo "xm warp                    打开内置 WireGuard WARP 管理菜单"
-    echo "xm warp status             查看内置 WireGuard 状态、地址与分流"
-    echo "xm warp test               启动轻量沙箱实测 WARP IPv4/IPv6 出口"
-    echo "xm warp endpoint [地址]    切换 WARP Endpoint 端口 (如 500/1701/4500)"
-    echo "xm warp register           向 Cloudflare 重新申请并应用新 WireGuard 凭据"
-    echo "xm warp restart            重载 Xray 内置 WireGuard 隧道"
-    echo "=================================================="
-}
+    if [ "$v4_ok" -eq 0 ] && [ "$v6_ok" -eq 0 ]; then
+        echo -e "${BLUE}--------------------------------------------------${PLAIN}"
+        echo -e "${RED}❌ WARP 隧道未连通！${PLAIN}"
+        echo -e "${YELLOW}💡 排障建议: 若使用内置 WireGuard，常见原因为 UDP 2408 端口被封禁，请执行 'xm warp endpoint auto --apply' 自动优选可用端口；若使用 client 模式请执行 'xm warp restart'。${PLAIN}"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        return 1
+    fi
 
-warp_wg_menu() {
-    while true; do
-        echo ""
-        warp_show_container_wireguard
-        echo -e "${CYAN}内置 WireGuard WARP 操作菜单:${PLAIN}"
-        echo -e "  ${GREEN}1.${PLAIN} 查看内置 WireGuard 状态与凭据 (status)"
-        echo -e "  ${GREEN}2.${PLAIN} 沙箱实测 IPv4 & IPv6 双栈出口 (test)"
-        echo -e "  ${GREEN}3.${PLAIN} 切换 WARP Endpoint 接入端口 (endpoint，防 UDP 2408 被封)"
-        echo -e "  ${GREEN}4.${PLAIN} 重新向 Cloudflare 注册生成新 WireGuard 凭据 (register)"
-        echo -e "  ${GREEN}5.${PLAIN} 重载 Xray WireGuard 连接 (restart)"
-        echo -e "  ${YELLOW}0.${PLAIN} 返回"
-        local c=""
-        read_tty -p "请输入选项 [0-5]: " c || return 0
-        c=$(echo "$c" | tr -d ' \t\r\n')
-        case "$c" in
-            1) warp_show_container_wireguard ;;
-            2) warp_wg_test || true ;;
-            3) warp_wg_set_endpoint || true ;;
-            4) warp_wg_register || true ;;
-            5) restart_xray_only || true ;;
-            0|"") return 0 ;;
-            *) echo -e "${RED}输入无效！${PLAIN}" ;;
-        esac
-        echo ""
-        read_tty -p "按回车键继续..." _wgpause || break
-    done
-}
+    if [ "$check_ai" -eq 1 ]; then
+        echo -e "${BLUE}--------------------------------------------------${PLAIN}"
+        echo -e "${CYAN}>>> 正在通过当前 WARP 出口并发探测 AI 与流媒体解锁状态...${PLAIN}"
+        local ai_dir _ap
+        local -a ai_pids=()
+        ai_dir=$(mktemp -d "${TMPDIR:-/tmp}/xm-warp-ai.XXXXXX" 2>/dev/null || mktemp -d)
 
-manage_warp_wg() {
-    local sub="${1:-}"
-    case "$sub" in
-        "")
-            if [ "$_CALLER_NAME" = "warp" ]; then
-                warp_wg_print_help
+        # 1. ChatGPT / OpenAI
+        (
+            local tr loc="" ios_out code body
+            tr=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" "https://chatgpt.com/cdn-cgi/trace" 2>/dev/null || true)
+            loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n1)
+            ios_out=$(curl -sS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '\n__CODE__:%{http_code}' "https://ios.chat.openai.com/public-api/mobile/server_status/v1" 2>/dev/null || true)
+            code=$(printf '%s\n' "$ios_out" | sed -n 's/^__CODE__://p' | tail -n1)
+            body=$(printf '%s\n' "$ios_out" | grep -v '^__CODE__:' || true)
+            if [[ "$loc" =~ ^(CN|HK|MO|RU|BY|IR|KP|CU|SY)$ ]] || printf '%s' "$body" | grep -qiE 'unsupported_country|vpn_not_allowed'; then
+                printf 'FLAG|  %-16s : ❌ 区域或出口受限 (地区: %s, HTTP %s)\n' "ChatGPT/OpenAI" "${loc:-未知}" "${code:-000}" > "${ai_dir}/1_openai"
+            elif [ "$code" = "200" ] && printf '%s' "$body" | grep -qi 'normal'; then
+                printf 'OK|  %-16s : ✅ 完整解锁 (Web + App 正常 | 出口地区: %s)\n' "ChatGPT/OpenAI" "${loc:-未知}" > "${ai_dir}/1_openai"
+            elif [ "$code" = "403" ] || [ "$code" = "429" ]; then
+                printf 'FLAG|  %-16s : ⚠️ 当前出口 IP 触发风控验证 (HTTP %s | 地区: %s)\n' "ChatGPT/OpenAI" "$code" "${loc:-未知}" > "${ai_dir}/1_openai"
+            elif [ -n "$loc" ]; then
+                printf 'OK|  %-16s : ✅ 区域可达 (出口地区: %s | API HTTP %s)\n' "ChatGPT/OpenAI" "$loc" "${code:-200}" > "${ai_dir}/1_openai"
             else
-                warp_wg_menu
+                printf 'WARN|  %-16s : ⚠️ 探测超时 (HTTP %s)\n' "ChatGPT/OpenAI" "${code:-000}" > "${ai_dir}/1_openai"
             fi
-            ;;
-        status|info|show) warp_show_container_wireguard ;;
-        test|check) warp_wg_test ;;
-        endpoint|ep) warp_wg_set_endpoint "${2:-}" ;;
-        register|reg|renew) warp_wg_register ;;
-        restart|reload) restart_xray_only ;;
-        help|-h|--help) warp_wg_print_help ;;
-        *)
-            warp_wg_print_help
-            return 1
-            ;;
-    esac
-}
+        ) &
+        ai_pids+=("$!")
 
-warp_menu() {
-    local cli="$1"
-    while true; do
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e "${GREEN}        Cloudflare 官方 WARP SOCKS5 管理          ${PLAIN}"
-        echo -e "        当前状态: ${CYAN}$("$cli" --accept-tos status 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' || echo '未知')${PLAIN}"
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e " ${GREEN}1.${PLAIN} 查看连接状态 (status)"
-        echo -e " ${GREEN}2.${PLAIN} 测试 IPv4 & IPv6 双栈出口 (test)"
-        echo -e " ${GREEN}3.${PLAIN} 启动 / 连接 WARP (start)"
-        echo -e " ${GREEN}4.${PLAIN} 断开 WARP 连接 (stop)"
-        echo -e " ${GREEN}5.${PLAIN} 重启 WARP 连接 (restart)"
-        echo -e " ${GREEN}6.${PLAIN} 查看注册信息与设备 ID (info)"
-        echo -e " ${GREEN}7.${PLAIN} 修改 SOCKS5 监听端口并同步 Xray (port)"
-        echo -e " ${GREEN}8.${PLAIN} 开关开机自动连接服务 (autostart)"
-        echo -e " ${GREEN}9.${PLAIN} 查看 warp-svc 实时/最近日志 (logs)"
-        echo -e " ${GREEN}10.${PLAIN} 无 GUI 精简升级官方 cloudflare-warp (update)"
-        echo -e " ${YELLOW}11.${PLAIN} 重新注册 WARP 客户端 (register)"
-        echo -e " ${YELLOW}0.${PLAIN} 返回"
-        echo -e "${BLUE}==================================================${PLAIN}"
-        local wc
-        read_tty -p "请输入选项 [0-11]: " wc || return 0
-        case "$wc" in
-            1) manage_warp status ;;
-            2) manage_warp test ;;
-            3) manage_warp start ;;
-            4) manage_warp stop ;;
-            5) manage_warp restart ;;
-            6) manage_warp info ;;
-            7)
-                local np
-                read_tty -p "请输入新 SOCKS5 监听端口 [1-65535，默认 40000]: " np || continue
-                [ -z "$np" ] && np="40000"
-                manage_warp port "$np"
-                ;;
-            8)
-                local as
-                read_tty -p "开启还是关闭开机自启？(on/off): " as || continue
-                manage_warp autostart "$as"
-                ;;
-            9) manage_warp logs 50 ;;
-            10) manage_warp update ;;
-            11) manage_warp register ;;
-            0) return 0 ;;
-            *) echo -e "${RED}输入无效！${PLAIN}" ;;
-        esac
-        echo ""
-        read_tty -p "按回车键继续..." _wpause || break
-    done
-}
+        # 2. Claude (Anthropic)
+        (
+            local tr loc="" cl_meta code rurl
+            tr=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" "https://claude.ai/cdn-cgi/trace" 2>/dev/null || true)
+            loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n1)
+            cl_meta=$(curl -sS -o /dev/null --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '%{http_code}|%{redirect_url}' "https://claude.ai/login" 2>/dev/null || true)
+            code="${cl_meta%%|*}"
+            rurl="${cl_meta#*|}"
+            if [[ "$loc" =~ ^(CN|HK|MO|RU|BY|IR|KP|CU|SY)$ ]] || [[ "$rurl" == *"unavailable"* ]]; then
+                printf 'FLAG|  %-16s : ❌ 出口区域不支持 (%s)\n' "Claude AI" "${loc:-未知}" > "${ai_dir}/2_claude"
+            elif [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "307" ] || [ "$code" = "308" ]; then
+                printf 'OK|  %-16s : ✅ 区域与入口正常 (出口地区: %s)\n' "Claude AI" "${loc:-未知}" > "${ai_dir}/2_claude"
+            elif [ -n "$loc" ]; then
+                printf 'OK|  %-16s : ✅ 区域支持 (出口地区: %s | 网页端正常)\n' "Claude AI" "$loc" > "${ai_dir}/2_claude"
+            else
+                printf 'WARN|  %-16s : ⚠️ 探测超时 (HTTP %s)\n' "Claude AI" "${code:-000}" > "${ai_dir}/2_claude"
+            fi
+        ) &
+        ai_pids+=("$!")
 
-is_using_builtin_warp_wg() {
-    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
-        if jq -e '([.outbounds[]? | select(.protocol=="wireguard")] | length > 0) and ([.outbounds[]? | select(.tag=="socks-warp")] | length == 0)' "$CONFIG" >/dev/null 2>&1; then
-            return 0
+        # 3. Google Gemini
+        (
+            local gm_out code eff
+            gm_out=$(curl -sSL --max-redirs 3 --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '\n__META__:%{http_code}|%{url_effective}' "https://gemini.google.com/?hl=en" 2>/dev/null || true)
+            local meta
+            meta=$(printf '%s\n' "$gm_out" | sed -n 's/^__META__://p' | tail -n1)
+            code="${meta%%|*}"
+            eff="${meta#*|}"
+            if [[ "$eff" == *"/sorry/"* ]] || [ "$code" = "429" ]; then
+                printf 'FLAG|  %-16s : ⚠️ 触发 Google 风控验证 (HTTP %s，建议刷新 WARP IP)\n' "Google Gemini" "${code:-429}" > "${ai_dir}/3_gemini"
+            elif [[ "$eff" == *"faq"* ]] || printf '%s' "$gm_out" | grep -qi "isn't currently supported"; then
+                printf 'FLAG|  %-16s : ❌ 当前出口地区暂不支持\n' "Google Gemini" > "${ai_dir}/3_gemini"
+            elif [ "$code" = "200" ]; then
+                printf 'OK|  %-16s : ✅ 正常解锁可用 (HTTP 200)\n' "Google Gemini" > "${ai_dir}/3_gemini"
+            else
+                printf 'WARN|  %-16s : ⚠️ 响应异常或超时 (HTTP %s)\n' "Google Gemini" "${code:-000}" > "${ai_dir}/3_gemini"
+            fi
+        ) &
+        ai_pids+=("$!")
+
+        # 4. Netflix
+        (
+            local nf1 nf2 c1 r1 c2 r2 reg=""
+            nf1=$(curl -sS -o /dev/null --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '%{http_code}|%{redirect_url}' "https://www.netflix.com/title/70143836" 2>/dev/null || true)
+            c1="${nf1%%|*}"; r1="${nf1#*|}"
+            reg=$(printf '%s' "$r1" | sed -nE 's#https?://[^/]+/([a-z]{2})(-[a-z]+)?/title/.*#\1#p' | tr '[:lower:]' '[:upper:]')
+            if [ "$c1" = "200" ] || { [[ "$c1" =~ ^30[1278]$ ]] && [[ "$r1" == *"/title/"* ]]; }; then
+                printf 'OK|  %-16s : ✅ 全解锁 (非自制剧 + 自制剧%s)\n' "Netflix" "${reg:+ | 区域: $reg}" > "${ai_dir}/4_netflix"
+            elif [ "$c1" = "403" ]; then
+                printf 'FLAG|  %-16s : ❌ 出口被识别为代理或阻断 (HTTP 403)\n' "Netflix" > "${ai_dir}/4_netflix"
+            else
+                nf2=$(curl -sS -o /dev/null --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '%{http_code}|%{redirect_url}' "https://www.netflix.com/title/80018499" 2>/dev/null || true)
+                c2="${nf2%%|*}"; r2="${nf2#*|}"
+                [ -z "$reg" ] && reg=$(printf '%s' "$r2" | sed -nE 's#https?://[^/]+/([a-z]{2})(-[a-z]+)?/title/.*#\1#p' | tr '[:lower:]' '[:upper:]')
+                if [ "$c2" = "200" ] || [[ "$c2" =~ ^30[1278]$ ]]; then
+                    printf 'OK|  %-16s : 🟡 仅解锁自制剧 (Originals Only%s)\n' "Netflix" "${reg:+ | 区域: $reg}" > "${ai_dir}/4_netflix"
+                else
+                    printf 'WARN|  %-16s : ⚠️ 未解锁或连接超时 (HTTP %s/%s)\n' "Netflix" "${c1:-000}" "${c2:-000}" > "${ai_dir}/4_netflix"
+                fi
+            fi
+        ) &
+        ai_pids+=("$!")
+
+        # 5. YouTube Region
+        (
+            local yt_out reg=""
+            yt_out=$(curl -fsSL --max-redirs 2 --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" "https://www.youtube.com/premium" 2>/dev/null || true)
+            reg=$(printf '%s' "$yt_out" | grep -oE '"countryCode":"[A-Z]{2}"' | head -n1 | cut -d'"' -f4 || true)
+            [ -z "$reg" ] && reg=$(printf '%s' "$yt_out" | grep -oE '"GL":"[A-Z]{2}"' | head -n1 | cut -d'"' -f4 || true)
+            if [ -n "$reg" ]; then
+                if printf '%s' "$yt_out" | grep -qi 'YouTube Premium is not available in your country'; then
+                    printf 'OK|  %-16s : 🟡 正常访问 (定位区域: %s | 该区无 Premium)\n' "YouTube" "$reg" > "${ai_dir}/5_youtube"
+                else
+                    printf 'OK|  %-16s : ✅ 正常可用 (定位区域: %s | 支持 Premium)\n' "YouTube" "$reg" > "${ai_dir}/5_youtube"
+                fi
+            elif [ -n "$yt_out" ]; then
+                printf 'OK|  %-16s : ✅ 正常可达\n' "YouTube" > "${ai_dir}/5_youtube"
+            else
+                printf 'WARN|  %-16s : ⚠️ 探测超时\n' "YouTube" > "${ai_dir}/5_youtube"
+            fi
+        ) &
+        ai_pids+=("$!")
+
+        for _ap in "${ai_pids[@]}"; do
+            wait "$_ap" 2>/dev/null || true
+        done
+
+        local any_flagged=0 f tag msg
+        for f in "${ai_dir}"/*; do
+            [ -f "$f" ] || continue
+            IFS='|' read -r tag msg < "$f"
+            [ "$tag" = "FLAG" ] && any_flagged=1
+            echo "$msg"
+        done
+        rm -rf "$ai_dir"
+
+        if [ "$any_flagged" -eq 1 ]; then
+            echo -e "${BLUE}--------------------------------------------------${PLAIN}"
+            echo -e "${YELLOW}💡 换 IP 提示: 检测到部分 AI/流媒体服务对当前 WARP 出口有限制，可执行 '${GREEN}xm warp register${YELLOW}' 一键更换全新 WARP 设备与出口 IP（或 '${GREEN}xm warp license <KEY>${YELLOW}' 绑定 WARP+）！${PLAIN}"
         fi
-        if [ "$TUNNEL_MODE" = "1" ] && ! jq -e '.outbounds[]? | select(.tag=="socks-warp")' "$CONFIG" >/dev/null 2>&1; then
-            return 0
-        fi
-    elif [ "$TUNNEL_MODE" = "1" ]; then
+    fi
+
+    echo -e "${BLUE}==================================================${PLAIN}"
+    if [ "$v4_ok" -eq 1 ] && [ "$v6_ok" -eq 1 ]; then
         return 0
     fi
     return 1
 }
 
-manage_warp() {
-    local sub="${1:-}"
-    local cli
-    cli=$(command -v warp-cli || true)
-    load_tunnel_meta
+warp_test_egress() {
+    if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
+    local check_ai=0 custom_port=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --ai|--unlock|--matrix|-a) check_ai=1; shift ;;
+            *)
+                if [[ "$1" =~ ^[0-9]+$ ]]; then
+                    custom_port="$1"
+                    shift
+                else
+                    echo -e "${RED}❌ 未知参数: $1（用法: xm warp test [--ai] [端口]）${PLAIN}"
+                    return 1
+                fi
+                ;;
+        esac
+    done
 
-    case "$sub" in
-        help|-h|--help)
-            if is_using_builtin_warp_wg || [ "$TUNNEL_MODE" = "1" ] || { [ -z "$cli" ] && [ -f "$WARP_CACHE_FILE" ]; }; then
-                warp_wg_print_help
-            else
-                warp_print_help
-            fi
-            return 0
-            ;;
-    esac
-
-    if is_using_builtin_warp_wg || [ -z "$cli" ]; then
-        if is_using_builtin_warp_wg || [ "$TUNNEL_MODE" = "1" ] || [ -f "$WARP_CACHE_FILE" ]; then
-            manage_warp_wg "$@"
-            return $?
+    local eng
+    eng=$(warp_detect_engine_mode)
+    if [ "$eng" = "wg" ] && [ -z "$custom_port" ]; then
+        if ! warp_load_cache_json >/dev/null 2>&1; then
+            echo -e "${RED}❌ 当前配置未包含有效内置 WireGuard WARP 凭据，请先执行 'xm warp register'！${PLAIN}"
+            return 1
         fi
-        echo -e "${RED}❌ 未检测到 warp-cli 客户端，请先安装 WARP (bash install.sh warp)！${PLAIN}"
-        return 1
-    fi
+        if [ ! -x "$XRAY_BIN" ] && ! command -v "$XRAY_BIN" >/dev/null 2>&1; then
+            echo -e "${RED}❌ 未找到可执行 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+            return 1
+        fi
 
-    if [ -z "$sub" ]; then
-        warp_menu "$cli"
+        local ep_cur="${_WARP_ENDPOINT:-未知}"
+        if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+            ep_cur=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // "'"$ep_cur"'"' "$CONFIG" 2>/dev/null)
+        fi
+        (
+            set +e
+            local tmp_dir="" tmp_cfg="" tmp_log="" tmp_pid="" p_test="" _cleaned=0
+            _wg_test_cleanup() {
+                [ "$_cleaned" -eq 1 ] && return 0
+                _cleaned=1
+                if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
+                    kill "$tmp_pid" 2>/dev/null || true
+                    wait "$tmp_pid" 2>/dev/null || true
+                fi
+                [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+            }
+            trap '_wg_test_cleanup; exit 130' INT TERM
+            trap '_wg_test_cleanup' EXIT
+
+            tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/xm-wg-test.XXXXXX" 2>/dev/null || mktemp -d)
+            tmp_cfg="${tmp_dir}/wg_test.json"
+            tmp_log="${tmp_dir}/wg_test.log"
+            p_test=$(_warp_pick_free_local_ports 1)
+            [ -z "$p_test" ] && p_test="43499"
+
+            local res_field=""
+            if [[ "${_WARP_RESERVED:-}" =~ ^\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]$ ]]; then
+                res_field="\"reserved\":${_WARP_RESERVED},"
+            fi
+            cat > "$tmp_cfg" << EOF
+{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-test-out","protocol":"wireguard","settings":{"noKernelTun":true,"secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-test-out"}]}}
+EOF
+            if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+                echo -e "${RED}❌ WireGuard 沙箱配置校验失败！${PLAIN}"
+                exit 1
+            fi
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
+            tmp_pid=$!
+
+            local can_chk=0 _i
+            if [ -r /proc/net/tcp ] || command -v ss >/dev/null 2>&1 || { [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; }; then
+                can_chk=1
+            fi
+            if [ "$can_chk" -eq 1 ]; then
+                for _i in $(seq 1 20); do
+                    kill -0 "$tmp_pid" 2>/dev/null || break
+                    _warp_is_local_port_listening "$p_test" && break
+                    sleep 0.15
+                done
+            else
+                sleep 0.15
+            fi
+
+            _warp_run_socks_probe_suite "$p_test" "$check_ai" "内置用户态 WireGuard (Endpoint: ${ep_cur})"
+            exit $?
+        )
         return $?
     fi
 
+    local cli port
+    cli=$(command -v warp-cli || true)
+    if [ -z "$custom_port" ] && [ "$eng" = "none" ] && [ -z "$cli" ]; then
+        echo -e "${RED}❌ 当前尚未启用 WARP 出站（可执行 'xm warp mode wg' 免守护进程一键开启内置 WireGuard）！${PLAIN}"
+        return 1
+    fi
+    port=$(warp_detect_socks_port "$custom_port" "$cli")
+    _warp_run_socks_probe_suite "$port" "$check_ai" "本地 SOCKS5 代理 (127.0.0.1:${port})"
+    return $?
+}
+
+warp_wg_test() {
+    warp_test_egress "$@"
+}
+
+warp_interactive_menu() {
+    local cli eng choice=""
+    while true; do
+        cli=$(command -v warp-cli || true)
+        eng=$(warp_detect_engine_mode)
+        echo ""
+        if [ "$eng" = "wg" ]; then
+            warp_show_wg_status
+            echo -e "${CYAN}Cloudflare WARP 双引擎管理中心 [当前引擎: 内置 WireGuard]:${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} 查看内置 WireGuard 详细状态 (status)"
+            echo -e "  ${GREEN}2.${PLAIN} 实测 IPv4 & IPv6 双栈出口连通性 (test)"
+            echo -e "  ${GREEN}3.${PLAIN} 实测 AI 与流媒体解锁矩阵 [ChatGPT/Claude/Gemini/Netflix/YT] (test --ai)"
+            echo -e "  ${GREEN}4.${PLAIN} 自动优选最低延迟 Endpoint / 绕过 UDP 2408 封锁 (endpoint auto)"
+            echo -e "  ${GREEN}5.${PLAIN} 手动选择或自定义 WARP Endpoint 端口 (endpoint)"
+            echo -e "  ${GREEN}6.${PLAIN} 绑定 WARP+ 许可证密钥 (license)"
+            echo -e "  ${GREEN}7.${PLAIN} 重新向 Cloudflare 注册刷新干净出口 IP (register)"
+            echo -e "  ${GREEN}8.${PLAIN} 查看设备注册 ID 与凭据摘要 (info)"
+            echo -e "  ${GREEN}9.${PLAIN} 无损切换 WARP 出站引擎 [wg <-> warp-cli] (mode)"
+            echo -e "  ${GREEN}10.${PLAIN} 重载 Xray WireGuard 连接 (restart)"
+            echo -e "  ${YELLOW}0.${PLAIN} 返回主菜单"
+            read_tty -r -p "请输入选项 [0-10]: " choice || return 0
+            choice=$(printf '%s' "$choice" | tr -d ' \t\r\n')
+            case "$choice" in
+                1) warp_show_wg_status ;;
+                2) warp_test_egress || true ;;
+                3) warp_test_egress --ai || true ;;
+                4) warp_wg_scan_endpoints --apply || true ;;
+                5) warp_wg_set_endpoint || true ;;
+                6) warp_set_license || true ;;
+                7) warp_wg_register || true ;;
+                8) warp_show_info_details || true ;;
+                9) warp_manage_mode || true ;;
+                10) declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only || true ;;
+                0|"") return 0 ;;
+                *) echo -e "${RED}输入无效，请输入 0-10！${PLAIN}" ;;
+            esac
+        elif [ "$eng" = "client" ] && [ -n "$cli" ]; then
+            local cur_st cur_p
+            cur_st=$("$cli" --accept-tos status 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' || echo '未知')
+            cur_p=$(warp_detect_socks_port "" "$cli")
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "${GREEN}      Cloudflare WARP 双引擎管理中心 [warp-cli]   ${PLAIN}"
+            echo -e "  当前引擎 : ${CYAN}[warp-cli] 本地 SOCKS5 (127.0.0.1:${cur_p})${PLAIN}"
+            echo -e "  连接状态 : ${CYAN}${cur_st:-未知}${PLAIN}"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} 查看连接状态 (status)"
+            echo -e "  ${GREEN}2.${PLAIN} 实测 IPv4 & IPv6 双栈出口连通性 (test)"
+            echo -e "  ${GREEN}3.${PLAIN} 实测 AI 与流媒体解锁矩阵 [ChatGPT/Claude/Gemini/Netflix/YT] (test --ai)"
+            echo -e "  ${GREEN}4.${PLAIN} 启动 / 断开 / 重启 WARP 连接 (start / stop / restart)"
+            echo -e "  ${GREEN}5.${PLAIN} 绑定 WARP+ 许可证密钥 (license)"
+            echo -e "  ${GREEN}6.${PLAIN} 重新注册刷新干净 WARP 出口 IP (register)"
+            echo -e "  ${GREEN}7.${PLAIN} 修改 SOCKS5 监听端口并同步 Xray (port)"
+            echo -e "  ${GREEN}8.${PLAIN} 无损切换至 Xray 内置用户态 WireGuard 引擎 [省 ~100MB 内存] (mode wg)"
+            echo -e "  ${GREEN}9.${PLAIN} 开关开机自动连接服务 (autostart)"
+            echo -e "  ${GREEN}10.${PLAIN} 查看设备注册信息与 warp-svc 日志 (info / logs)"
+            echo -e "  ${GREEN}11.${PLAIN} 无 GUI 精简升级官方 cloudflare-warp (update)"
+            echo -e "  ${YELLOW}0.${PLAIN} 返回主菜单"
+            read_tty -r -p "请输入选项 [0-11]: " choice || return 0
+            choice=$(printf '%s' "$choice" | tr -d ' \t\r\n')
+            case "$choice" in
+                1) manage_warp status || true ;;
+                2) warp_test_egress || true ;;
+                3) warp_test_egress --ai || true ;;
+                4)
+                    local sc=""
+                    read_tty -r -p "请选择操作 [1=连接 start, 2=断开 stop, 3=重启 restart，默认 3]: " sc || continue
+                    case "${sc:-3}" in
+                        1) manage_warp start || true ;;
+                        2) manage_warp stop || true ;;
+                        *) manage_warp restart || true ;;
+                    esac
+                    ;;
+                5) warp_set_license || true ;;
+                6) manage_warp register || true ;;
+                7)
+                    local np=""
+                    read_tty -r -p "请输入新 SOCKS5 监听端口 [1-65535，默认 40000]: " np || continue
+                    manage_warp port "${np:-40000}" || true
+                    ;;
+                8) warp_manage_mode wg || true ;;
+                9)
+                    local as=""
+                    read_tty -r -p "开启还是关闭开机自启？(on/off): " as || continue
+                    manage_warp autostart "$as" || true
+                    ;;
+                10)
+                    manage_warp info || true
+                    manage_warp logs 30 || true
+                    ;;
+                11) manage_warp update || true ;;
+                0|"") return 0 ;;
+                *) echo -e "${RED}输入无效，请输入 0-11！${PLAIN}" ;;
+            esac
+        else
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "${GREEN}          Cloudflare WARP 双引擎管理中心          ${PLAIN}"
+            echo -e "  当前状态 : ${YELLOW}尚未启用 WARP 出站引擎${PLAIN}"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} 一键注册并启用 Xray 内置用户态 WireGuard (mode wg) ${GREEN}[推荐·免守护进程·全系统通用]${PLAIN}"
+            if command -v warp-cli >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && is_systemd; }; then
+                echo -e "  ${GREEN}2.${PLAIN} 启用官方 warp-cli 本地 SOCKS5 客户端模式 (mode client)"
+            fi
+            echo -e "  ${YELLOW}0.${PLAIN} 返回主菜单"
+            read_tty -r -p "请选择 [0-2]: " choice || return 0
+            choice=$(printf '%s' "$choice" | tr -d ' \t\r\n')
+            case "$choice" in
+                1) warp_manage_mode wg || true ;;
+                2) warp_manage_mode client || true ;;
+                0|"") return 0 ;;
+                *) echo -e "${RED}输入无效！${PLAIN}" ;;
+            esac
+        fi
+        echo ""
+        read_tty -r -p "按回车键返回 WARP 菜单..." _wpause || return 0
+    done
+}
+
+manage_warp_wg() {
+    manage_warp "$@"
+}
+
+manage_warp() {
+    if _warp_args_want_help "$@"; then
+        warp_print_help
+        return 0
+    fi
+    if declare -F load_tunnel_meta >/dev/null 2>&1; then
+        load_tunnel_meta
+    fi
+
+    local sub="${1:-}"
+    if [ -z "$sub" ]; then
+        if [ "${_CALLER_NAME:-xm}" = "warp" ]; then
+            warp_print_help
+            return 0
+        fi
+        warp_interactive_menu
+        return $?
+    fi
+    shift
+
+    local cli eng
+    cli=$(command -v warp-cli || true)
+    eng=$(warp_detect_engine_mode)
+
     case "$sub" in
-        help|-h|--help) warp_print_help ;;
-        register)
+        mode|engine)
+            warp_manage_mode "$@"
+            return $?
+            ;;
+        license|lic|plus|key)
+            warp_set_license "$@"
+            return $?
+            ;;
+        endpoint|ep)
+            warp_wg_set_endpoint "$@"
+            return $?
+            ;;
+        test|check|unlock)
+            warp_test_egress "$@"
+            return $?
+            ;;
+        status|show)
+            if [ "$eng" = "wg" ]; then
+                warp_show_wg_status
+            elif [ -n "$cli" ]; then
+                "$cli" --accept-tos status
+            elif [ -f "$WARP_CACHE_FILE" ]; then
+                warp_show_wg_status
+            else
+                echo -e "${YELLOW}⚠️ 当前未启用 WARP 出站（可执行 'xm warp mode wg' 一键开启内置 WireGuard）！${PLAIN}"
+                return 1
+            fi
+            ;;
+        info)
+            warp_show_info_details "$@"
+            ;;
+        register|reg|renew)
+            if [ "$eng" = "wg" ] || [ -z "$cli" ]; then
+                warp_wg_register "$@"
+                return $?
+            fi
             local cur_port
             cur_port=$(warp_detect_socks_port "" "$cli")
             if "$cli" --accept-tos registration show >/dev/null 2>&1; then
@@ -626,37 +2405,77 @@ manage_warp() {
             "$cli" --accept-tos mode proxy >/dev/null 2>&1 || true
             "$cli" --accept-tos proxy port "$cur_port" >/dev/null 2>&1 || true
             "$cli" --accept-tos connect >/dev/null 2>&1 || true
+            local _i st_out=""
             for _i in $(seq 1 8); do
-                if "$cli" --accept-tos status 2>/dev/null | grep -qi "Connected"; then
-                    break
-                fi
+                st_out=$("$cli" --accept-tos status 2>/dev/null || true)
+                [ -z "$st_out" ] && break
+                printf '%s\n' "$st_out" | grep -qi "Connected" && break
                 sleep 1
             done
             echo -e "${GREEN}✅ WARP 已重新注册并恢复 SOCKS5 代理 (127.0.0.1:${cur_port})！${PLAIN}"
             "$cli" --accept-tos status || true
             ;;
         unregister)
+            if [ "$eng" = "wg" ] || [ -z "$cli" ]; then
+                local auto_y=0
+                [ "${1:-}" = "--yes" ] || [ "${1:-}" = "-y" ] && auto_y=1
+                if [ "$auto_y" -ne 1 ]; then
+                    local cfm=""
+                    read_tty -r -p "确认清除本地缓存的内置 WireGuard WARP 凭据 ($WARP_CACHE_FILE)？[y/N]: " cfm || return 0
+                    [[ "$cfm" == "y" || "$cfm" == "Y" ]] || return 0
+                fi
+                rm -f "$WARP_CACHE_FILE"
+                echo -e "${GREEN}✅ 已清除本地 WARP WireGuard 凭据缓存 ($WARP_CACHE_FILE)。${PLAIN}"
+                return 0
+            fi
             "$cli" --accept-tos disconnect >/dev/null 2>&1 || true
             "$cli" --accept-tos registration delete
             ;;
-        start|connect) "$cli" --accept-tos connect ;;
-        stop|disconnect) "$cli" --accept-tos disconnect ;;
-        restart)
-            if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
-                systemctl start warp-svc 2>/dev/null || true
-                for _i in $(seq 1 10); do
-                    "$cli" --accept-tos status >/dev/null 2>&1 && break
-                    sleep 1
-                done
+        start|connect)
+            if [ "$eng" = "wg" ]; then
+                declare -F start_xray >/dev/null 2>&1 && start_xray || true
+            elif [ -n "$cli" ]; then
+                "$cli" --accept-tos connect
+            else
+                echo -e "${RED}❌ 未检测到已启用的 WARP 引擎，请先执行 'xm warp mode wg'！${PLAIN}"
+                return 1
             fi
-            "$cli" --accept-tos disconnect || true
-            sleep 1
-            "$cli" --accept-tos connect
             ;;
-        status) "$cli" --accept-tos status ;;
-        info) "$cli" --accept-tos registration show ;;
+        stop|disconnect)
+            if [ "$eng" = "wg" ]; then
+                echo -e "${YELLOW}ℹ️ 当前为 Xray 内置用户态 WireGuard 模式，随 Xray 按需分流无需独立后台守护进程。${PLAIN}"
+            elif [ -n "$cli" ]; then
+                "$cli" --accept-tos disconnect
+            fi
+            ;;
+        restart|reload)
+            if [ "$eng" = "wg" ]; then
+                declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only || true
+                echo -e "${GREEN}✅ 已重载 Xray 内置 WireGuard 出站连接！${PLAIN}"
+            elif [ -n "$cli" ]; then
+                if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+                    systemctl start warp-svc 2>/dev/null || true
+                    local _i
+                    for _i in $(seq 1 10); do
+                        "$cli" --accept-tos status >/dev/null 2>&1 && break
+                        sleep 1
+                    done
+                fi
+                "$cli" --accept-tos disconnect || true
+                sleep 1
+                "$cli" --accept-tos connect
+            else
+                echo -e "${RED}❌ 未检测到已启用的 WARP 引擎！${PLAIN}"
+                return 1
+            fi
+            ;;
         port)
-            local target_port="${2:-}"
+            if [ "$eng" = "wg" ]; then
+                echo -e "${YELLOW}ℹ️ 当前处于内置 WireGuard (wg) 模式，无需本地 SOCKS5 端口；如需切换远端接入端口请用 'xm warp endpoint'。${PLAIN}"
+                return 0
+            fi
+            [ -n "$cli" ] || { echo -e "${RED}❌ 未检测到 warp-cli！${PLAIN}"; return 1; }
+            local target_port="${1:-}"
             if [ -z "$target_port" ] || [[ ! "$target_port" =~ ^[0-9]+$ ]] || [ "$target_port" -lt 1 ] || [ "$target_port" -gt 65535 ]; then
                 echo "用法: xm warp port <1-65535> (例如: xm warp port 40000)"
                 return 1
@@ -664,10 +2483,10 @@ manage_warp() {
             local conflict=""
             if command -v ss >/dev/null 2>&1; then
                 conflict=$(ss -tlnp 2>/dev/null | grep -E ":${target_port}[[:space:]]" || true)
-            elif command -v netstat >/dev/null 2>&1; then
+            elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; then
                 conflict=$(netstat -tlnp 2>/dev/null | grep -E ":${target_port}[[:space:]]" || true)
             fi
-            if [ -n "$conflict" ] && ! echo "$conflict" | grep -qE '"warp-svc"|[0-9]+/warp-svc'; then
+            if [ -n "$conflict" ] && ! printf '%s\n' "$conflict" | grep -qE '"warp-svc"|[0-9]+/warp-svc'; then
                 echo -e "${RED}❌ TCP 端口 ${target_port} 已被其他进程占用: ${conflict}${PLAIN}"
                 return 1
             fi
@@ -677,17 +2496,12 @@ manage_warp() {
             fi
             warp_sync_xray_socks_port "$target_port"
             ;;
-        test)
-            local port
-            port=$(warp_detect_socks_port "${2:-}" "$cli")
-            echo -e "${CYAN}>>> 正在通过 SOCKS5 代理 (127.0.0.1:${port}) 测试 Cloudflare 双栈连通性与 WARP 出口...${PLAIN}"
-            echo "--- IPv4 检测 ---"
-            curl -fsS --connect-timeout 5 --max-time 10 -x "socks5h://127.0.0.1:${port}" https://1.1.1.1/cdn-cgi/trace | grep -E '^(ip|loc|warp)=' || echo "IPv4 检测超时或未通"
-            echo "--- IPv6 检测 (AI 分流核心通道) ---"
-            curl -fsS --connect-timeout 5 --max-time 10 -x "socks5h://127.0.0.1:${port}" "https://[2606:4700:4700::1111]/cdn-cgi/trace" | grep -E '^(ip|loc|warp)=' || echo "IPv6 检测超时或未通"
-            ;;
         autostart)
-            case "${2:-}" in
+            if [ "$eng" = "wg" ] && [ -z "$cli" ]; then
+                echo -e "${GREEN}ℹ️ 内置 WireGuard 模式随 Xray 服务自动启动，无需单独开启 warp-svc 自启。${PLAIN}"
+                return 0
+            fi
+            case "${1:-}" in
                 on)
                     systemctl enable --now warp-proxy-autoconnect.service
                     echo -e "${GREEN}✅ WARP 开机自启动已开启！${PLAIN}"
@@ -702,9 +2516,13 @@ manage_warp() {
                     ;;
             esac
             ;;
-        logs)
+        logs|log)
+            if [ "$eng" = "wg" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; then
+                echo -e "${CYAN}ℹ️ 当前使用 Xray 内置 WireGuard 模式（无 warp-svc 进程），请通过 'xm log xray' 查看 Xray 运行日志。${PLAIN}"
+                return 0
+            fi
             if command -v journalctl >/dev/null 2>&1 && is_systemd; then
-                local log_arg="${2:-100}"
+                local log_arg="${1:-100}"
                 if [ "$log_arg" = "-f" ] || [ "$log_arg" = "follow" ]; then
                     journalctl -u warp-svc -f -n 50
                 elif [[ "$log_arg" =~ ^[1-9][0-9]*$ ]]; then
@@ -722,6 +2540,7 @@ manage_warp() {
             warp_upgrade_pkg "$cli"
             ;;
         *)
+            echo -e "${RED}❌ 未知 WARP 子命令: ${sub}${PLAIN}" >&2
             warp_print_help
             return 1
             ;;

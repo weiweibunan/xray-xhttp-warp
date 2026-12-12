@@ -75,6 +75,24 @@ is_systemd() {
 }
 
 _NEEDS_ROOT=1
+_xm_args_want_help() {
+    local _prev="" _a _idx=0
+    for _a in "$@"; do
+        _idx=$((_idx + 1))
+        case "$_prev" in
+            --auth|-a|--obfs|--token|--license|--key|--ech-keys)
+                _prev=""
+                continue
+                ;;
+        esac
+        case "$_a" in
+            -h|--help) return 0 ;;
+            help) [ "$_idx" -le 2 ] && return 0 ;;
+        esac
+        _prev="$_a"
+    done
+    return 1
+}
 _can_unpriv_warp_cli() {
     command -v warp-cli >/dev/null 2>&1 || return 1
     [ -e "$WARP_CACHE_FILE" ] && return 1
@@ -85,13 +103,13 @@ _can_unpriv_warp_cli() {
     is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null
 }
 if _xm_all_modules_present || [ -w "$_XM_MOD_DIR" ] || [ -w "$(dirname "$_XM_MOD_DIR")" ]; then
-    if [ "$_CALLER_NAME" = "warp" ]; then
+    if _xm_args_want_help "$@"; then
+        _NEEDS_ROOT=0
+    elif [ "$_CALLER_NAME" = "warp" ]; then
         case "${1:-}" in
             ""|help|-h|--help) _NEEDS_ROOT=0 ;;
             status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
         esac
-    elif [ "${1:-}" = "help" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-        _NEEDS_ROOT=0
     elif [ "${1:-}" = "warp" ] || [ "${1:-}" = "15" ]; then
         case "${2:-}" in
             help|-h|--help) _NEEDS_ROOT=0 ;;
@@ -212,7 +230,7 @@ xm_print_help() {
   bbr (12)                      开启 TCP BBR + fq 与 UDP/TCP 缓冲区调优
   loglevel [级别] (13)          切换 Xray 日志级别 (error|warning|info|debug)
   cert [status|issue|renew](14) 管理 SSL 证书 (acme.sh)
-  warp [子命令] (15)            管理 Cloudflare WARP 客户端或内置 WireGuard 出口
+  warp [子命令] (15)            管理双引擎 WARP (mode [wg|client]|test [--ai]|endpoint [auto]|license|register|--help)
   update-script (16)            在线热更新 xm 管理脚本与子模块
   reinstall [--yes] (17)        保持当前参数一键重装并同步最新配置结构
   ssh [子命令|端口] (18)        SSH 安全加固与密钥管理中心 (status|port|key|password|fix-perms|--help)
@@ -277,13 +295,15 @@ menu() {
         echo -e " ${GREEN}13.${PLAIN} 切换 Xray 日志级别 (loglevel)"
         echo -e " ${GREEN}14.${PLAIN} SSL 证书申请/查看/续期 (cert)"
         if is_using_builtin_warp_wg; then
-            echo -e " ${GREEN}15.${PLAIN} 管理 WARP 内置 WireGuard 出口 (warp)"
+            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${GREEN}[内置WG]${PLAIN}"
+        elif [ -f "$CONFIG" ] && grep -q '"socks-warp"' "$CONFIG" 2>/dev/null && command -v warp-cli >/dev/null 2>&1; then
+            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${CYAN}[warp-cli]${PLAIN}"
         elif command -v warp-cli >/dev/null 2>&1; then
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp)"
+            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${CYAN}[warp-cli]${PLAIN}"
         elif [ -f "$WARP_CACHE_FILE" ]; then
-            echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
+            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${YELLOW}[WG凭据已缓存]${PLAIN}"
         else
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp) ${YELLOW}[未安装]${PLAIN}"
+            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${YELLOW}[未启用]${PLAIN}"
         fi
         echo -e " ${GREEN}16.${PLAIN} 仅更新 xm 管理脚本 (update-script)"
         echo -e " ${GREEN}17.${PLAIN} 一键保持当前参数重装同步最新配置 (reinstall)"
@@ -330,7 +350,7 @@ menu() {
             12) enable_bbr ;;
             13) set_loglevel ;;
             14) manage_cert ;;
-            15) manage_warp ;;
+            15) manage_warp; continue ;;
             16) update_xm_script 1 ;;
             17) reinstall_keep_params 1 ;;
             18) manage_ssh; continue ;;
@@ -355,6 +375,27 @@ if [ "$_CALLER_NAME" = "warp" ]; then
         manage_warp "$@"
     fi
     exit $?
+fi
+
+if _xm_args_want_help "$@"; then
+    case "${1:-}" in
+        ""|menu|help|-h|--help|1|info|2|start|3|stop|4|restart|res|reload|reload-xray|5|status|7|uuid|9|update-core|update-cloudflared|upgrade-cloudflared|update-geo|11|test|12|bbr|13|loglevel)
+            xm_print_help
+            exit 0
+            ;;
+        6|log)
+            echo "用法: xm log [xray|tunnel]"
+            exit 0
+            ;;
+        8|tunnel|token)
+            tunnel_print_help
+            exit 0
+            ;;
+        21|ech|tls-ech)
+            ech_print_help
+            exit 0
+            ;;
+    esac
 fi
 
 case "${1:-}" in

@@ -374,16 +374,37 @@ update_xm_script() {
 }
 
 reinstall_keep_params() {
-    local from_menu="${1:-0}"
-    [ $# -gt 0 ] && shift
-    local auto_yes=0 _a
-    for _a in "$@"; do
-        case "$_a" in
+    local from_menu="0"
+    if [ "${1:-}" = "0" ] || [ "${1:-}" = "1" ]; then
+        from_menu="$1"
+        shift
+    fi
+    local auto_yes=0 req_warp_mode=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
             help|-h|--help)
-                echo "用法: xm reinstall [--yes|-y]"
+                echo "用法: xm reinstall [--yes|-y] [--warp-mode <auto|wg|client>]"
                 return 0
                 ;;
-            --yes|-y) auto_yes=1 ;;
+            --yes|-y)
+                auto_yes=1
+                shift
+                ;;
+            --warp-mode)
+                if [ "$#" -lt 2 ]; then
+                    echo -e "${RED}❌ 参数 $1 缺少对应的模式 (auto|wg|client)！${PLAIN}" >&2
+                    return 1
+                fi
+                req_warp_mode="$2"
+                shift 2
+                ;;
+            --warp-mode=*)
+                req_warp_mode="${1#*=}"
+                shift
+                ;;
+            *)
+                shift
+                ;;
         esac
     done
 
@@ -393,10 +414,25 @@ reinstall_keep_params() {
     fi
 
     load_tunnel_meta
-    local mode_label uuid
+    local mode_label uuid cur_warp_engine="client" warp_engine_label="官方 warp-cli (SOCKS5)"
     uuid=$(get_inbound_field "" "uuid")
+    if [ -f "$CONFIG" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            jq -e '(.outbounds // []) | any(.protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1 && cur_warp_engine="wg"
+        elif grep -q '"wireguard"' "$CONFIG" 2>/dev/null; then
+            cur_warp_engine="wg"
+        fi
+    fi
+    [ -n "$req_warp_mode" ] && cur_warp_engine="$req_warp_mode"
+    case "$cur_warp_engine" in
+        wg|wireguard) cur_warp_engine="wg"; warp_engine_label="Xray 内置用户态 WireGuard (免守护进程)" ;;
+        auto) warp_engine_label="自动适配 (auto)" ;;
+        *) cur_warp_engine="client"; warp_engine_label="官方 warp-cli (SOCKS5)" ;;
+    esac
     if [ "$TUNNEL_MODE" = "1" ]; then
         mode_label="容器/NAT 穿透模式 (Cloudflare Tunnel)"
+        cur_warp_engine="wg"
+        warp_engine_label="Xray 内置用户态 WireGuard"
     elif [ "$CF_TUNNEL_ENABLED" = "1" ]; then
         mode_label="标准原生 VPS + CF 隧道双模式"
     else
@@ -407,6 +443,7 @@ reinstall_keep_params() {
     echo -e "${GREEN}          一键保持当前参数重装 (同步最新脚本与配置结构)             ${PLAIN}"
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "  当前运行模式 : ${CYAN}${mode_label}${PLAIN}"
+    echo -e "  当前 WARP引擎: ${CYAN}${warp_engine_label}${PLAIN}"
     echo -e "  保留用户 UUID: ${CYAN}${uuid:-现有UUID}${PLAIN}"
     echo -e "  保留配置项   : ${GREEN}端口 / 路径 / SSL 证书 / 隧道 Token / WARP / Hy2 / ECH / 自定义路由${PLAIN}"
     echo -e "  更新内容     : ${YELLOW}拉取最新安装脚本、Xray 与规则库，按最新标准模板重建 config.json 与服务${PLAIN}"
@@ -475,7 +512,7 @@ reinstall_keep_params() {
         chmod +x "$s"
     done
 
-    REINSTALL_MODE=1 REINSTALL_NONINTERACTIVE="$auto_yes" bash "${stage_dir}/install.sh" reinstall || rc=$?
+    OPT_WARP_MODE="$cur_warp_engine" REPO_URL="$repo_url" REINSTALL_MODE=1 REINSTALL_NONINTERACTIVE="$auto_yes" bash "${stage_dir}/install.sh" reinstall || rc=$?
     rm -rf "$stage_dir"
     [ "$rc" -eq 0 ] || return "$rc"
 
@@ -509,6 +546,7 @@ migrate_print_help() {
   --reissue-cert   附带 --reissue-cert（默认开启：执行时先弹出证书申请菜单，签完后其余配置全自动完成）
   --keep-cert      不附带 --reissue-cert（目标机已有 /etc/xray/cert 有效证书时直接复用，无证书时再弹菜单）
   --rebench-cf     隧道协议导出为 --cf-proto auto 在目标机重新测速（默认直接保留当前已锁定的 http2/quic/default 协议）
+  --no-warp-license 不在迁移命令中附带 WARP+ 许可证密钥 (--warp-license)
   --no-routing     不导出自定义分流规则（目标机使用标准默认分流）
   --oneline        输出为单行命令（默认按参数分组以 \ 换行格式化，方便阅读和手工修改）
   --raw            仅输出纯命令本身（不打印外框与说明文字，方便脚本重定向）
@@ -534,12 +572,13 @@ _format_migrate_cf_proto_arg() {
 }
 
 export_migrate_command() {
-    local reissue_cert=1 include_routing=1 oneline=0 raw_only=0 rebench_cf=0
+    local reissue_cert=1 include_routing=1 include_warp_license=1 oneline=0 raw_only=0 rebench_cf=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --reissue-cert) reissue_cert=1; shift ;;
             --keep-cert) reissue_cert=0; shift ;;
             --rebench-cf) rebench_cf=1; shift ;;
+            --no-warp-license) include_warp_license=0; shift ;;
             --no-routing) include_routing=0; shift ;;
             --oneline|--single-line) oneline=1; shift ;;
             --raw|-q|--quiet) raw_only=1; shift ;;
@@ -621,10 +660,20 @@ export_migrate_command() {
         fi
     fi
 
-    local cur_loglevel="error" wg_ep="" socks_port="" cf_proto_export=""
+    local cur_loglevel="error" has_wg_warp=0 wg_ep="" socks_port="" warp_lic="" warp_cache_path="" cf_proto_export=""
     cur_loglevel=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null || echo "error")
+    jq -e '(.outbounds // []) | any(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1 && has_wg_warp=1
     wg_ep=$(jq -r '([(.outbounds // [])[] | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
     socks_port=$(jq -r '([(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
+    for warp_cache_path in "${WARP_CACHE_FILE:-}" "$(_xm_etc_dir)/warp-tunnel.json" "/etc/xray/warp-tunnel.json"; do
+        if [ -n "$warp_cache_path" ] && [ -f "$warp_cache_path" ]; then
+            warp_lic=$(jq -r '.license_key // empty' "$warp_cache_path" 2>/dev/null || true)
+            if [ -z "$wg_ep" ] && [ "$has_wg_warp" -eq 1 ]; then
+                wg_ep=$(jq -r '.endpoint // empty' "$warp_cache_path" 2>/dev/null || true)
+            fi
+            break
+        fi
+    done
 
     if [ "$TUNNEL_MODE" = "1" ]; then
         local local_port path_xt
@@ -656,6 +705,9 @@ export_migrate_command() {
         fi
         if [ -n "$wg_ep" ] && [ "$wg_ep" != "162.159.192.1:2408" ] && [ "$wg_ep" != "[2606:4700:d0::a29f:c001]:2408" ]; then
             cmd_groups+=("--warp-endpoint $(xm_shell_quote "$wg_ep")")
+        fi
+        if [ "$include_warp_license" -eq 1 ] && [ -n "$warp_lic" ]; then
+            cmd_groups+=("--warp-license $(xm_shell_quote "$warp_lic")")
         fi
     else
         local port_xc path_xc port_h3 path_h3 hy2_json has_xt_inb=0
@@ -766,8 +818,16 @@ export_migrate_command() {
             fi
         fi
 
-        if [ -n "$socks_port" ] && [ "$socks_port" != "40000" ]; then
+        if [ "$has_wg_warp" -eq 1 ]; then
+            cmd_groups+=("--warp-mode wg")
+            if [ -n "$wg_ep" ] && [ "$wg_ep" != "162.159.192.1:2408" ] && [ "$wg_ep" != "[2606:4700:d0::a29f:c001]:2408" ]; then
+                cmd_groups+=("--warp-endpoint $(xm_shell_quote "$wg_ep")")
+            fi
+        elif [ -n "$socks_port" ] && [ "$socks_port" != "40000" ]; then
             cmd_groups+=("--warp-port ${socks_port}")
+        fi
+        if [ "$include_warp_license" -eq 1 ] && [ -n "$warp_lic" ]; then
+            cmd_groups+=("--warp-license $(xm_shell_quote "$warp_lic")")
         fi
     fi
 
@@ -797,6 +857,15 @@ export_migrate_command() {
         return 0
     fi
 
+    local masked_lic=""
+    if [ "$include_warp_license" -eq 1 ] && [ -n "$warp_lic" ]; then
+        if [ "${#warp_lic}" -gt 8 ]; then
+            masked_lic="${warp_lic:0:4}-****-${warp_lic: -4}"
+        else
+            masked_lic="****"
+        fi
+    fi
+
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "${GREEN}          跨机迁移 / 明文带参重新安装 一键命令导出                  ${PLAIN}"
     echo -e "${BLUE}====================================================================${PLAIN}"
@@ -805,6 +874,7 @@ export_migrate_command() {
         echo -e "  导出模式     : ${CYAN}容器/NAT 穿透模式 (tunnel | 协议导出: --cf-proto ${cf_proto_export} | 边缘IP: ${CF_TUNNEL_IP_VERSION:-auto})${PLAIN}"
         [ -n "${CF_CDN_ENDPOINTS:-}" ] && echo -e "  优选地址列表 : ${GREEN}${CF_CDN_ENDPOINTS}${PLAIN}"
         [ -n "$wg_ep" ] && [ "$wg_ep" != "162.159.192.1:2408" ] && [ "$wg_ep" != "[2606:4700:d0::a29f:c001]:2408" ] && echo -e "  WARP 接入点  : ${GREEN}${wg_ep}${PLAIN}"
+        [ -n "$masked_lic" ] && echo -e "  WARP+ 许可证 : ${GREEN}已包含 (${masked_lic})${PLAIN}"
     else
         echo -e "  证书策略     : $([ "$reissue_cert" -eq 1 ] && echo "${YELLOW}重新申请证书 (--reissue-cert: 弹出证书菜单，签完自动完成后续安装)${PLAIN}" || echo "${GREEN}优先复用现有证书 (--keep-cert)${PLAIN}")"
         echo -e "  XHTTP 端口   : ${CYAN}TCP/CDN=${port_xc}, H3/UDP=${port_h3}${PLAIN}"
@@ -818,7 +888,12 @@ export_migrate_command() {
             echo -e "  附加隧道     : ${GREEN}已包含 Cloudflare Tunnel (${CF_TUNNEL_DOMAIN} | --cf-proto ${cf_proto_export} | 边缘IP: ${CF_TUNNEL_IP_VERSION:-auto})${PLAIN}"
             [ -n "${CF_CDN_ENDPOINTS:-}" ] && echo -e "  优选地址列表 : ${GREEN}${CF_CDN_ENDPOINTS}${PLAIN}"
         fi
-        [ -n "$socks_port" ] && [ "$socks_port" != "40000" ] && echo -e "  WARP 端口    : ${GREEN}127.0.0.1:${socks_port}${PLAIN}"
+        if [ "$has_wg_warp" -eq 1 ]; then
+            echo -e "  WARP 引擎    : ${GREEN}Xray 内置用户态 WireGuard (--warp-mode wg${wg_ep:+ | Endpoint: ${wg_ep}})${PLAIN}"
+        else
+            echo -e "  WARP 引擎    : ${CYAN}官方 warp-cli (SOCKS5 127.0.0.1:${socks_port:-40000})${PLAIN}"
+        fi
+        [ -n "$masked_lic" ] && echo -e "  WARP+ 许可证 : ${GREEN}已包含 (${masked_lic})${PLAIN}"
     fi
     [ -n "$cur_loglevel" ] && [ "$cur_loglevel" != "error" ] && echo -e "  日志级别     : ${GREEN}${cur_loglevel}${PLAIN}"
     if [ "$include_routing" -eq 0 ]; then

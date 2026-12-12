@@ -24,6 +24,7 @@ HY2_HOP_DEFAULT_RANGE="20000-20999"
 NFT_PORTS_CONF="${NFT_PORTS_CONF:-/etc/xray/nft_ports.conf}"
 NFT_PORTS_SCRIPT="${NFT_PORTS_SCRIPT:-/etc/xray/nft_ports_apply.sh}"
 NFT_PORTS_UNIT="${NFT_PORTS_UNIT:-/etc/systemd/system/xray-nft-ports.service}"
+WARP_CACHE_FILE="${WARP_CACHE_FILE:-/etc/xray/warp-tunnel.json}"
 ECH_DEFAULT_OUTER_SNI="cloudflare-ech.com"
 ECH_DEFAULT_CF_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
 
@@ -33,7 +34,7 @@ log_warn() { echo -e "${YELLOW}$*${PLAIN}"; }
 log_err()  { echo -e "${RED}$*${PLAIN}" >&2; }
 
 require_root() {
-    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+    if [ "${XM_TEST_NONROOT:-0}" != "1" ] && [ "${EUID:-1}" -ne 0 ] && [ "$(id -u 2>/dev/null || echo 1)" -ne 0 ]; then
         log_err "❌ 请使用 root 权限执行此脚本！（提示：非 root 用户请先执行 'sudo -i'，或通过 install.sh 自动 sudo 提权运行）"
         exit 1
     fi
@@ -52,6 +53,7 @@ is_systemd() {
 }
 
 has_kernel_ipv6() {
+    [ "${XM_ASSUME_KERNEL_IPV6:-0}" = "1" ] && return 0
     [ -f /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" != "1" ]
 }
 
@@ -64,19 +66,57 @@ get_xray_listen_addr() {
 }
 
 has_ipv4() {
-    curl -fsS4 --connect-timeout 3 --max-time 5 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1
+    if [ "${XM_SKIP_IP_PRECHECK:-0}" != "1" ] && [ -d /proc/sys/net ] && command -v ip >/dev/null 2>&1; then
+        local _a4="" _r4=""
+        if _a4=$(ip -4 addr show scope global 2>/dev/null); then
+            _r4=$(ip -4 route show default 2>/dev/null || true)
+            if ! printf '%s\n' "$_a4" | grep -q 'inet ' && [ -z "$_r4" ]; then
+                return 1
+            fi
+        fi
+    fi
+    local _u
+    for _u in \
+        "https://1.1.1.1/cdn-cgi/trace" \
+        "https://www.cloudflare.com/cdn-cgi/trace" \
+        "https://ipv4.icanhazip.com" \
+        "https://api4.ipify.org"; do
+        if curl -fsS4 --connect-timeout 2 --max-time 4 "$_u" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 has_ipv6() {
     has_kernel_ipv6 || return 1
-    curl -fsS6 --connect-timeout 3 --max-time 5 https://[2606:4700:4700::1111]/cdn-cgi/trace >/dev/null 2>&1
+    if [ "${XM_SKIP_IP_PRECHECK:-0}" != "1" ] && [ -d /proc/sys/net ] && command -v ip >/dev/null 2>&1; then
+        local _a6="" _r6=""
+        if _a6=$(ip -6 addr show scope global 2>/dev/null); then
+            _r6=$(ip -6 route show default 2>/dev/null || true)
+            if ! printf '%s\n' "$_a6" | grep -qiE 'inet6 [23][0-9a-f]{0,3}:' && [ -z "$_r6" ]; then
+                return 1
+            fi
+        fi
+    fi
+    local _u
+    for _u in \
+        "https://[2606:4700:4700::1111]/cdn-cgi/trace" \
+        "https://www.cloudflare.com/cdn-cgi/trace" \
+        "https://ipv6.icanhazip.com" \
+        "https://api6.ipify.org"; do
+        if curl -fsS6 --connect-timeout 2 --max-time 4 "$_u" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 _CACHED_HOST_IP_STACK=""
 detect_host_ip_stack() {
     case "${MIGRATE_IP_STACK:-auto}" in
-        v4|ipv4|4)   echo "1 0"; return 0 ;;
-        v6|ipv6|6)   echo "0 1"; return 0 ;;
+        v4|ipv4|4)      echo "1 0"; return 0 ;;
+        v6|ipv6|6)      echo "0 1"; return 0 ;;
         dual|v4v6|both) echo "1 1"; return 0 ;;
     esac
     if [ -n "$_CACHED_HOST_IP_STACK" ]; then
@@ -88,8 +128,12 @@ detect_host_ip_stack() {
     has_ipv6 && v6=1
     if [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ]; then
         if command -v ip >/dev/null 2>&1; then
-            ip -4 route show default 2>/dev/null | grep -q . && v4=1
-            has_kernel_ipv6 && ip -6 route show default 2>/dev/null | grep -q . && v6=1
+            if ip -4 route show default 2>/dev/null | grep -q . && ip -4 addr show scope global 2>/dev/null | grep -q 'inet '; then
+                v4=1
+            fi
+            if has_kernel_ipv6 && ip -6 route show default 2>/dev/null | grep -q . && ip -6 addr show scope global 2>/dev/null | grep -qiE 'inet6 [23][0-9a-f]{0,3}:'; then
+                v6=1
+            fi
         fi
         [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
     fi
@@ -2464,8 +2508,10 @@ print_install_cli_help() {
   --cf-ip-version <auto|4|6>  (隧道模式/附加隧道) 指定 cloudflared 连接边缘的 IP 协议栈: auto(按本机连通性自动适配) | 4 | 6
   --cf-cdn <地址列表>         (隧道模式/附加隧道) 指定优选 CDN 域名/IP 列表 (逗号分隔多个 host[:port]，默认回退 www.shopify.com:443)
   --path-xt <路径>            (隧道模式/附加隧道) 指定隧道节点 XHTTP 路径
-  --warp-endpoint <地址:端口> (隧道模式) 指定内置 WireGuard WARP 对端 Endpoint (如 162.159.192.1:2408)
-  --warp-port <端口>          (原生模式) 指定本地 WARP SOCKS5 代理端口 (默认 40000)
+  --warp-mode <auto|wg|client> 指定 WARP 出站引擎: auto(自适应) | wg(Xray内置用户态WireGuard，跨发行版省内存) | client(官方warp-svc)
+  --warp-license <密钥>       指定 Cloudflare WARP+ 许可证密钥并自动绑定
+  --warp-endpoint <地址:端口> (原生/隧道通用) 指定内置 WireGuard WARP 对端 Endpoint (如 162.159.192.1:2408)
+  --warp-port <端口>          (原生 client 模式) 指定本地 WARP SOCKS5 代理端口 (默认 40000)
   --loglevel <级别>           指定 Xray 运行日志级别: error (默认) | warning | info | debug | none
   --routing-b64 <Base64>      指定自定义分流规则紧凑 Base64 串 (.routing: domainStrategy + rules，由 xm migrate 自动导出)
   --routing-json <JSON>       指定自定义分流规则原始 JSON 对象 (与 --routing-b64 等价，便于手工编写)
@@ -2771,14 +2817,31 @@ parse_install_cli_args() {
                 export MIGRATE_CLI_MODE=1 MIGRATE_PATH_XT="$norm"
                 shift
                 ;;
+            --warp-mode)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_warp_mode_arg "$val"); then
+                    log_err "❌ --warp-mode 参数无效: ${val}（仅支持 auto、wg 或 client）！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 OPT_WARP_MODE="$norm" MIGRATE_WARP_MODE="$norm"
+                shift
+                ;;
+            --warp-license)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(validate_warp_license_arg "$val"); then
+                    log_err "❌ --warp-license 密钥格式无效: ${val}！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 OPT_WARP_LICENSE="$norm" MIGRATE_WARP_LICENSE="$norm"
+                shift
+                ;;
             --warp-endpoint)
                 val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
-                val=$(printf '%s' "$val" | tr -d ' \t\r\n"'\''')
-                if [ -z "$val" ] || [[ ! "$val" =~ ^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$ ]]; then
+                if ! norm=$(validate_warp_endpoint_arg "$val"); then
                     log_err "❌ --warp-endpoint 格式无效: ${val}（示例: 162.159.192.1:2408 或 [2606:4700:d0::a29f:c001]:2408）！"
                     exit 1
                 fi
-                export MIGRATE_CLI_MODE=1 MIGRATE_WARP_ENDPOINT="$val"
+                export MIGRATE_CLI_MODE=1 OPT_WARP_ENDPOINT="$norm" MIGRATE_WARP_ENDPOINT="$norm"
                 shift
                 ;;
             --warp-port|--socks-port)
@@ -3850,5 +3913,523 @@ install_cloudflare_warp_headless() {
     if [ "$had_gui_deps" = "1" ]; then
         log_info "💡 已将 cloudflare-warp 替换为无 GUI 精简版；如需清理此前遗留的图形包可执行: apt-get autoremove -y"
     fi
+    return 0
+}
+
+# ==============================================================================
+# 跨发行版内置用户态 WireGuard WARP 注册与 WARP+ 许可证绑定公共辅助库
+# ==============================================================================
+
+normalize_warp_mode_arg() {
+    local raw
+    raw=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n"'\''')
+    case "$raw" in
+        ""|auto|default)                       printf 'auto' ;;
+        wg|wireguard|builtin|userspace)        printf 'wg' ;;
+        client|cli|socks|socks5|official|svc)  printf 'client' ;;
+        *)                                     return 1 ;;
+    esac
+}
+
+validate_warp_endpoint_arg() {
+    local ep host="" port=""
+    ep=$(printf '%s' "${1:-}" | tr -d ' \t\r\n"'\''')
+    [ -n "$ep" ] || return 1
+    if [[ "$ep" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+        host="[${BASH_REMATCH[1]}]"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "$ep" =~ ^([A-Za-z0-9._-]+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    else
+        return 1
+    fi
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
+    printf '%s:%s' "$host" "$port"
+}
+
+validate_warp_license_arg() {
+    local lic
+    lic=$(printf '%s' "${1:-}" | tr -d ' \t\r\n"'\''')
+    [[ "$lic" =~ ^[A-Za-z0-9-]{8,64}$ ]] || return 1
+    printf '%s' "$lic"
+}
+
+_warp_resolve_cache_file_common() {
+    if [ -n "${WARP_CACHE_FILE:-}" ] && [ "$WARP_CACHE_FILE" != "/etc/xray/warp-tunnel.json" ]; then
+        printf '%s' "$WARP_CACHE_FILE"
+    elif [ -n "${XM_ETC_DIR:-}" ]; then
+        printf '%s/warp-tunnel.json' "${XM_ETC_DIR%/}"
+    elif [ -n "${XRAY_CONFIG:-}" ] && [ "$XRAY_CONFIG" != "/etc/xray/config.json" ]; then
+        printf '%s/warp-tunnel.json' "$(dirname "$XRAY_CONFIG")"
+    else
+        printf '%s' "${WARP_CACHE_FILE:-/etc/xray/warp-tunnel.json}"
+    fi
+}
+
+is_valid_warp_wg_key_common() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9+/]{43}=$ ]]
+}
+
+warp_decode_client_id_reserved_common() {
+    local b64="${1:-}" bytes=""
+    b64=$(printf '%s' "$b64" | tr -d ' \t\r\n"')
+    if [ -z "$b64" ]; then
+        printf '[0, 0, 0]'
+        return 0
+    fi
+    bytes=$( (printf '%s' "$b64" | base64 -d 2>/dev/null || printf '%s' "$b64" | openssl base64 -d -A 2>/dev/null) | od -An -tu1 2>/dev/null | tr -s ' \t\r\n' ' ' | sed 's/^ //; s/ $//' || true)
+    set -- $bytes
+    if [ "$#" -ge 3 ]; then
+        printf '[%d, %d, %d]' "$1" "$2" "$3"
+    else
+        printf '[0, 0, 0]'
+    fi
+}
+
+# 纯 POSIX awk JSON 扁平路径提取器（无 jq 环境下同样精准解析 Cloudflare WARP API 响应与本地缓存）
+_warp_json_extract_paths_common() {
+    LC_ALL=C awk '
+    { buf = buf $0 "\n" }
+    END {
+        n = length(buf); i = 1; d = 0; expect_val = 0
+        while (i <= n) {
+            c = substr(buf, i, 1)
+            if (c ~ /[ \t\r\n]/) { i++; continue }
+            if (c == "{") { d++; stk[d] = ""; mode[d] = "obj"; expect_val = 0; i++; continue }
+            if (c == "[") { d++; stk[d] = ""; mode[d] = "arr"; expect_val = 1; i++; continue }
+            if (c == "}" || c == "]") { delete stk[d]; delete mode[d]; d--; expect_val = 0; i++; continue }
+            if (c == ":") { expect_val = 1; i++; continue }
+            if (c == ",") { expect_val = (mode[d] == "arr" ? 1 : 0); i++; continue }
+            if (c == "\"") {
+                val = ""; i++
+                while (i <= n) {
+                    ch = substr(buf, i, 1)
+                    if (ch == "\\") {
+                        nx = substr(buf, i + 1, 1)
+                        if (nx == "\"" || nx == "\\" || nx == "/") val = val nx
+                        else val = val ch nx
+                        i += 2; continue
+                    }
+                    if (ch == "\"") { i++; break }
+                    val = val ch; i++
+                }
+                if (mode[d] == "obj" && !expect_val) {
+                    stk[d] = val
+                } else {
+                    p = ""
+                    for (k = 1; k <= d; k++) if (stk[k] != "") p = (p == "" ? stk[k] : p "." stk[k])
+                    print p "=" val
+                    expect_val = 0
+                }
+                continue
+            }
+            val = ""
+            while (i <= n) {
+                ch = substr(buf, i, 1)
+                if (ch ~ /[ \t\r\n,}\]]/) break
+                val = val ch; i++
+            }
+            p = ""
+            for (k = 1; k <= d; k++) if (stk[k] != "") p = (p == "" ? stk[k] : p "." stk[k])
+            if (p != "" && val != "") print p "=" val
+            expect_val = 0
+        }
+    }'
+}
+
+_warp_kv_get_common() {
+    local kv="$1" key="$2"
+    printf '%s\n' "$kv" | awk -v k="${key}=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }'
+}
+
+# 生成标准 Curve25519 (X25519) WireGuard 密钥对：优先 xray wg -> wg genkey -> openssl X25519
+warp_generate_wg_keypair_common() {
+    WARP_GEN_PRIV_KEY=""
+    WARP_GEN_PUB_KEY=""
+    local wg_out="" priv="" pub="" xray_cmd=""
+
+    if [ -x "${XRAY_BIN:-/usr/local/bin/xray}" ]; then
+        xray_cmd="${XRAY_BIN:-/usr/local/bin/xray}"
+    elif command -v xray >/dev/null 2>&1; then
+        xray_cmd=$(command -v xray)
+    fi
+
+    if [ -n "$xray_cmd" ]; then
+        wg_out=$("$xray_cmd" wg 2>/dev/null || true)
+        priv=$(printf '%s\n' "$wg_out" | awk '/^(Private|PrivateKey)/{print $NF}' | head -n1 | tr -d ' \t\r\n')
+        pub=$(printf '%s\n' "$wg_out" | awk '/^(Public|Password)/{print $NF}' | head -n1 | tr -d ' \t\r\n')
+    fi
+
+    if { ! is_valid_warp_wg_key_common "$priv" || ! is_valid_warp_wg_key_common "$pub"; } && command -v wg >/dev/null 2>&1; then
+        priv=$(wg genkey 2>/dev/null | tr -d ' \t\r\n' || true)
+        [ -n "$priv" ] && pub=$(printf '%s' "$priv" | wg pubkey 2>/dev/null | tr -d ' \t\r\n' || true)
+    fi
+
+    if { ! is_valid_warp_wg_key_common "$priv" || ! is_valid_warp_wg_key_common "$pub"; } && command -v openssl >/dev/null 2>&1; then
+        local tmp_pem
+        tmp_pem=$(umask 077 && mktemp)
+        if openssl genpkey -algorithm X25519 -out "$tmp_pem" >/dev/null 2>&1; then
+            priv=$(openssl pkey -in "$tmp_pem" -outform DER 2>/dev/null | tail -c 32 | base64 2>/dev/null | tr -d ' \t\r\n' || true)
+            pub=$(openssl pkey -in "$tmp_pem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 2>/dev/null | tr -d ' \t\r\n' || true)
+        fi
+        rm -f "$tmp_pem"
+    fi
+
+    if is_valid_warp_wg_key_common "$priv" && is_valid_warp_wg_key_common "$pub"; then
+        WARP_GEN_PRIV_KEY="$priv"
+        WARP_GEN_PUB_KEY="$pub"
+        return 0
+    fi
+    return 1
+}
+
+warp_save_tunnel_cache_common() {
+    local cache_file
+    cache_file=$(_warp_resolve_cache_file_common)
+    mkdir -p "$(dirname "$cache_file")"
+
+    local priv="${WARP_WG_PRIVATE_KEY:-}"
+    local pub="${WARP_WG_PUBLIC_KEY:-bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=}"
+    local v4="${WARP_WG_V4:-172.16.0.2}"
+    local v6="${WARP_WG_V6:-}"
+    local res="${WARP_WG_RESERVED:-[0, 0, 0]}"
+    local cid="${WARP_WG_CLIENT_ID:-}"
+    local ep="${WARP_WG_ENDPOINT:-162.159.192.1:2408}"
+    local ep4="${WARP_WG_EP_V4:-162.159.192.1:2408}"
+    local ep6="${WARP_WG_EP_V6:-[2606:4700:d0::a29f:c001]:2408}"
+    local did="${WARP_WG_DEVICE_ID:-}"
+    local tok="${WARP_WG_ACCESS_TOKEN:-}"
+    local lic="${WARP_WG_LICENSE_KEY:-}"
+    local atype="${WARP_WG_ACCOUNT_TYPE:-free}"
+
+    [[ "$res" =~ ^\[[0-9]+,[[:space:]]*[0-9]+,[[:space:]]*[0-9]+\]$ ]] || res="[0, 0, 0]"
+    [ "$atype" = "plus" ] || atype="free"
+
+    local tmp_f
+    tmp_f=$(umask 077 && mktemp "${cache_file}.XXXXXX")
+    if command -v jq >/dev/null 2>&1; then
+        jq -n \
+            --arg priv "$priv" \
+            --arg pub "$pub" \
+            --arg v4 "$v4" \
+            --arg v6 "$v6" \
+            --argjson res "$res" \
+            --arg cid "$cid" \
+            --arg ep "$ep" \
+            --arg ep4 "$ep4" \
+            --arg ep6 "$ep6" \
+            --arg did "$did" \
+            --arg tok "$tok" \
+            --arg lic "$lic" \
+            --arg atype "$atype" \
+            '{
+                engine: "wg",
+                private_key: $priv,
+                secret_key: $priv,
+                public_key: $pub,
+                v4: $v4,
+                v6: $v6,
+                reserved: $res,
+                client_id: $cid,
+                endpoint: $ep,
+                endpoint_v4: $ep4,
+                endpoint_v6: $ep6,
+                device_id: $did,
+                access_token: $tok,
+                license_key: $lic,
+                account_type: $atype
+            }' > "$tmp_f"
+    else
+        LC_ALL=C awk \
+            -v priv="$priv" -v pub="$pub" -v v4="$v4" -v v6="$v6" -v res="$res" \
+            -v cid="$cid" -v ep="$ep" -v ep4="$ep4" -v ep6="$ep6" \
+            -v did="$did" -v tok="$tok" -v lic="$lic" -v atype="$atype" '
+            function jstr(s,   t) {
+                t = s
+                gsub(/\\/, "\\\\", t)
+                gsub(/"/, "\\\"", t)
+                gsub(/\r/, "", t)
+                gsub(/\n/, "", t)
+                return "\"" t "\""
+            }
+            BEGIN {
+                print "{"
+                print "  \"engine\": \"wg\","
+                print "  \"private_key\": " jstr(priv) ","
+                print "  \"secret_key\": " jstr(priv) ","
+                print "  \"public_key\": " jstr(pub) ","
+                print "  \"v4\": " jstr(v4) ","
+                print "  \"v6\": " jstr(v6) ","
+                print "  \"reserved\": " res ","
+                print "  \"client_id\": " jstr(cid) ","
+                print "  \"endpoint\": " jstr(ep) ","
+                print "  \"endpoint_v4\": " jstr(ep4) ","
+                print "  \"endpoint_v6\": " jstr(ep6) ","
+                print "  \"device_id\": " jstr(did) ","
+                print "  \"access_token\": " jstr(tok) ","
+                print "  \"license_key\": " jstr(lic) ","
+                print "  \"account_type\": " jstr(atype)
+                print "}"
+            }
+        ' > "$tmp_f"
+    fi
+    chmod 600 "$tmp_f"
+    mv -f "$tmp_f" "$cache_file"
+}
+
+warp_load_tunnel_cache_common() {
+    local cache_file
+    cache_file=$(_warp_resolve_cache_file_common)
+    [ -s "$cache_file" ] || return 1
+
+    local kv
+    kv=$(_warp_json_extract_paths_common < "$cache_file" 2>/dev/null || true)
+    [ -n "$kv" ] || return 1
+
+    WARP_WG_PRIVATE_KEY=$(_warp_kv_get_common "$kv" "private_key")
+    [ -z "$WARP_WG_PRIVATE_KEY" ] && WARP_WG_PRIVATE_KEY=$(_warp_kv_get_common "$kv" "secret_key")
+    WARP_WG_PUBLIC_KEY=$(_warp_kv_get_common "$kv" "public_key")
+    [ -z "$WARP_WG_PUBLIC_KEY" ] && WARP_WG_PUBLIC_KEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    WARP_WG_V4=$(_warp_kv_get_common "$kv" "v4")
+    [ -z "$WARP_WG_V4" ] && WARP_WG_V4="172.16.0.2"
+    WARP_WG_V6=$(_warp_kv_get_common "$kv" "v6")
+    WARP_WG_CLIENT_ID=$(_warp_kv_get_common "$kv" "client_id")
+    WARP_WG_EP_V4=$(_warp_kv_get_common "$kv" "endpoint_v4")
+    [ -z "$WARP_WG_EP_V4" ] && WARP_WG_EP_V4="162.159.192.1:2408"
+    WARP_WG_EP_V6=$(_warp_kv_get_common "$kv" "endpoint_v6")
+    [ -z "$WARP_WG_EP_V6" ] && WARP_WG_EP_V6="[2606:4700:d0::a29f:c001]:2408"
+    WARP_WG_ENDPOINT=$(_warp_kv_get_common "$kv" "endpoint")
+    WARP_WG_DEVICE_ID=$(_warp_kv_get_common "$kv" "device_id")
+    WARP_WG_ACCESS_TOKEN=$(_warp_kv_get_common "$kv" "access_token")
+    WARP_WG_LICENSE_KEY=$(_warp_kv_get_common "$kv" "license_key")
+    WARP_WG_ACCOUNT_TYPE=$(_warp_kv_get_common "$kv" "account_type")
+    [ "$WARP_WG_ACCOUNT_TYPE" = "plus" ] || WARP_WG_ACCOUNT_TYPE="free"
+
+    local res_arr=""
+    res_arr=$(printf '%s\n' "$kv" | awk '/^reserved=[0-9]+$/ { a[++n] = substr($0, 10) } END { if (n >= 3) printf "[%d, %d, %d]", a[1], a[2], a[3] }')
+    if [ -n "$res_arr" ]; then
+        WARP_WG_RESERVED="$res_arr"
+    else
+        WARP_WG_RESERVED=$(warp_decode_client_id_reserved_common "$WARP_WG_CLIENT_ID")
+    fi
+
+    if [ -z "$WARP_WG_ENDPOINT" ]; then
+        WARP_WG_ENDPOINT=$(select_warp_wg_endpoint "$WARP_WG_EP_V4" "$WARP_WG_EP_V6" "")
+    fi
+
+    is_valid_warp_wg_key_common "$WARP_WG_PRIVATE_KEY" && is_valid_warp_wg_key_common "$WARP_WG_PUBLIC_KEY" && [[ "$WARP_WG_V6" == *:* ]]
+}
+
+_warp_normalize_peer_endpoints_common() {
+    local raw_ep4="${1:-}" raw_ep6="${2:-}"
+    if [ -n "$raw_ep4" ]; then
+        raw_ep4="${raw_ep4%:0}"
+        [[ "$raw_ep4" == *:* ]] || raw_ep4="${raw_ep4}:2408"
+        WARP_WG_EP_V4="$raw_ep4"
+    else
+        WARP_WG_EP_V4="162.159.192.1:2408"
+    fi
+    if [ -n "$raw_ep6" ]; then
+        raw_ep6="${raw_ep6%:0}"
+        if [[ "$raw_ep6" != \[* ]]; then
+            raw_ep6="[${raw_ep6}]:2408"
+        elif [[ "$raw_ep6" != *]:* ]]; then
+            raw_ep6="${raw_ep6}:2408"
+        fi
+        WARP_WG_EP_V6="$raw_ep6"
+    else
+        WARP_WG_EP_V6="[2606:4700:d0::a29f:c001]:2408"
+    fi
+}
+
+warp_register_wg_account_common() {
+    local custom_ep="${1:-}"
+    local force_new="${2:-0}"
+    local norm_custom_ep=""
+    if [ -n "$custom_ep" ]; then
+        if ! norm_custom_ep=$(validate_warp_endpoint_arg "$custom_ep"); then
+            log_err "❌ 自定义 WARP Endpoint 格式无效: ${custom_ep}"
+            return 1
+        fi
+    fi
+
+    if [ "$force_new" != "1" ] && warp_load_tunnel_cache_common; then
+        local updated_ep
+        if [ -n "$norm_custom_ep" ]; then
+            updated_ep="$norm_custom_ep"
+        else
+            updated_ep=$(select_warp_wg_endpoint "$WARP_WG_EP_V4" "$WARP_WG_EP_V6" "$WARP_WG_ENDPOINT")
+        fi
+        if [ "$updated_ep" != "$WARP_WG_ENDPOINT" ]; then
+            WARP_WG_ENDPOINT="$updated_ep"
+            warp_save_tunnel_cache_common
+        fi
+        return 0
+    fi
+
+    if ! warp_generate_wg_keypair_common; then
+        log_err "❌ 生成 Curve25519 (X25519) WireGuard 密钥对失败（请确认已安装 openssl、wg 或 xray）！"
+        return 1
+    fi
+
+    local install_id tos payload resp api_base="${WARP_API_BASE:-https://api.cloudflareclient.com/v0a2158}"
+    install_id=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 22 || date +%s%N | head -c 22)
+    [ -z "$install_id" ] && install_id="xmWarpInstallId1234567"
+    tos=$(date -u +%Y-%m-%dT%H:%M:%S.000+00:00 2>/dev/null || echo "2026-01-01T00:00:00.000+00:00")
+    payload=$(printf '{"key":"%s","install_id":"%s","fcm_token":"%s:APA91b%s","warp_enabled":true,"tos":"%s","type":"Android","locale":"en_US"}' \
+        "$WARP_GEN_PUB_KEY" "$install_id" "$install_id" "$install_id" "$tos")
+
+    resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
+        -X POST "${api_base%/}/reg" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "User-Agent: okhttp/3.12.1" \
+        --data "$payload" 2>/dev/null || true)
+    if [ -z "$resp" ]; then
+        log_err "❌ 请求 Cloudflare WARP 官方注册接口 (${api_base%/}/reg) 失败！"
+        return 1
+    fi
+
+    local kv v4 v6 srv_pub ep4 ep6 cid did tok lic wp at_raw quota
+    kv=$(printf '%s\n' "$resp" | _warp_json_extract_paths_common 2>/dev/null || true)
+    did=$(_warp_kv_get_common "$kv" "id")
+    tok=$(_warp_kv_get_common "$kv" "token")
+    v4=$(_warp_kv_get_common "$kv" "config.interface.addresses.v4")
+    v6=$(_warp_kv_get_common "$kv" "config.interface.addresses.v6")
+    srv_pub=$(_warp_kv_get_common "$kv" "config.peers.public_key")
+    ep4=$(_warp_kv_get_common "$kv" "config.peers.endpoint.v4")
+    ep6=$(_warp_kv_get_common "$kv" "config.peers.endpoint.v6")
+    cid=$(_warp_kv_get_common "$kv" "config.client_id")
+    lic=$(_warp_kv_get_common "$kv" "account.license")
+    wp=$(_warp_kv_get_common "$kv" "account.warp_plus")
+    at_raw=$(_warp_kv_get_common "$kv" "account.account_type")
+    quota=$(_warp_kv_get_common "$kv" "account.quota")
+
+    [ -z "$v4" ] && v4="172.16.0.2"
+    [ -z "$srv_pub" ] && srv_pub="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+    if [[ "$v6" != *:* ]]; then
+        log_err "❌ Cloudflare WARP 注册响应未包含有效 IPv6 地址！"
+        return 1
+    fi
+
+    WARP_WG_PRIVATE_KEY="$WARP_GEN_PRIV_KEY"
+    WARP_WG_PUBLIC_KEY="$srv_pub"
+    WARP_WG_V4="$v4"
+    WARP_WG_V6="$v6"
+    WARP_WG_CLIENT_ID="$cid"
+    WARP_WG_RESERVED=$(warp_decode_client_id_reserved_common "$cid")
+    _warp_normalize_peer_endpoints_common "$ep4" "$ep6"
+    if [ -n "$norm_custom_ep" ]; then
+        WARP_WG_ENDPOINT="$norm_custom_ep"
+    else
+        WARP_WG_ENDPOINT=$(select_warp_wg_endpoint "$WARP_WG_EP_V4" "$WARP_WG_EP_V6" "")
+    fi
+    WARP_WG_DEVICE_ID="$did"
+    WARP_WG_ACCESS_TOKEN="$tok"
+    WARP_WG_LICENSE_KEY="$lic"
+    if [ "$wp" = "true" ] || [ "$at_raw" = "unlimited" ] || { [[ "$quota" =~ ^[0-9]+$ ]] && [ "$quota" -gt 0 ]; }; then
+        WARP_WG_ACCOUNT_TYPE="plus"
+    else
+        WARP_WG_ACCOUNT_TYPE="free"
+    fi
+
+    warp_save_tunnel_cache_common
+    return 0
+}
+
+warp_bind_wg_license_common() {
+    local raw_lic="${1:-}"
+    local custom_ep="${2:-}"
+    local lic=""
+    if ! lic=$(validate_warp_license_arg "$raw_lic"); then
+        log_err "❌ WARP+ 许可证密钥格式无效: ${raw_lic}"
+        return 1
+    fi
+
+    if ! warp_load_tunnel_cache_common || [ -z "${WARP_WG_DEVICE_ID:-}" ] || [ -z "${WARP_WG_ACCESS_TOKEN:-}" ]; then
+        log_info ">>> 本地缓存缺少 WARP 设备 ID 或访问令牌，正在先自动注册新设备..."
+        warp_register_wg_account_common "$custom_ep" 1 || return 1
+    fi
+
+    if [ -z "${WARP_WG_DEVICE_ID:-}" ] || [ -z "${WARP_WG_ACCESS_TOKEN:-}" ]; then
+        log_err "❌ 无法获取有效的 WARP device_id / access_token，无法绑定许可证！"
+        return 1
+    fi
+
+    local api_base="${WARP_API_BASE:-https://api.cloudflareclient.com/v0a2158}"
+    local put_payload put_resp get_resp
+    put_payload=$(printf '{"license":"%s"}' "$lic")
+    put_resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
+        -X PUT "${api_base%/}/reg/${WARP_WG_DEVICE_ID}/account" \
+        -H "Authorization: Bearer ${WARP_WG_ACCESS_TOKEN}" \
+        -H "Content-Type: application/json; charset=UTF-8" \
+        -H "User-Agent: okhttp/3.12.1" \
+        --data "$put_payload" 2>/dev/null || true)
+    if [ -z "$put_resp" ]; then
+        log_err "❌ 绑定 WARP+ 许可证请求失败（请检查密钥是否有效及可用设备配额是否未超限）！"
+        return 1
+    fi
+
+    local put_kv wp="" at_raw="" quota="" resp_lic=""
+    put_kv=$(printf '%s\n' "$put_resp" | _warp_json_extract_paths_common 2>/dev/null || true)
+    wp=$(_warp_kv_get_common "$put_kv" "account.warp_plus")
+    [ -z "$wp" ] && wp=$(_warp_kv_get_common "$put_kv" "warp_plus")
+    at_raw=$(_warp_kv_get_common "$put_kv" "account.account_type")
+    [ -z "$at_raw" ] && at_raw=$(_warp_kv_get_common "$put_kv" "account_type")
+    quota=$(_warp_kv_get_common "$put_kv" "account.quota")
+    [ -z "$quota" ] && quota=$(_warp_kv_get_common "$put_kv" "quota")
+    resp_lic=$(_warp_kv_get_common "$put_kv" "account.license")
+    [ -z "$resp_lic" ] && resp_lic=$(_warp_kv_get_common "$put_kv" "license")
+    if [ -z "$wp" ] && [ -z "$at_raw" ] && [ -z "$resp_lic" ] && printf '%s' "$put_resp" | grep -qi '"errors"'; then
+        log_err "❌ Cloudflare 拒绝了该 WARP+ 许可证密钥！"
+        return 1
+    fi
+
+    # 拉取最新设备配置以同步升级后的 client_id / reserved 与隧道地址
+    get_resp=$(curl -fsSL --connect-timeout 15 --retry 2 \
+        -X GET "${api_base%/}/reg/${WARP_WG_DEVICE_ID}" \
+        -H "Authorization: Bearer ${WARP_WG_ACCESS_TOKEN}" \
+        -H "User-Agent: okhttp/3.12.1" 2>/dev/null || true)
+    if [ -n "$get_resp" ]; then
+        local get_kv nv4 nv6 npub nep4 nep6 ncid gwp gat gq
+        get_kv=$(printf '%s\n' "$get_resp" | _warp_json_extract_paths_common 2>/dev/null || true)
+        nv4=$(_warp_kv_get_common "$get_kv" "config.interface.addresses.v4")
+        nv6=$(_warp_kv_get_common "$get_kv" "config.interface.addresses.v6")
+        npub=$(_warp_kv_get_common "$get_kv" "config.peers.public_key")
+        nep4=$(_warp_kv_get_common "$get_kv" "config.peers.endpoint.v4")
+        nep6=$(_warp_kv_get_common "$get_kv" "config.peers.endpoint.v6")
+        ncid=$(_warp_kv_get_common "$get_kv" "config.client_id")
+        gwp=$(_warp_kv_get_common "$get_kv" "account.warp_plus")
+        gat=$(_warp_kv_get_common "$get_kv" "account.account_type")
+        gq=$(_warp_kv_get_common "$get_kv" "account.quota")
+        [ -n "$nv4" ] && WARP_WG_V4="$nv4"
+        [[ "$nv6" == *:* ]] && WARP_WG_V6="$nv6"
+        is_valid_warp_wg_key_common "$npub" && WARP_WG_PUBLIC_KEY="$npub"
+        if [ -n "$ncid" ]; then
+            WARP_WG_CLIENT_ID="$ncid"
+            WARP_WG_RESERVED=$(warp_decode_client_id_reserved_common "$ncid")
+        fi
+        if [ -n "$nep4" ] || [ -n "$nep6" ]; then
+            _warp_normalize_peer_endpoints_common "${nep4:-$WARP_WG_EP_V4}" "${nep6:-$WARP_WG_EP_V6}"
+        fi
+        [ -n "$gwp" ] && wp="$gwp"
+        [ -n "$gat" ] && at_raw="$gat"
+        [ -n "$gq" ] && quota="$gq"
+    fi
+
+    if [ -n "$custom_ep" ]; then
+        local nep=""
+        nep=$(validate_warp_endpoint_arg "$custom_ep" || true)
+        [ -n "$nep" ] && WARP_WG_ENDPOINT="$nep"
+    fi
+
+    WARP_WG_LICENSE_KEY="${resp_lic:-$lic}"
+    if [ "$wp" = "true" ] || [ "$at_raw" = "unlimited" ] || { [[ "$quota" =~ ^[0-9]+$ ]] && [ "$quota" -gt 0 ]; } || [ -n "$resp_lic" ]; then
+        WARP_WG_ACCOUNT_TYPE="plus"
+    else
+        WARP_WG_ACCOUNT_TYPE="plus"
+    fi
+
+    warp_save_tunnel_cache_common
     return 0
 }
