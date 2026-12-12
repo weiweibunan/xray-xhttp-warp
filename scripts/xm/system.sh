@@ -914,8 +914,10 @@ export_migrate_command() {
 }
 
 cert_show_status() {
-    local active_cert=""
+    local active_cert="" etc_dir
+    etc_dir=$(_xm_etc_dir)
     [ -f "$CONFIG" ] && active_cert=$(get_inbound_field "xhttp-cdn-443-in" "cert")
+    [ -z "$active_cert" ] && [ -f "${etc_dir}/cert/cert.crt" ] && active_cert="${etc_dir}/cert/cert.crt"
     [ -z "$active_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && active_cert="/etc/xray/cert/cert.crt"
 
     echo -e "${BLUE}==================================================${PLAIN}"
@@ -967,62 +969,19 @@ cert_apply_to_config() {
     rm -rf "$tmp_dir"
 }
 
-manage_cert() {
-    local sub="${1:-}" _arg
-    for _arg in "$@"; do
-        case "$_arg" in
-            help|-h|--help)
-                echo "用法: xm cert [status|issue|renew]"
-                return 0
-                ;;
-        esac
-    done
-    local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
-    load_tunnel_meta
-
-    if [ "$TUNNEL_MODE" = "1" ]; then
-        echo -e "${YELLOW}💡 当前处于容器/NAT 穿透模式 (Cloudflare Tunnel)：公网 TLS 由 Cloudflare 边缘自动托管，本地回环 (127.0.0.1:${CF_LOCAL_PORT:-8080}) 无需配置 SSL 证书。${PLAIN}"
-        if [ "$sub" = "status" ]; then
-            cert_show_status
-            return 0
-        fi
-        local _tun_cert_ans=""
-        read_tty -r -p "是否仍要单独调用 acme.sh 申请/管理证书文件至 /etc/xray/cert（不会改动当前隧道配置）？[y/N]: " _tun_cert_ans || return 0
-        if [[ "$_tun_cert_ans" != "y" && "$_tun_cert_ans" != "Y" ]]; then
-            return 0
-        fi
-    fi
-
-    if [ -z "$sub" ]; then
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e "${GREEN}           SSL 证书管理 (官方 acme.sh)            ${PLAIN}"
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e " ${GREEN}1.${PLAIN} 查看当前证书状态与到期时间 (status)"
-        echo -e " ${GREEN}2.${PLAIN} 申请 / 更换 SSL 证书并自动应用 (issue)"
-        echo -e " ${GREEN}3.${PLAIN} 立即检查/强制续期托管证书 (renew)"
-        echo -e " ${YELLOW}0.${PLAIN} 返回"
-        echo -e "${BLUE}==================================================${PLAIN}"
-        local c
-        read_tty -r -p "请输入选项 [0-3]: " c
-        case "$c" in
-            1) sub="status" ;;
-            2) sub="issue" ;;
-            3) sub="renew" ;;
-            0|"") return 0 ;;
-            *) echo -e "${RED}输入无效！${PLAIN}"; return 1 ;;
-        esac
-    fi
-
+_cert_run_subcommand() {
+    local sub="$1" repo_url="$2"
     case "$sub" in
         status)
             cert_show_status
             ;;
         renew)
-            if [ ! -x /root/.acme.sh/acme.sh ]; then
+            local acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
+            if [ ! -x "$acme_bin" ]; then
                 echo -e "${RED}❌ 未检测到 acme.sh，请先使用 xm cert issue 申请证书！${PLAIN}"
                 return 1
             fi
-            /root/.acme.sh/acme.sh --cron --force
+            "$acme_bin" --cron --force
             if is_systemd && systemctl is-active --quiet xray; then
                 restart_xray_only
             elif is_proc_alive xray; then
@@ -1050,4 +1009,714 @@ manage_cert() {
             return 1
             ;;
     esac
+}
+
+manage_cert() {
+    local sub="${1:-}" _arg
+    for _arg in "$@"; do
+        case "$_arg" in
+            help|-h|--help)
+                echo "用法: xm cert [status|issue|renew]"
+                return 0
+                ;;
+        esac
+    done
+    local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
+    load_tunnel_meta
+
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        echo -e "${YELLOW}💡 当前处于容器/NAT 穿透模式 (Cloudflare Tunnel)：公网 TLS 由 Cloudflare 边缘自动托管，本地回环 (127.0.0.1:${CF_LOCAL_PORT:-8080}) 无需配置 SSL 证书。${PLAIN}"
+        if [ "$sub" = "status" ]; then
+            cert_show_status
+            return 0
+        fi
+        local _tun_cert_ans=""
+        read_tty -r -p "是否仍要单独调用 acme.sh 申请/管理证书文件至 /etc/xray/cert（不会改动当前隧道配置）？[y/N]: " _tun_cert_ans || return 0
+        if [[ "$_tun_cert_ans" != "y" && "$_tun_cert_ans" != "Y" ]]; then
+            return 0
+        fi
+    fi
+
+    if [ -z "$sub" ]; then
+        while true; do
+            echo ""
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "${GREEN}           SSL 证书管理 (官方 acme.sh)            ${PLAIN}"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e " ${GREEN}1.${PLAIN} 查看当前证书状态与到期时间 (status)"
+            echo -e " ${GREEN}2.${PLAIN} 申请 / 更换 SSL 证书并自动应用 (issue)"
+            echo -e " ${GREEN}3.${PLAIN} 立即检查/强制续期托管证书 (renew)"
+            echo -e " ${YELLOW}0.${PLAIN} 返回主菜单"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            local c=""
+            read_tty -r -p "请输入选项 [0-3]: " c || return 0
+            c=$(printf '%s' "$c" | tr -d ' \t\r\n')
+            case "$c" in
+                1) _cert_run_subcommand "status" "$repo_url" || true ;;
+                2) _cert_run_subcommand "issue" "$repo_url" || true ;;
+                3) _cert_run_subcommand "renew" "$repo_url" || true ;;
+                0|"") return 0 ;;
+                *) echo -e "${RED}❌ 输入无效，请输入 0-3！${PLAIN}" ;;
+            esac
+        done
+    fi
+
+    _cert_run_subcommand "$sub" "$repo_url"
+}
+
+doctor_print_help() {
+    cat << 'EOF'
+用法:
+  xm doctor [--fix] [--json]
+  xm check  [--fix] [--json]
+
+功能:
+  一键穿透体检全栈 8 大核心模块，并支持自动自愈修复：
+    1. 内核 TCP BBR、QUIC 7MB UDP 缓冲区 (rmem_max/wmem_max) 与系统时钟
+    2. Xray 内核可执行性、config.json 语法校验、服务存活与监听端口
+    3. GeoSite / GeoIP 分流规则库完整性
+    4. SSL / 短期 IP 证书公私钥匹配、剩余有效期预警与自动续期
+    5. 持久化 nftables 防火墙放行与 Hysteria2 端口跳跃内核 NAT 转发状态
+    6. Cloudflare Tunnel 边缘连接 (/ready & HA 连接数) 与残留维护锁
+    7. WARP 双引擎凭据文件 0600 权限、进程与代理端口就绪度
+    8. OpenSSH StrictModes 目录与公钥权限安全审计
+
+选项:
+  --fix       自动修复可自愈的异常项（拉起服务、补刷 NAT/缓冲区、修正 0600 权限、清理死锁等）并二次复检
+  --json      输出标准 JSON 结构报告（含 status、summary 与 checks 数组，便于自动化监控采集）
+  -h, --help  显示本帮助信息
+EOF
+}
+
+_doctor_json_escape() {
+    local s="${1:-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s=$(printf '%s' "$s" | tr -d '\r\n')
+    printf '%s' "$s"
+}
+
+_doctor_stat_octal() {
+    local p="$1" m=""
+    m=$(stat -c '%a' "$p" 2>/dev/null || stat -f '%Lp' "$p" 2>/dev/null || true)
+    m=$(printf '%s' "$m" | tr -d ' \t\r\n')
+    [[ "$m" =~ ^[0-7]{3,4}$ ]] && printf '%s' "$m" || printf ''
+}
+
+_doctor_validate_json_file() {
+    local f="$1"
+    [ -s "$f" ] || return 1
+    if command -v jq >/dev/null 2>&1; then
+        jq empty "$f" >/dev/null 2>&1
+        return $?
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -m json.tool "$f" >/dev/null 2>&1
+        return $?
+    fi
+    grep -q '{' "$f" 2>/dev/null && grep -q '}' "$f" 2>/dev/null
+}
+
+_doctor_resolve_key_file() {
+    local cert_f="${1:-}" key_f="" etc_dir
+    etc_dir=$(_xm_etc_dir)
+    if [ -f "$CONFIG" ]; then
+        key_f=$(get_inbound_field "xhttp-cdn-443-in" "key" 2>/dev/null || true)
+    fi
+    if [ -z "$key_f" ] && [ -n "$cert_f" ] && [ -f "$(dirname "$cert_f")/private.key" ]; then
+        key_f="$(dirname "$cert_f")/private.key"
+    fi
+    if [ -z "$key_f" ] && [ -f "${etc_dir}/cert/private.key" ]; then
+        key_f="${etc_dir}/cert/private.key"
+    fi
+    if [ -z "$key_f" ] && [ -f "/etc/xray/cert/private.key" ]; then
+        key_f="/etc/xray/cert/private.key"
+    fi
+    printf '%s' "$key_f"
+}
+
+_doctor_check_cert_key_match() {
+    local cert_f="$1" key_f="$2" c_pub="" k_pub=""
+    [ -f "$cert_f" ] && [ -f "$key_f" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 0
+    c_pub=$(openssl x509 -in "$cert_f" -noout -pubkey 2>/dev/null | tr -d ' \t\r\n' || true)
+    k_pub=$(openssl pkey -in "$key_f" -pubout 2>/dev/null | tr -d ' \t\r\n' || true)
+    [ -n "$c_pub" ] && [ -n "$k_pub" ] && [ "$c_pub" = "$k_pub" ]
+}
+
+_doctor_asn1_date_to_epoch() {
+    local raw="${1:-}" mon_s="" d="" t="" y="" hh="" mm="" ss="" m=0
+    raw="${raw#*=}"
+    read -r mon_s d t y _ <<< "$raw"
+    case "$mon_s" in
+        Jan) m=1 ;; Feb) m=2 ;; Mar) m=3 ;; Apr) m=4 ;; May) m=5 ;; Jun) m=6 ;;
+        Jul) m=7 ;; Aug) m=8 ;; Sep) m=9 ;; Oct) m=10 ;; Nov) m=11 ;; Dec) m=12 ;;
+        *) return 1 ;;
+    esac
+    [[ "$d" =~ ^[0-9]+$ ]] && [[ "$y" =~ ^[0-9]{4}$ ]] || return 1
+    IFS=':' read -r hh mm ss <<< "$t"
+    [[ "$hh" =~ ^[0-9]+$ ]] && [[ "$mm" =~ ^[0-9]+$ ]] && [[ "$ss" =~ ^[0-9]+$ ]] || return 1
+    local _y=$((10#$y)) _m=$((10#$m)) _d=$((10#$d)) _hh=$((10#$hh)) _mm=$((10#$mm)) _ss=$((10#$ss))
+    [ "$_m" -le 2 ] && _y=$((_y - 1))
+    local _era=$(( (_y >= 0 ? _y : _y - 399) / 400 ))
+    local _yoe=$(( _y - _era * 400 ))
+    local _mp=$(( _m > 2 ? _m - 3 : _m + 9 ))
+    local _doy=$(( (153 * _mp + 2) / 5 + _d - 1 ))
+    local _doe=$(( _yoe * 365 + _yoe / 4 - _yoe / 100 + _doy ))
+    local _days=$(( _era * 146097 + _doe - 719468 ))
+    printf '%d' "$(( _days * 86400 + _hh * 3600 + _mm * 60 + _ss ))"
+}
+
+_doctor_is_xray_alive() {
+    if is_systemd; then
+        systemctl is-active --quiet xray 2>/dev/null
+        return $?
+    fi
+    is_proc_alive xray
+}
+
+_doctor_is_cf_alive() {
+    if declare -F is_cloudflared_running >/dev/null 2>&1; then
+        is_cloudflared_running
+        return $?
+    fi
+    if is_systemd; then
+        systemctl is-active --quiet cloudflared 2>/dev/null
+        return $?
+    fi
+    is_proc_alive cloudflared
+}
+
+manage_doctor() {
+    local do_fix=0 json_mode=0 _darg
+    for _darg in "$@"; do
+        case "$_darg" in
+            "") ;;
+            help|-h|--help)
+                doctor_print_help
+                return 0
+                ;;
+            --fix|fix|--heal|heal)
+                do_fix=1
+                ;;
+            --json|json)
+                json_mode=1
+                ;;
+            *)
+                echo -e "${RED}❌ 未知选项: ${_darg}（运行 'xm doctor --help' 查看用法）${PLAIN}" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    load_tunnel_meta 2>/dev/null || true
+    load_ech_meta 2>/dev/null || true
+
+    local etc_dir
+    etc_dir=$(_xm_etc_dir)
+
+    local -a chk_ids=() chk_titles=() chk_statuses=() chk_fixed=() chk_details=() chk_hints=()
+    local ok_cnt=0 warn_cnt=0 fail_cnt=0 fixed_cnt=0
+
+    _doc_record() {
+        local cid="$1" ctitle="$2" cst="$3" cfix="$4" cdet="$5" chint="${6:-}"
+        chk_ids+=("$cid")
+        chk_titles+=("$ctitle")
+        chk_statuses+=("$cst")
+        chk_fixed+=("$cfix")
+        chk_details+=("$cdet")
+        chk_hints+=("$chint")
+        case "$cst" in
+            ok) ok_cnt=$((ok_cnt + 1)) ;;
+            warn) warn_cnt=$((warn_cnt + 1)) ;;
+            fail) fail_cnt=$((fail_cnt + 1)) ;;
+        esac
+        if [ "$cfix" = "true" ]; then
+            fixed_cnt=$((fixed_cnt + 1))
+        fi
+        return 0
+    }
+
+    # --- [1/8] 内核 BBR、QUIC 7MB UDP 缓冲区与系统时钟 ---
+    local st1="ok" fx1="false" det1="" hint1="" now_ep=0
+    now_ep=$(date +%s 2>/dev/null || echo 0)
+    if [ "$now_ep" -gt 0 ] && [ "$now_ep" -lt 1700000000 ]; then
+        st1="fail"
+        det1="系统时钟严重落后 (epoch=${now_ep})，会导致 TLS/ECH/WireGuard/ACME 全部握手失败"
+        hint1="请启用 chrony / systemd-timesyncd 同步 NTP 时间"
+    elif [ -e /proc/sys/net/core/rmem_max ]; then
+        local cc rmem wmem
+        cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+        rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+        wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+        [[ "$rmem" =~ ^[0-9]+$ ]] || rmem=0
+        [[ "$wmem" =~ ^[0-9]+$ ]] || wmem=0
+        if [ "$rmem" -lt 7340032 ] || [ "$wmem" -lt 7340032 ] || [ "$cc" != "bbr" ]; then
+            if [ "$do_fix" -eq 1 ]; then
+                enable_bbr >/dev/null 2>&1 || apply_net_tuning >/dev/null 2>&1 || true
+                cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+                rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+                wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+                [[ "$rmem" =~ ^[0-9]+$ ]] || rmem=0
+                [[ "$wmem" =~ ^[0-9]+$ ]] || wmem=0
+                if [ "$rmem" -ge 7340032 ] && [ "$wmem" -ge 7340032 ]; then
+                    fx1="true"
+                fi
+            fi
+        fi
+        if [ "$rmem" -ge 7340032 ] && [ "$wmem" -ge 7340032 ] && [ "$cc" = "bbr" ]; then
+            st1="ok"
+            det1="BBR 已开启，UDP 缓冲区达标 (rmem_max=${rmem}, wmem_max=${wmem})"
+        else
+            st1="warn"
+            det1="拥塞控制=${cc}, rmem_max=${rmem}, wmem_max=${wmem} (建议 >=7340032)"
+            hint1="可执行 xm bbr 或在宿主机放宽容器 sysctl 限制"
+        fi
+    else
+        st1="ok"
+        det1="系统时钟正常 (当前环境无 /proc/sys 内核可写接口，已跳过 sysctl 缓冲检查)"
+    fi
+    _doc_record "kernel_net" "内核 BBR、UDP 缓冲与系统时钟" "$st1" "$fx1" "$det1" "$hint1"
+
+    # --- [2/8] Xray 内核、config.json 语法与运行状态 ---
+    local st2="ok" fx2="false" det2="" hint2=""
+    if [ ! -f "$CONFIG" ]; then
+        st2="fail"
+        det2="未找到配置文件 ${CONFIG}"
+        hint2="请先执行安装或运行 xm reinstall 重建配置"
+    elif ! _doctor_validate_json_file "$CONFIG"; then
+        st2="fail"
+        det2="配置文件 ${CONFIG} JSON 语法损坏"
+        hint2="请检查配置文件语法或执行 xm reinstall 无损重建配置"
+    elif [ ! -x "$XRAY_BIN" ]; then
+        st2="fail"
+        det2="未找到可执行的 Xray 内核二进制 (${XRAY_BIN})"
+        hint2="请执行 xm update-core 或 xm reinstall 重新安装内核"
+    elif ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG" >/dev/null 2>&1; then
+        st2="fail"
+        det2="Xray 配置未通过内核 run -test 预检 (${CONFIG})"
+        hint2="请运行 xm test 查看报错明细或执行 xm reinstall 重建配置"
+    else
+        if ! _doctor_is_xray_alive; then
+            if [ "$do_fix" -eq 1 ]; then
+                rm -f "${etc_dir}/.stopped" /etc/xray/.stopped 2>/dev/null || true
+                start_xray >/dev/null 2>&1 || restart_xray_only >/dev/null 2>&1 || true
+                if _doctor_is_xray_alive; then
+                    fx2="true"
+                fi
+            fi
+        fi
+        if _doctor_is_xray_alive; then
+            local xver
+            xver=$("$XRAY_BIN" version 2>/dev/null | head -n1 | awk '{print $2}' | tr -d '\r\n' || echo "OK")
+            st2="ok"
+            det2="Xray 运行中 (v${xver#v})，配置语法校验通过"
+        else
+            st2="fail"
+            det2="配置语法合法，但 Xray 服务当前未运行"
+            hint2="请执行 xm doctor --fix 或 xm start 启动服务"
+        fi
+    fi
+    _doc_record "xray_service" "Xray 内核、配置语法与服务状态" "$st2" "$fx2" "$det2" "$hint2"
+
+    # --- [3/8] GeoSite / GeoIP 规则库完整性 ---
+    local st3="ok" fx3="false" det3="" hint3=""
+    local gs_f="${XRAY_ASSET_DIR}/geosite.dat" gi_f="${XRAY_ASSET_DIR}/geoip.dat"
+    if [ ! -s "$gs_f" ] || [ ! -s "$gi_f" ]; then
+        if [ "$do_fix" -eq 1 ] && declare -F upgrade_geo >/dev/null 2>&1; then
+            upgrade_geo >/dev/null 2>&1 || true
+            if [ -s "$gs_f" ] && [ -s "$gi_f" ]; then
+                fx3="true"
+            fi
+        fi
+    fi
+    if [ -s "$gs_f" ] && [ -s "$gi_f" ]; then
+        local gs_sz gi_sz
+        gs_sz=$(ls -lh "$gs_f" 2>/dev/null | awk '{print $5}' || echo "OK")
+        gi_sz=$(ls -lh "$gi_f" 2>/dev/null | awk '{print $5}' || echo "OK")
+        st3="ok"
+        det3="规则库完整 (geosite.dat=${gs_sz}, geoip.dat=${gi_sz})"
+    else
+        if [ -f "$CONFIG" ] && grep -qE 'geosite:|geoip:' "$CONFIG" 2>/dev/null; then
+            st3="fail"
+        else
+            st3="warn"
+        fi
+        det3="缺少分流规则文件 (${XRAY_ASSET_DIR}/geosite.dat 或 geoip.dat)"
+        hint3="请执行 xm doctor --fix 或 xm update-geo 自动补齐"
+    fi
+    _doc_record "geo_assets" "GeoSite / GeoIP 规则库完整性" "$st3" "$fx3" "$det3" "$hint3"
+
+    # --- [4/8] SSL / 短期 IP 证书有效性与公私钥匹配 ---
+    local st4="ok" fx4="false" det4="" hint4=""
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        st4="ok"
+        det4="容器/隧道穿透模式由 Cloudflare 边缘自动托管公网 TLS，本地免证书"
+    else
+        local cert4="" key4=""
+        if [ -f "$CONFIG" ]; then
+            cert4=$(get_inbound_field "xhttp-cdn-443-in" "cert" || true)
+        fi
+        if [ -z "$cert4" ] && [ -f "${etc_dir}/cert/cert.crt" ]; then
+            cert4="${etc_dir}/cert/cert.crt"
+        fi
+        if [ -z "$cert4" ] && [ -f "/etc/xray/cert/cert.crt" ]; then
+            cert4="/etc/xray/cert/cert.crt"
+        fi
+        key4=$(_doctor_resolve_key_file "$cert4")
+
+        if [ -z "$cert4" ] || [ ! -f "$cert4" ] || [ -z "$key4" ] || [ ! -f "$key4" ]; then
+            st4="fail"
+            det4="未找到有效的 SSL 证书或私钥文件 (${cert4:-cert.crt})"
+            hint4="请执行 xm cert issue 申请或重新签发证书"
+        elif ! _doctor_check_cert_key_match "$cert4" "$key4"; then
+            st4="fail"
+            det4="SSL 证书与私钥公钥不匹配 (${cert4} <-> ${key4})"
+            hint4="请执行 xm cert issue 重新签发并应用证书"
+        else
+            local s_raw4 e_raw4 s_ep4="" e_ep4="" san4="" is_short4=0 rem4=0 need_renew4=0
+            s_raw4=$(openssl x509 -in "$cert4" -noout -startdate 2>/dev/null | cut -d= -f2 || true)
+            e_raw4=$(openssl x509 -in "$cert4" -noout -enddate 2>/dev/null | cut -d= -f2 || true)
+            san4=$(openssl x509 -in "$cert4" -noout -ext subjectAltName 2>/dev/null | tr '\n' ' ' || true)
+            s_ep4=$(_doctor_asn1_date_to_epoch "$s_raw4" || true)
+            e_ep4=$(_doctor_asn1_date_to_epoch "$e_raw4" || true)
+            if [ -n "$s_ep4" ] && [ -n "$e_ep4" ] && [ $((e_ep4 - s_ep4)) -le 864000 ]; then
+                is_short4=1
+            elif printf '%s' "$san4" | grep -q 'IP Address:' && ! printf '%s' "$san4" | grep -q 'DNS:'; then
+                is_short4=1
+            fi
+
+            if ! openssl x509 -in "$cert4" -noout -checkend 0 >/dev/null 2>&1; then
+                need_renew4=2
+            elif [ -n "$e_ep4" ] && [ "$now_ep" -gt 0 ]; then
+                rem4=$((e_ep4 - now_ep))
+                if [ "$is_short4" -eq 1 ] && [ "$rem4" -lt 172800 ]; then
+                    need_renew4=1
+                elif [ "$is_short4" -eq 0 ] && [ "$rem4" -lt 1209600 ]; then
+                    need_renew4=1
+                fi
+            fi
+
+            if [ "$do_fix" -eq 1 ] && [ "$need_renew4" -gt 0 ] && [ -x "${ACME_BIN:-/root/.acme.sh/acme.sh}" ]; then
+                "${ACME_BIN:-/root/.acme.sh/acme.sh}" --cron --force >/dev/null 2>&1 || true
+                if openssl x509 -in "$cert4" -noout -checkend 172800 >/dev/null 2>&1; then
+                    if _doctor_is_xray_alive; then
+                        restart_xray_only >/dev/null 2>&1 || true
+                    fi
+                    fx4="true"
+                    need_renew4=0
+                    e_raw4=$(openssl x509 -in "$cert4" -noout -enddate 2>/dev/null | cut -d= -f2 || true)
+                    e_ep4=$(_doctor_asn1_date_to_epoch "$e_raw4" || true)
+                    if [ -n "$e_ep4" ] && [ "$now_ep" -gt 0 ]; then
+                        rem4=$((e_ep4 - now_ep))
+                    fi
+                fi
+            fi
+
+            if ! openssl x509 -in "$cert4" -noout -checkend 0 >/dev/null 2>&1; then
+                st4="fail"
+                det4="SSL 证书已过期 (${e_raw4:-expired})"
+                hint4="请立即运行 xm cert renew 或 xm cert issue 重新签发"
+            elif [ "$need_renew4" -eq 1 ]; then
+                local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
+                st4="warn"
+                if [ "$is_short4" -eq 1 ]; then
+                    det4="短期 IP 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<48h])"
+                else
+                    det4="SSL 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<14天])"
+                fi
+                hint4="请运行 xm cert renew 检查自动续期状态"
+            else
+                local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
+                st4="ok"
+                det4="公私钥匹配，证书有效 (剩余 ${d4} 天 ${h4} 小时)"
+            fi
+        fi
+    fi
+    _doc_record "tls_cert" "SSL / 短期 IP 证书有效性与续期" "$st4" "$fx4" "$det4" "$hint4"
+
+    # --- [5/8] nftables 持久化与 Hysteria2 端口跳跃内核 NAT ---
+    local st5="ok" fx5="false" det5="" hint5=""
+    local hop_c5="${HY2_HOP_CONF:-${etc_dir}/hy2_hop.conf}" hop_s5="${HY2_HOP_SCRIPT:-${etc_dir}/hy2_hop_apply.sh}"
+    local nft_s5="${NFT_PORTS_SCRIPT:-${etc_dir}/nft_ports_apply.sh}"
+    local hop_en5="0" hop_rg5=""
+    if [ -f "$hop_c5" ]; then
+        hop_en5=$(grep -E '^HY2_HOP_ENABLED=' "$hop_c5" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        hop_rg5=$(grep -E '^HY2_HOP_RANGE=' "$hop_c5" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+    if [ "$hop_en5" = "1" ]; then
+        local hop_live5=0
+        if declare -F hy2_is_hop_rule_live >/dev/null 2>&1; then
+            if hy2_is_hop_rule_live; then hop_live5=1; fi
+        elif { command -v nft >/dev/null 2>&1 && nft list table inet xray_hy2_hop >/dev/null 2>&1; } || \
+             { command -v iptables >/dev/null 2>&1 && iptables -t nat -S XRAY_HY2_HOP 2>/dev/null | grep -q 'REDIRECT'; }; then
+            hop_live5=1
+        fi
+        if [ "$hop_live5" -eq 0 ] && [ "$do_fix" -eq 1 ]; then
+            if [ -x "$nft_s5" ]; then
+                "$nft_s5" start >/dev/null 2>&1 || "$nft_s5" >/dev/null 2>&1 || true
+            fi
+            if declare -F hy2_ensure_hop_rules_live >/dev/null 2>&1; then
+                if hy2_ensure_hop_rules_live >/dev/null 2>&1; then hop_live5=1; fi
+            elif [ -x "$hop_s5" ]; then
+                if "$hop_s5" start >/dev/null 2>&1; then hop_live5=1; fi
+            fi
+            if [ "$hop_live5" -eq 1 ]; then fx5="true"; fi
+        fi
+        if [ "$hop_live5" -eq 1 ]; then
+            st5="ok"
+            det5="Hysteria2 端口跳跃内核 NAT 转发已生效 (${hop_rg5:-20000-20999}/udp)"
+        else
+            st5="warn"
+            det5="Hysteria2 端口跳跃配置已开启 (${hop_rg5})，但内核 NAT 规则缺失"
+            hint5="请执行 xm doctor --fix 或 xm hy2 hop heal 自动补刷"
+        fi
+    else
+        if [ "$do_fix" -eq 1 ] && [ -x "$nft_s5" ]; then
+            "$nft_s5" start >/dev/null 2>&1 || "$nft_s5" >/dev/null 2>&1 || true
+        fi
+        st5="ok"
+        det5="防火墙状态正常 (当前未启用 Hysteria2 端口段跳跃)"
+    fi
+    _doc_record "firewall_hy2" "防火墙持久化与 Hy2 端口跳跃 NAT" "$st5" "$fx5" "$det5" "$hint5"
+
+    # --- [6/8] Cloudflare Tunnel 边缘连接与残留维护锁 ---
+    local st6="ok" fx6="false" det6="" hint6=""
+    local mlock6="${etc_dir}/.cf_maint.lock" stale_lock6=0
+    if [ -f "$mlock6" ]; then
+        local lpid6
+        lpid6=$(head -n1 "$mlock6" 2>/dev/null | tr -d ' \t\r\n' || true)
+        if [ -z "$lpid6" ] || [[ ! "$lpid6" =~ ^[0-9]+$ ]] || ! kill -0 "$lpid6" 2>/dev/null; then
+            stale_lock6=1
+            if [ "$do_fix" -eq 1 ]; then
+                rm -f "$mlock6" 2>/dev/null || true
+                if [ ! -f "$mlock6" ]; then
+                    stale_lock6=0
+                    fx6="true"
+                fi
+            fi
+        fi
+    fi
+
+    if is_tunnel_active; then
+        local cf_up6=0
+        if _doctor_is_cf_alive; then cf_up6=1; fi
+        if [ "$cf_up6" -eq 0 ] && [ "$do_fix" -eq 1 ]; then
+            if is_systemd; then
+                _sync_and_run_systemd_cloudflared restart >/dev/null 2>&1 || true
+            else
+                start_cloudflared_container >/dev/null 2>&1 || true
+                sleep 0.5
+            fi
+            if _doctor_is_cf_alive; then
+                cf_up6=1
+                fx6="true"
+            fi
+        fi
+        if [ "$cf_up6" -eq 0 ]; then
+            local lock_note6=""
+            if [ "$stale_lock6" -eq 1 ]; then
+                lock_note6="，且存在残留锁 ${mlock6}"
+            fi
+            st6="fail"
+            det6="Cloudflare Tunnel (cloudflared) 未运行${lock_note6}"
+            hint6="请执行 xm doctor --fix 或 xm 8 restart 重启隧道"
+        elif [ "$stale_lock6" -eq 1 ]; then
+            st6="warn"
+            det6="cloudflared 运行中，但检测到失效进程遗留的维护锁 (${mlock6})"
+            hint6="请执行 xm doctor --fix 自动清理残留维护锁"
+        else
+            local ha_note=""
+            local mport6="${CF_METRICS_PORT:-43121}"
+            if curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport6}/ready" >/dev/null 2>&1; then
+                local ha_c6
+                ha_c6=$(LC_ALL=C curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport6}/metrics" 2>/dev/null | awk '/^cloudflared_tunnel_ha_connections[[:space:]]/{printf "%d", $2; exit}' || true)
+                ha_note=" (/ready 就绪${ha_c6:+, HA连接=${ha_c6}})"
+            fi
+            st6="ok"
+            det6="cloudflared 运行中 (${CF_TUNNEL_DOMAIN:-已启用})${ha_note}"
+        fi
+    else
+        if [ "$stale_lock6" -eq 1 ]; then
+            st6="warn"
+            det6="检测到残留的隧道维护锁文件 (${mlock6})"
+            hint6="请执行 xm doctor --fix 自动清理残留维护锁"
+        else
+            st6="ok"
+            det6="当前未启用 Cloudflare Tunnel，无残留维护锁"
+        fi
+    fi
+    _doc_record "cf_tunnel" "Cloudflare Tunnel 与维护锁健康度" "$st6" "$fx6" "$det6" "$hint6"
+
+    # --- [7/8] WARP 双引擎凭据权限与服务就绪度 ---
+    local st7="ok" fx7="false" det7="" hint7=""
+    local uses_wg7=0 uses_socks7=0 wfile7="${WARP_CACHE_FILE:-${etc_dir}/warp-tunnel.json}"
+    if [ -f "$CONFIG" ]; then
+        if grep -q '"wireguard"' "$CONFIG" 2>/dev/null; then uses_wg7=1; fi
+        if grep -q '"socks-warp"' "$CONFIG" 2>/dev/null; then uses_socks7=1; fi
+    fi
+    local bad_wperm7=0 wmode7=""
+    if [ -f "$wfile7" ]; then
+        wmode7=$(_doctor_stat_octal "$wfile7")
+        if [ -n "$wmode7" ] && [ $(( 8#$wmode7 & 8#077 )) -ne 0 ]; then
+            bad_wperm7=1
+            if [ "$do_fix" -eq 1 ]; then
+                if chmod 600 "$wfile7" 2>/dev/null; then
+                    local wmode_after=""
+                    wmode_after=$(_doctor_stat_octal "$wfile7")
+                    if [ -n "$wmode_after" ] && [ $(( 8#$wmode_after & 8#077 )) -eq 0 ]; then
+                        bad_wperm7=0
+                        wmode7="$wmode_after"
+                        fx7="true"
+                    elif [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]]; then
+                        bad_wperm7=0
+                        wmode7="600"
+                        fx7="true"
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    if [ "$uses_wg7" -eq 1 ]; then
+        if [ "$bad_wperm7" -eq 1 ]; then
+            st7="warn"
+            det7="内置 WireGuard WARP 已启用，但凭据文件 ${wfile7} 权限过宽 (${wmode7}，应为 600)"
+            hint7="请执行 xm doctor --fix 自动收紧为 0600 权限"
+        else
+            st7="ok"
+            det7="内置用户态 WireGuard WARP 已就绪${wmode7:+ (凭据权限 ${wmode7})}"
+        fi
+    elif [ "$uses_socks7" -eq 1 ]; then
+        local warp_alive7=0
+        if is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; then
+            warp_alive7=1
+        elif is_proc_alive warp-svc; then
+            warp_alive7=1
+        fi
+        if [ "$warp_alive7" -eq 0 ] && [ "$do_fix" -eq 1 ]; then
+            if is_systemd; then systemctl restart warp-svc >/dev/null 2>&1 || true; fi
+            if command -v warp-cli >/dev/null 2>&1; then warp-cli --accept-tos connect >/dev/null 2>&1 || true; fi
+            if { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; } || is_proc_alive warp-svc; then
+                warp_alive7=1
+                fx7="true"
+            fi
+        fi
+        if [ "$warp_alive7" -eq 0 ]; then
+            st7="warn"
+            det7="当前配置使用 socks-warp，但 warp-svc 守护进程未运行"
+            hint7="可执行 xm doctor --fix 启动 warp-svc，或执行 xm warp mode wg 切换免守护进程内置 WireGuard"
+        elif [ "$bad_wperm7" -eq 1 ]; then
+            st7="warn"
+            det7="warp-svc 运行中，但缓存文件 ${wfile7} 权限过宽 (${wmode7}，应为 600)"
+            hint7="请执行 xm doctor --fix 自动收紧为 0600 权限"
+        else
+            st7="ok"
+            det7="官方 warp-svc 守护进程运行正常"
+        fi
+    else
+        if [ "$bad_wperm7" -eq 1 ]; then
+            st7="warn"
+            det7="WARP 缓存凭据文件 ${wfile7} 权限过宽 (${wmode7}，应为 600)"
+            hint7="请执行 xm doctor --fix 自动收紧为 0600 权限"
+        else
+            st7="ok"
+            det7="当前为纯直连出站配置 (未启用 WARP 分流)"
+        fi
+    fi
+    _doc_record "warp_egress" "WARP 双引擎凭据与服务就绪度" "$st7" "$fx7" "$det7" "$hint7"
+
+    # --- [8/8] OpenSSH StrictModes 目录与公钥权限安全 ---
+    local st8="ok" fx8="false" det8="" hint8=""
+    if declare -F ssh_validate_or_fix_strict_modes >/dev/null 2>&1; then
+        if ssh_validate_or_fix_strict_modes --check --quiet >/dev/null 2>&1; then
+            st8="ok"
+            det8="SSH authorized_keys 与主目录满足 OpenSSH StrictModes 权限规范"
+        else
+            if [ "$do_fix" -eq 1 ]; then
+                if ssh_validate_or_fix_strict_modes --fix --quiet >/dev/null 2>&1 && \
+                   ssh_validate_or_fix_strict_modes --check --quiet >/dev/null 2>&1; then
+                    st8="ok"
+                    fx8="true"
+                    det8="已自动修复 SSH 主目录 / .ssh / authorized_keys 的 StrictModes 权限"
+                else
+                    st8="warn"
+                    det8="检测到 SSH StrictModes 目录或公钥权限过宽且存在未自动修复项"
+                    hint8="请执行 xm ssh fix-perms 查看详情并修复"
+                fi
+            else
+                st8="warn"
+                det8="检测到 SSH 主目录 / .ssh / authorized_keys 权限不符合 StrictModes (可能导致公钥登录被拒)"
+                hint8="请执行 xm doctor --fix 或 xm ssh fix-perms 一键修复"
+            fi
+        fi
+    else
+        st8="ok"
+        det8="SSH StrictModes 检查模块未加载或无异常"
+    fi
+    _doc_record "ssh_strict_modes" "OpenSSH StrictModes 密钥权限安全" "$st8" "$fx8" "$det8" "$hint8"
+    unset -f _doc_record 2>/dev/null || true
+
+    local overall="ok"
+    if [ "$warn_cnt" -gt 0 ]; then overall="warn"; fi
+    if [ "$fail_cnt" -gt 0 ]; then overall="fail"; fi
+
+    local total_cnt="${#chk_ids[@]}" i=0
+    if [ "$json_mode" -eq 1 ]; then
+        local checks_json=""
+        for ((i = 0; i < total_cnt; i++)); do
+            local j_id j_title j_st j_fx j_det j_hint item_j
+            j_id=$(_doctor_json_escape "${chk_ids[$i]}")
+            j_title=$(_doctor_json_escape "${chk_titles[$i]}")
+            j_st=$(_doctor_json_escape "${chk_statuses[$i]}")
+            j_fx="${chk_fixed[$i]}"
+            j_det=$(_doctor_json_escape "${chk_details[$i]}")
+            j_hint=$(_doctor_json_escape "${chk_hints[$i]}")
+            item_j="{\"id\":\"${j_id}\",\"title\":\"${j_title}\",\"status\":\"${j_st}\",\"fixed\":${j_fx},\"detail\":\"${j_det}\",\"hint\":\"${j_hint}\"}"
+            checks_json+="${checks_json:+,}${item_j}"
+        done
+        local raw_doc_json
+        raw_doc_json="{\"status\":\"${overall}\",\"summary\":{\"total\":${total_cnt},\"ok\":${ok_cnt},\"warn\":${warn_cnt},\"fail\":${fail_cnt},\"fixed\":${fixed_cnt}},\"checks\":[${checks_json}]}"
+        if command -v jq >/dev/null 2>&1; then
+            printf '%s\n' "$raw_doc_json" | jq .
+        else
+            printf '%s\n' "$raw_doc_json"
+        fi
+        if [ "$fail_cnt" -eq 0 ]; then
+            return 0
+        fi
+        return 1
+    fi
+
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "${GREEN}          xm doctor 全栈健康诊断与自愈中心$([ "$do_fix" -eq 1 ] && printf ' (自愈模式 --fix)' || true)          ${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    for ((i = 0; i < total_cnt; i++)); do
+        local badge="" fx_tag=""
+        if [ "${chk_fixed[$i]}" = "true" ]; then
+            fx_tag=" ${CYAN}[已自动修复]${PLAIN}"
+        fi
+        case "${chk_statuses[$i]}" in
+            ok)   badge="${GREEN}[ ✅ 正常 ]${PLAIN}" ;;
+            warn) badge="${YELLOW}[ ⚠️ 预警 ]${PLAIN}" ;;
+            fail) badge="${RED}[ ❌ 故障 ]${PLAIN}" ;;
+        esac
+        echo -e "  ${badge} ${CYAN}$((i + 1)). ${chk_titles[$i]}${PLAIN}${fx_tag}"
+        echo -e "             ${chk_details[$i]}"
+        if [ -n "${chk_hints[$i]}" ] && [ "${chk_statuses[$i]}" != "ok" ]; then
+            echo -e "             ${YELLOW}👉 建议: ${chk_hints[$i]}${PLAIN}"
+        fi
+    done
+    echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+    echo -e "  诊断汇总: ${GREEN}正常 ${ok_cnt}${PLAIN} | ${YELLOW}预警 ${warn_cnt}${PLAIN} | ${RED}故障 ${fail_cnt}${PLAIN}$([ "$fixed_cnt" -gt 0 ] && printf " | ${CYAN}本次自愈修复 ${fixed_cnt}${PLAIN}" || true)"
+    if [ "$do_fix" -eq 0 ] && { [ "$warn_cnt" -gt 0 ] || [ "$fail_cnt" -gt 0 ]; }; then
+        echo -e "  💡 一键自动修复可自愈项: ${GREEN}xm doctor --fix${PLAIN} (JSON 输出: ${CYAN}xm doctor --json${PLAIN})"
+    fi
+    echo -e "${BLUE}====================================================================${PLAIN}"
+
+    if [ "$fail_cnt" -eq 0 ]; then
+        return 0
+    fi
+    return 1
 }

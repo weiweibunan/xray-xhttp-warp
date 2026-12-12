@@ -582,12 +582,24 @@ route_add() {
     route_maybe_prompt_ip_strategy "$((1 - cli_mode))" "$spec_json"
 
     if [ -z "$ROUTE_NEW_STRATEGY" ] && jq -e --arg tag "$target" --argjson spec "$spec_json" '
+        def is_direct_catchall_rule:
+          (.outboundTag == "direct") and (.network == "tcp,udp")
+          and (((.ruleTag // "") | startswith("auto-ipstack-")) | not)
+          and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1);
         . as $root
         | ($spec | to_entries) | all(. as $e |
           if ($e.value | type == "array") then
-            ([($root.routing.rules // [])[] | select(.outboundTag == $tag and (.[$e.key] | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .[$e.key][]] as $cur | ($e.value | all(. as $v | ($cur | index($v)) != null)))
+            ([($root.routing.rules // [])[] | select(.outboundTag == $tag and (.[$e.key] | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .[$e.key][]] as $cur
+             | ($e.value | all(. as $v | ($cur | index($v)) != null)))
+            and (([($root.routing.rules // [])[] | select((((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != $tag and (.[$e.key] | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .[$e.key][] | select(. as $ov | ($e.value | index($ov)) != null)] | length) == 0)
+          elif ($e.key == "port" or $e.key == "sourcePort") then
+            (($e.value | tostring | split(",")) as $req_segs
+             | ([($root.routing.rules // [])[] | select((((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag == $tag and (.[$e.key] != null) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | (.[$e.key] | tostring | split(","))[]] as $cur_segs
+                | ($req_segs | all(. as $s | ($cur_segs | index($s)) != null)))
+             and (([($root.routing.rules // [])[] | select((((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != $tag and (.[$e.key] != null) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | (.[$e.key] | tostring | split(","))[] | select(. as $os | ($req_segs | index($os)) != null)] | length) == 0))
           else
-            any(($root.routing.rules // [])[]; .outboundTag == $tag and (.[$e.key] == $e.value) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1))
+            any(($root.routing.rules // [])[]; .outboundTag == $tag and ((.[$e.key] | tostring) == ($e.value | tostring)) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1))
+            and (any(($root.routing.rules // [])[]; (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and (is_direct_catchall_rule | not) and .outboundTag != $tag and (.[$e.key] != null) and ((.[$e.key] | tostring) == ($e.value | tostring)) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | not)
           end
         )
     ' "$CONFIG" >/dev/null 2>&1; then
@@ -599,6 +611,10 @@ route_add() {
     jq_prog=$(
         route_jq_prelude
         cat << 'JQ'
+    def is_direct_catchall_rule:
+      (.outboundTag == "direct") and (.network == "tcp,udp")
+      and (((.ruleTag // "") | startswith("auto-ipstack-")) | not)
+      and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1);
     def insert_idx($t; $key):
       if $t == "block" or ($t == "direct" and ($key == "domain" or $key == "inboundTag")) then
         ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0])
@@ -625,14 +641,35 @@ route_add() {
                   | insert_idx($tag; $k) as $ins
                   | if $ins != null then .[:$ins] + [$new_rule] + .[$ins:] else . + [$new_rule] end
                 end
+            elif ($k == "port" or $k == "sourcePort") then
+              (($v | tostring) | split(",")) as $vsegs
+              | map(
+                  if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != $tag and (.[$k] != null) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
+                    (((.[$k] | tostring) | split(",")) - $vsegs) as $rem
+                    | if ($rem | length) == 0 then empty else .[$k] = ($rem | join(",")) end
+                  else . end
+                )
+              | ([to_entries[] | select((((.value.ruleTag // "") | startswith("auto-ipstack-")) | not) and .value.outboundTag == $tag and (.value[$k] != null) and (([.value | keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .key] | .[0]) as $idx
+              | if $idx != null then
+                  .[$idx][$k] = ((((.[$idx][$k] | tostring) | split(",")) + $vsegs) | uniq_keep | join(","))
+                else
+                  ({ "type": "field", "outboundTag": $tag, ($k): ($vsegs | uniq_keep | join(",")) }) as $new_rule
+                  | insert_idx($tag; $k) as $ins
+                  | if $ins != null then .[:$ins] + [$new_rule] + .[$ins:] else . + [$new_rule] end
+                end
             else
-              if any(.[]; .outboundTag == $tag and (.[$k] == $v) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) then
-                .
-              else
-                ({ "type": "field", "outboundTag": $tag, ($k): $v }) as $new_rule
-                | insert_idx($tag; $k) as $ins
-                | if $ins != null then .[:$ins] + [$new_rule] + .[$ins:] else . + [$new_rule] end
-              end
+              map(
+                if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and (is_direct_catchall_rule | not) and .outboundTag != $tag and (.[$k] != null) and ((.[$k] | tostring) == ($v | tostring)) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
+                  empty
+                else . end
+              )
+              | if any(.[]; (is_direct_catchall_rule | not) and .outboundTag == $tag and (.[$k] != null) and ((.[$k] | tostring) == ($v | tostring)) and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) then
+                  .
+                else
+                  ({ "type": "field", "outboundTag": $tag, ($k): $v }) as $new_rule
+                  | insert_idx($tag; $k) as $ins
+                  | if $ins != null then .[:$ins] + [$new_rule] + .[$ins:] else . + [$new_rule] end
+                end
             end
         )
       )
@@ -764,6 +801,16 @@ route_del() {
         echo -e "${RED}❌ 当前系统缺少 jq，无法修改分流规则！${PLAIN}"
         return 1
     fi
+
+    local auto_yes=0 _darg
+    local -a clean_args=()
+    for _darg in "$@"; do
+        case "$_darg" in
+            --yes|-y) auto_yes=1 ;;
+            *) clean_args+=("$_darg") ;;
+        esac
+    done
+    set -- "${clean_args[@]}"
 
     local target_raw="${1:-}"
     [ $# -gt 0 ] && shift
@@ -952,9 +999,15 @@ route_del() {
         )
     )'
 
-    local changed=0
+    local jq_prelude jq_prog jq_check_changed jq_check_priv
+    jq_prelude=$(route_jq_prelude)
+    jq_prog="${jq_prelude}"$'\n'"${jq_filter}"$'\n'"    | sync_ip_catchall"
+    jq_check_changed="${jq_prelude}"$'\n'"(.routing.rules // []) as \$orig | (${jq_filter} | sync_ip_catchall) | (.routing.rules // []) != \$orig"
+    jq_check_priv="${jq_prelude}"$'\n'"(any((.routing.rules // [])[]; .outboundTag == \"block\" and ((.ip // []) | index(\"geoip:private\") != null))) as \$had_priv | (${jq_filter} | sync_ip_catchall) | \$had_priv and (any((.routing.rules // [])[]; .outboundTag == \"block\" and ((.ip // []) | index(\"geoip:private\") != null)) | not)"
+
+    local changed=0 drops_private_guard=0
     if jq -e --argjson specs "$item_specs" --argjson robjs "$rule_objs" --argjson rindices "$rule_indices" \
-       "(.routing.rules // []) as \$orig | ($jq_filter) | (.routing.rules // []) != \$orig" "$CONFIG" >/dev/null 2>&1; then
+       "$jq_check_changed" "$CONFIG" >/dev/null 2>&1; then
         changed=1
     fi
     if [ "$changed" -eq 0 ]; then
@@ -962,7 +1015,32 @@ route_del() {
         return 0
     fi
 
-    if route_apply_jq "$jq_filter" --argjson specs "$item_specs" --argjson robjs "$rule_objs" --argjson rindices "$rule_indices"; then
+    if jq -e --argjson specs "$item_specs" --argjson robjs "$rule_objs" --argjson rindices "$rule_indices" \
+       "$jq_check_priv" "$CONFIG" >/dev/null 2>&1; then
+        drops_private_guard=1
+    fi
+
+    if [ "$drops_private_guard" -eq 1 ]; then
+        echo -e "${YELLOW}⚠️ 安全警告: 即将移除内网防探测保护规则 (geoip:private -> block)，移除后代理客户端可经本节点探测服务器本机/内网服务 (SSRF 风险)！${PLAIN}"
+        if [ "$auto_yes" -ne 1 ]; then
+            if [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; then
+                local _confirm_priv=""
+                if ! read_tty -r -p "确认仍要强制移除 geoip:private 内网屏蔽保护？[y/N]: " _confirm_priv; then
+                    echo -e "${RED}❌ 非交互输入流已结束，已拒绝默认移除 geoip:private 内网保护（如确需移除请附加 --yes）！${PLAIN}"
+                    return 1
+                fi
+                if [[ "$_confirm_priv" != "y" && "$_confirm_priv" != "Y" ]]; then
+                    echo -e "${YELLOW}已取消移除，保留 geoip:private 内网保护。${PLAIN}"
+                    return 0
+                fi
+            else
+                echo -e "${RED}❌ 非交互模式下禁止默认移除 geoip:private 内网保护（如确需移除请附加 --yes）！${PLAIN}"
+                return 1
+            fi
+        fi
+    fi
+
+    if route_apply_jq "$jq_prog" --argjson specs "$item_specs" --argjson robjs "$rule_objs" --argjson rindices "$rule_indices"; then
         echo -e "${GREEN}✅ 已移除匹配的分流规则并重载 Xray！${PLAIN}"
     fi
 }
@@ -1156,6 +1234,9 @@ route_adapt_stack() {
             echo -e "${GREEN}✅ 已按【IPv4 + IPv6 双栈】完成校准：direct=UseIP 原生双栈直连（已移除单栈绕行兜底）！${PLAIN}"
         fi
 
+        # 检查当前 WARP 出站实际可达性，防止单栈兜底指向失联 WARP 导致反协议栈断流
+        _route_warn_if_warp_unreachable "$host_v4" "$host_v6"
+
         # 联动刷新处于 auto 协议栈模式的 cloudflared --edge-ip-version
         load_tunnel_meta
         if is_tunnel_active && [ "${CF_TUNNEL_IP_VERSION:-auto}" = "auto" ]; then
@@ -1202,18 +1283,879 @@ route_adapt_stack() {
     fi
 }
 
+_route_warn_if_warp_unreachable() {
+    local hv4="${1:-1}" hv6="${2:-1}"
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 0
+    [ "${XM_SKIP_LIVE_WARP_PROBE:-0}" = "1" ] && return 0
+
+    local has_socks_warp=0 socks_p="" has_wg_warp=0 wg_sk="" wg_ep=""
+    if jq -e '(.outbounds // []) | any(.tag == "socks-warp")' "$CONFIG" >/dev/null 2>&1; then
+        has_socks_warp=1
+        socks_p=$(jq -r '(.outbounds // [])[] | select(.tag == "socks-warp") | .settings.servers[0].port // 40000' "$CONFIG" 2>/dev/null | head -n1 || echo 40000)
+    fi
+    if jq -e '(.outbounds // []) | any(.protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1; then
+        has_wg_warp=1
+        wg_sk=$(jq -r '(.outbounds // [])[] | select(.protocol == "wireguard") | .settings.secretKey // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
+        wg_ep=$(jq -r '(.outbounds // [])[] | select(.protocol == "wireguard") | .settings.peers[0].endpoint // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
+    fi
+
+    if [ "$has_socks_warp" -eq 1 ]; then
+        local socks_live=0
+        if command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${socks_p}[[:space:]]"; then
+            socks_live=1
+        elif command -v netstat >/dev/null 2>&1 && netstat -tln 2>/dev/null | grep -qE ":${socks_p}[[:space:]]"; then
+            socks_live=1
+        elif command -v curl >/dev/null 2>&1 && curl -fsS -x "socks5h://127.0.0.1:${socks_p}" --connect-timeout 2 --max-time 3 "https://1.1.1.1/cdn-cgi/trace" 2>/dev/null | grep -qE 'warp=(on|plus)'; then
+            socks_live=1
+        fi
+        if [ "$socks_live" -eq 0 ]; then
+            echo -e "${YELLOW}⚠️ 警告: 当前配置依赖本地 WARP SOCKS5 (127.0.0.1:${socks_p})，但未检测到其处于活跃监听状态！建议执行 'xm warp status' 或 'xm warp mode wg' 修复。${PLAIN}"
+        fi
+    elif [ "$has_wg_warp" -eq 1 ]; then
+        if [[ ! "$wg_sk" =~ ^[A-Za-z0-9+/]{43}=$ ]] || [ -z "$wg_ep" ]; then
+            echo -e "${YELLOW}⚠️ 警告: 当前内置 WireGuard WARP 密钥或 Endpoint (${wg_ep:-未设置}) 无效，请执行 'xm warp register' 重新初始化！${PLAIN}"
+        fi
+    elif { [ "$hv4" -eq 0 ] || [ "$hv6" -eq 0 ]; }; then
+        echo -e "${YELLOW}⚠️ 提示: 当前为单协议栈主机且未启用 WARP 出站，反协议栈目标将无法兜底转发（可执行 'xm warp mode wg' 一键启用内置 WARP）。${PLAIN}"
+    fi
+}
+
+route_test_print_help() {
+    cat << 'EOF'
+用法: xm route test <域名|IP|URL> [选项]
+
+模拟 Xray 路由器按 .routing.rules 从上到下逐条匹配指定目标，输出命中规则序号与最终出站。
+
+选项:
+  --port, -p <1-65535>    指定模拟目标端口 (URL 自动推断 http=80/https=443，裸域名/IP 默认 443)
+  --net <tcp|udp>         指定模拟传输层协议 (默认 tcp；当 --proto quic 时默认 udp)
+  --proto <http|tls|bittorrent|quic>  模拟嗅探识别出的应用层协议
+  --in <inboundTag>       指定模拟入站标签 (如 xhttp-cdn-443-in / xhttp-h3-in / xhttp-tunnel-in / hysteria2-in)
+  --resolve-ip <IP[,IP]>  在 IPIfNonMatch / IPOnDemand 策略下使用指定解析 IP 模拟 (免实时 DNS 查询)
+  --no-dns                在 IPIfNonMatch / IPOnDemand 策略下跳过对域名的实时 DNS 解析
+  -h, --help              显示此帮助说明
+EOF
+}
+
+_route_resolve_domain_ips_sim() {
+    local dom="$1" ips=""
+    if command -v getent >/dev/null 2>&1; then
+        ips=$(getent ahosts "$dom" 2>/dev/null | awk '{print tolower($1)}' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+    fi
+    if [ -z "$ips" ] && command -v dig >/dev/null 2>&1; then
+        local a4 a6
+        a4=$(dig +time=1 +tries=1 +short A "$dom" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n2 || true)
+        a6=$(dig +time=1 +tries=1 +short AAAA "$dom" 2>/dev/null | grep ':' | head -n2 || true)
+        ips=$(printf '%s\n%s\n' "$a4" "$a6" | awk 'NF{print tolower($1)}' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+    fi
+    printf '%s' "$ips"
+}
+
+route_test() {
+    local _a
+    for _a in "$@"; do
+        case "$_a" in
+            help|-h|--help)
+                route_test_print_help
+                return 0
+                ;;
+        esac
+    done
+
+    local raw_target="" sim_port="" sim_net="" sim_proto="" sim_in="" sim_res_ips="" no_dns=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --port|-p)
+                [ "$#" -lt 2 ] && { echo -e "${RED}❌ --port 缺少端口号！${PLAIN}"; return 1; }
+                sim_port="$2"; shift 2 ;;
+            --port=*)
+                sim_port="${1#*=}"; shift ;;
+            port:*)
+                sim_port="${1#port:}"; shift ;;
+            --net|--network)
+                [ "$#" -lt 2 ] && { echo -e "${RED}❌ --net 缺少协议 (tcp|udp)！${PLAIN}"; return 1; }
+                sim_net="$2"; shift 2 ;;
+            --net=*|--network=*)
+                sim_net="${1#*=}"; shift ;;
+            net:*|network:*)
+                sim_net="${1#*:}"; shift ;;
+            --proto|--protocol)
+                [ "$#" -lt 2 ] && { echo -e "${RED}❌ --proto 缺少协议名！${PLAIN}"; return 1; }
+                sim_proto="$2"; shift 2 ;;
+            --proto=*|--protocol=*)
+                sim_proto="${1#*=}"; shift ;;
+            proto:*|protocol:*)
+                sim_proto="${1#*:}"; shift ;;
+            --in|--inbound|--inbound-tag)
+                [ "$#" -lt 2 ] && { echo -e "${RED}❌ --in 缺少入站标签！${PLAIN}"; return 1; }
+                sim_in="$2"; shift 2 ;;
+            --in=*|--inbound=*|--inbound-tag=*)
+                sim_in="${1#*=}"; shift ;;
+            in:*|inbound:*|inboundtag:*)
+                sim_in="${1#*:}"; shift ;;
+            --resolve-ip)
+                [ "$#" -lt 2 ] && { echo -e "${RED}❌ --resolve-ip 缺少 IP！${PLAIN}"; return 1; }
+                sim_res_ips="$2"; shift 2 ;;
+            --resolve-ip=*)
+                sim_res_ips="${1#*=}"; shift ;;
+            --no-dns)
+                no_dns=1; shift ;;
+            -*)
+                echo -e "${RED}❌ 未知选项: $1${PLAIN}"
+                route_test_print_help
+                return 1
+                ;;
+            *)
+                if [ -z "$raw_target" ]; then
+                    raw_target="$1"
+                else
+                    echo -e "${RED}❌ 多余的目标参数: $1${PLAIN}"
+                    return 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [ -z "$raw_target" ]; then
+        if [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; then
+            read_tty -r -p "请输入要模拟测试的目标域名、IP 或 URL (如 chatgpt.com / 192.168.1.1 / 2606:4700::1): " raw_target || return 0
+            raw_target=$(printf '%s' "$raw_target" | tr -d ' \t\r\n')
+            [ -z "$raw_target" ] && return 0
+        else
+            echo -e "${RED}❌ 请指定要模拟测试的目标域名、IP 或 URL！${PLAIN}"
+            route_test_print_help
+            return 1
+        fi
+    fi
+
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 当前系统缺少 jq，无法解析路由规则！${PLAIN}"; return 1; }
+
+    # 解析 URL / [IPv6]:port / host:port / 裸 IP / 裸域名
+    local cleaned host="" inferred_port=""
+    cleaned=$(printf '%s' "$raw_target" | tr -d ' \t\r\n"'\''')
+    local lower_clean
+    lower_clean=$(printf '%s' "$cleaned" | tr '[:upper:]' '[:lower:]')
+    if [[ "$lower_clean" == http://* ]]; then
+        inferred_port="80"
+        lower_clean="${lower_clean#http://}"
+        lower_clean="${lower_clean%%/*}"
+        lower_clean="${lower_clean%%\?*}"
+        lower_clean="${lower_clean%%#*}"
+    elif [[ "$lower_clean" == https://* ]]; then
+        inferred_port="443"
+        lower_clean="${lower_clean#https://}"
+        lower_clean="${lower_clean%%/*}"
+        lower_clean="${lower_clean%%\?*}"
+        lower_clean="${lower_clean%%#*}"
+    else
+        lower_clean="${lower_clean%%/*}"
+    fi
+
+    if [[ "$lower_clean" =~ ^\[([0-9a-f:]+)\](:([0-9]+))?$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        [ -n "${BASH_REMATCH[3]:-}" ] && inferred_port="${BASH_REMATCH[3]}"
+    elif [[ "$lower_clean" == *:*:* ]]; then
+        host="$lower_clean"
+    elif [[ "$lower_clean" =~ ^([^:]+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        inferred_port="${BASH_REMATCH[2]}"
+    else
+        host="$lower_clean"
+    fi
+    host="${host#.}"
+
+    [ -z "$sim_port" ] && sim_port="${inferred_port:-443}"
+    if [[ ! "$sim_port" =~ ^[0-9]+$ ]] || [ "$sim_port" -lt 1 ] || [ "$sim_port" -gt 65535 ]; then
+        echo -e "${RED}❌ 无效端口号: ${sim_port}（需 1-65535）${PLAIN}"
+        return 1
+    fi
+
+    sim_proto=$(printf '%s' "$sim_proto" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    if [ -n "$sim_proto" ]; then
+        case "$sim_proto" in
+            http|tls|bittorrent|quic) ;;
+            *) echo -e "${RED}❌ --proto 仅支持 http、tls、bittorrent 或 quic！${PLAIN}"; return 1 ;;
+        esac
+    fi
+
+    sim_net=$(printf '%s' "$sim_net" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    if [ -z "$sim_net" ]; then
+        [ "$sim_proto" = "quic" ] && sim_net="udp" || sim_net="tcp"
+    fi
+    case "$sim_net" in
+        tcp|udp) ;;
+        *) echo -e "${RED}❌ --net 仅支持 tcp 或 udp！${PLAIN}"; return 1 ;;
+    esac
+
+    local is_ip=0 sim_dom="" sim_ips=""
+    if route_is_valid_ipv4_cidr "$host" && [[ "$host" != */* ]]; then
+        is_ip=1
+        sim_ips="$host"
+    elif route_is_valid_ipv6_cidr "$host" && [[ "$host" != */* ]]; then
+        is_ip=1
+        sim_ips="$host"
+    else
+        if [[ ! "$host" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9]{2,})$ ]]; then
+            echo -e "${RED}❌ 目标格式无效: ${raw_target}（请输入合法域名、IPv4/IPv6 地址或 URL）${PLAIN}"
+            return 1
+        fi
+        is_ip=0
+        sim_dom="$host"
+    fi
+
+    local strategy default_out
+    strategy=$(jq -r '.routing.domainStrategy // "AsIs"' "$CONFIG" 2>/dev/null || echo "AsIs")
+    default_out=$(jq -r '.outbounds[0].tag // "direct"' "$CONFIG" 2>/dev/null || echo "direct")
+
+    if [ "$is_ip" -eq 0 ] && { [ "$strategy" = "IPIfNonMatch" ] || [ "$strategy" = "IPOnDemand" ]; }; then
+        if [ -n "$sim_res_ips" ]; then
+            sim_ips=$(printf '%s' "$sim_res_ips" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n[]')
+        elif [ "$no_dns" -eq 0 ]; then
+            sim_ips=$(_route_resolve_domain_ips_sim "$sim_dom")
+        fi
+    fi
+
+    # 将 .routing.rules 序列化为 TSV 流供纯 POSIX awk 执行精确域名/CIDR/端口/协议双阶段匹配
+    local rules_tsv
+    rules_tsv=$(jq -r '
+        (.routing.rules // []) | to_entries[] |
+        [
+            ((.key + 1) | tostring),
+            (.value.outboundTag // .value.balancerTag // "direct"),
+            (.value.ruleTag // ""),
+            ((.value.domain // []) | join("\u001f")),
+            ((.value.ip // []) | join("\u001f")),
+            ((.value.port // "") | tostring),
+            (.value.network // ""),
+            ((.value.protocol // []) | join(",")),
+            ((.value.inboundTag // []) | join(",")),
+            ((.value.source // []) | join("\u001f")),
+            ((.value.sourcePort // "") | tostring)
+        ] | join("\t")
+    ' "$CONFIG" 2>/dev/null)
+
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "${GREEN}                 Xray 路由分流规则命中模拟器                        ${PLAIN}"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    if [ "$is_ip" -eq 1 ]; then
+        echo -e "  测试目标     : ${CYAN}IP ${host}${PLAIN} | 端口: ${CYAN}${sim_port}/${sim_net}${PLAIN}${sim_proto:+ | 协议: ${CYAN}${sim_proto}${PLAIN}}${sim_in:+ | 入站: ${CYAN}${sim_in}${PLAIN}}"
+    else
+        echo -e "  测试目标     : ${CYAN}域名 ${sim_dom}${PLAIN} | 端口: ${CYAN}${sim_port}/${sim_net}${PLAIN}${sim_proto:+ | 协议: ${CYAN}${sim_proto}${PLAIN}}${sim_in:+ | 入站: ${CYAN}${sim_in}${PLAIN}}"
+        if [ "$strategy" != "AsIs" ]; then
+            echo -e "  解析策略     : ${YELLOW}${strategy}${PLAIN} (模拟解析 IP: ${CYAN}${sim_ips:-未解析/无记录}${PLAIN})"
+        else
+            echo -e "  解析策略     : ${CYAN}${strategy}${PLAIN} (仅匹配域名/端口/协议规则，不触发 DNS 二次匹配)"
+        fi
+    fi
+    echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
+
+    LC_ALL=C awk -F'\t' \
+        -v is_ip="$is_ip" \
+        -v dom="$sim_dom" \
+        -v ips_csv="$sim_ips" \
+        -v port="$sim_port" \
+        -v net="$sim_net" \
+        -v proto="$sim_proto" \
+        -v in_tag="$sim_in" \
+        -v strategy="$strategy" \
+        -v def_out="$default_out" \
+        -v C_G="$GREEN" -v C_Y="$YELLOW" -v C_C="$CYAN" -v C_P="$PLAIN" '
+    function v4_to_bits(ip, bits,   n, a, i, v, b, k) {
+        n = split(ip, a, ".")
+        if (n != 4) return 0
+        k = 0
+        for (i = 1; i <= 4; i++) {
+            if (a[i] !~ /^[0-9]+$/) return 0
+            v = a[i] + 0
+            if (v < 0 || v > 255) return 0
+            for (b = 128; b >= 1; b = int(b / 2)) {
+                bits[++k] = (int(v / b) % 2)
+            }
+        }
+        return 1
+    }
+    function hex_val(ch,   p) {
+        p = index("0123456789abcdef", tolower(ch))
+        return (p > 0 ? p - 1 : -1)
+    }
+    function v6_to_bits(ip6, bits,   s, n_dc, halves, L, R, nL, nR, z, groups, gcnt, i, j, g, hv, b, k, v4p, o1, o2) {
+        s = tolower(ip6)
+        gsub(/^\[|\]$/, "", s)
+        if (s ~ /\.[0-9]+$/) {
+            # IPv4-mapped IPv6 tail e.g. ::ffff:192.0.2.1
+            if (!match(s, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) return 0
+            if (split(substr(s, RSTART), v4p, ".") != 4) return 0
+            o1 = sprintf("%02x%02x", v4p[1] + 0, v4p[2] + 0)
+            o2 = sprintf("%02x%02x", v4p[3] + 0, v4p[4] + 0)
+            s = substr(s, 1, RSTART - 1) o1 ":" o2
+        }
+        n_dc = split(s, halves, "::")
+        if (n_dc > 2) return 0
+        nL = (halves[1] == "" ? 0 : split(halves[1], L, ":"))
+        nR = (n_dc == 2 && halves[2] != "" ? split(halves[2], R, ":") : 0)
+        if (n_dc == 1 && nL != 8) return 0
+        if (n_dc == 2 && (nL + nR) > 8) return 0
+        z = (n_dc == 2 ? 8 - nL - nR : 0)
+        gcnt = 0
+        for (i = 1; i <= nL; i++) groups[++gcnt] = L[i]
+        for (i = 1; i <= z; i++)  groups[++gcnt] = "0"
+        for (i = 1; i <= nR; i++) groups[++gcnt] = R[i]
+        if (gcnt != 8) return 0
+        k = 0
+        for (i = 1; i <= 8; i++) {
+            g = groups[i]
+            if (length(g) < 1 || length(g) > 4) return 0
+            while (length(g) < 4) g = "0" g
+            for (j = 1; j <= 4; j++) {
+                hv = hex_val(substr(g, j, 1))
+                if (hv < 0) return 0
+                for (b = 8; b >= 1; b = int(b / 2)) {
+                    bits[++k] = (int(hv / b) % 2)
+                }
+            }
+        }
+        return 1
+    }
+    function ip_matches_cidr(target_ip, cidr_spec,   is6_t, is6_c, net_addr, plen, slash, tbits, nbits, i) {
+        is6_t = (index(target_ip, ":") > 0)
+        is6_c = (index(cidr_spec, ":") > 0)
+        if (is6_t != is6_c) return 0
+        slash = index(cidr_spec, "/")
+        if (slash > 0) {
+            net_addr = substr(cidr_spec, 1, slash - 1)
+            plen = substr(cidr_spec, slash + 1) + 0
+        } else {
+            net_addr = cidr_spec
+            plen = (is6_t ? 128 : 32)
+        }
+        if (!is6_t) {
+            if (plen < 0 || plen > 32) return 0
+            if (!v4_to_bits(target_ip, tbits) || !v4_to_bits(net_addr, nbits)) return 0
+        } else {
+            if (plen < 0 || plen > 128) return 0
+            if (!v6_to_bits(target_ip, tbits) || !v6_to_bits(net_addr, nbits)) return 0
+        }
+        for (i = 1; i <= plen; i++) {
+            if (tbits[i] != nbits[i]) return 0
+        }
+        return 1
+    }
+    function ip_is_private(tip) {
+        if (index(tip, ":") == 0) {
+            return ip_matches_cidr(tip, "10.0.0.0/8") || ip_matches_cidr(tip, "172.16.0.0/12") ||
+                   ip_matches_cidr(tip, "192.168.0.0/16") || ip_matches_cidr(tip, "127.0.0.0/8") ||
+                   ip_matches_cidr(tip, "169.254.0.0/16") || ip_matches_cidr(tip, "100.64.0.0/10") ||
+                   ip_matches_cidr(tip, "0.0.0.0/8")
+        }
+        return ip_matches_cidr(tip, "::1/128") || ip_matches_cidr(tip, "fc00::/7") ||
+               ip_matches_cidr(tip, "fe80::/10") || ip_matches_cidr(tip, "::/128")
+    }
+    function dom_is_sub(d, root,   dl, rl) {
+        dl = length(d); rl = length(root)
+        if (d == root) return 1
+        if (dl > rl && substr(d, dl - rl) == ("." root)) return 1
+        return 0
+    }
+    function dom_in_known_geosite(d, cat) {
+        if (cat == "openai") {
+            return dom_is_sub(d, "openai.com") || dom_is_sub(d, "chatgpt.com") || dom_is_sub(d, "oaistatic.com") || dom_is_sub(d, "oaiusercontent.com") || dom_is_sub(d, "sora.com")
+        }
+        if (cat == "anthropic") {
+            return dom_is_sub(d, "anthropic.com") || dom_is_sub(d, "claude.ai") || dom_is_sub(d, "claudeusercontent.com")
+        }
+        if (cat == "google-deepmind" || cat == "google-gemini") {
+            return dom_is_sub(d, "deepmind.com") || dom_is_sub(d, "deepmind.google") || dom_is_sub(d, "gemini.google.com") || dom_is_sub(d, "aistudio.google.com") || dom_is_sub(d, "makersuite.google.com") || dom_is_sub(d, "generativelanguage.googleapis.com")
+        }
+        if (cat == "category-ai-!cn" || cat == "category-ai-chat-!cn") {
+            return dom_in_known_geosite(d, "openai") || dom_in_known_geosite(d, "anthropic") || dom_in_known_geosite(d, "google-deepmind") ||
+                   dom_is_sub(d, "perplexity.ai") || dom_is_sub(d, "x.ai") || dom_is_sub(d, "grok.com") || dom_is_sub(d, "poe.com") || dom_is_sub(d, "mistral.ai") || dom_is_sub(d, "cohere.com")
+        }
+        if (cat == "netflix") {
+            return dom_is_sub(d, "netflix.com") || dom_is_sub(d, "netflix.net") || dom_is_sub(d, "nflxext.com") || dom_is_sub(d, "nflximg.net") || dom_is_sub(d, "nflxso.net") || dom_is_sub(d, "nflxvideo.net")
+        }
+        if (cat == "disney") {
+            return dom_is_sub(d, "disneyplus.com") || dom_is_sub(d, "disney-plus.net") || dom_is_sub(d, "disneystreaming.com") || dom_is_sub(d, "bamgrid.com")
+        }
+        if (cat == "youtube") {
+            return dom_is_sub(d, "youtube.com") || dom_is_sub(d, "youtu.be") || dom_is_sub(d, "ytimg.com") || dom_is_sub(d, "googlevideo.com")
+        }
+        if (cat == "google") {
+            return dom_in_known_geosite(d, "youtube") || dom_in_known_geosite(d, "google-deepmind") || dom_is_sub(d, "google.com") || dom_is_sub(d, "googleapis.com") || dom_is_sub(d, "gstatic.com") || dom_is_sub(d, "googleusercontent.com")
+        }
+        if (cat == "spotify") {
+            return dom_is_sub(d, "spotify.com") || dom_is_sub(d, "scdn.co") || dom_is_sub(d, "pscdn.co")
+        }
+        if (cat == "tiktok") {
+            return dom_is_sub(d, "tiktok.com") || dom_is_sub(d, "tiktokv.com") || dom_is_sub(d, "tiktokcdn.com") || dom_is_sub(d, "musical.ly")
+        }
+        if (cat == "telegram") {
+            return dom_is_sub(d, "telegram.org") || dom_is_sub(d, "t.me") || dom_is_sub(d, "tdesktop.com") || dom_is_sub(d, "telegra.ph")
+        }
+        if (cat == "github") {
+            return dom_is_sub(d, "github.com") || dom_is_sub(d, "githubusercontent.com") || dom_is_sub(d, "githubassets.com") || dom_is_sub(d, "github.io")
+        }
+        if (cat == "cn") {
+            return (d ~ /\.cn$/) || dom_is_sub(d, "baidu.com") || dom_is_sub(d, "qq.com") || dom_is_sub(d, "taobao.com") || dom_is_sub(d, "tmall.com") || dom_is_sub(d, "jd.com") || dom_is_sub(d, "aliyun.com") || dom_is_sub(d, "bilibili.com") || dom_is_sub(d, "163.com") || dom_is_sub(d, "weibo.com") || dom_is_sub(d, "zhihu.com") || dom_is_sub(d, "douyin.com")
+        }
+        return -1
+    }
+    function match_port_list(p_num, spec,   n, a, i, dash, s, e) {
+        if (spec == "") return 1
+        n = split(spec, a, ",")
+        for (i = 1; i <= n; i++) {
+            dash = index(a[i], "-")
+            if (dash > 0) {
+                s = substr(a[i], 1, dash - 1) + 0
+                e = substr(a[i], dash + 1) + 0
+                if (p_num >= s && p_num <= e) return 1
+            } else if (p_num == (a[i] + 0)) {
+                return 1
+            }
+        }
+        return 0
+    }
+    function match_csv_exact(val, csv,   n, a, i) {
+        if (csv == "") return 1
+        if (val == "") return 0
+        n = split(csv, a, ",")
+        for (i = 1; i <= n; i++) if (tolower(a[i]) == tolower(val)) return 1
+        return 0
+    }
+    function eval_rule(idx, allow_ip_for_dom,   why, n, a, i, item, hit_dom, hit_ip, m, ip_arr, j, gcat, gr) {
+        why = ""
+        # source / sourcePort rules require client source context (cannot match without source simulation)
+        if (R_SRC[idx] != "" || R_SRCPORT[idx] != "") return ""
+
+        if (R_NET[idx] != "") {
+            if (!match_csv_exact(net, R_NET[idx])) return ""
+            why = why (why == "" ? "" : " & ") "network=" R_NET[idx]
+        }
+        if (R_PORT[idx] != "") {
+            if (!match_port_list(port + 0, R_PORT[idx])) return ""
+            why = why (why == "" ? "" : " & ") "port=" R_PORT[idx]
+        }
+        if (R_PROTO[idx] != "") {
+            if (!match_csv_exact(proto, R_PROTO[idx])) return ""
+            why = why (why == "" ? "" : " & ") "protocol=" R_PROTO[idx]
+        }
+        if (R_IN[idx] != "") {
+            if (in_tag == "") {
+                NOTE_INBOUND = 1
+                return ""
+            }
+            if (!match_csv_exact(in_tag, R_IN[idx])) return ""
+            why = why (why == "" ? "" : " & ") "inboundTag=" in_tag
+        }
+
+        if (R_DOM[idx] != "") {
+            if (is_ip == 1) return ""
+            hit_dom = ""
+            n = split(R_DOM[idx], a, "\037")
+            for (i = 1; i <= n; i++) {
+                item = a[i]
+                if (item ~ /^full:/) {
+                    if (dom == tolower(substr(item, 6))) { hit_dom = item; break }
+                } else if (item ~ /^domain:/) {
+                    if (dom_is_sub(dom, tolower(substr(item, 8)))) { hit_dom = item; break }
+                } else if (item ~ /^(keyword|substr):/) {
+                    sub(/^(keyword|substr):/, "", item)
+                    if (index(dom, tolower(item)) > 0) { hit_dom = "keyword:" item; break }
+                } else if (item ~ /^regexp:/) {
+                    if (dom ~ substr(item, 8)) { hit_dom = item; break }
+                } else if (item ~ /^geosite:/) {
+                    gcat = tolower(substr(item, 9))
+                    gr = dom_in_known_geosite(dom, gcat)
+                    if (gr == 1) { hit_dom = item; break }
+                    if (gr == -1) UNKNOWN_GEOSITE[item] = R_NUM[idx]
+                } else {
+                    if (dom_is_sub(dom, tolower(item))) { hit_dom = item; break }
+                }
+            }
+            if (hit_dom == "") return ""
+            why = why (why == "" ? "" : " & ") "domain=" hit_dom
+        }
+
+        if (R_IP[idx] != "") {
+            if (is_ip == 0 && !allow_ip_for_dom) {
+                SKIPPED_IP_UNDER_ASIS = 1
+                return ""
+            }
+            m = split(ips_csv, ip_arr, ",")
+            if (m == 0 || ips_csv == "") return ""
+            hit_ip = ""
+            n = split(R_IP[idx], a, "\037")
+            for (j = 1; j <= m && hit_ip == ""; j++) {
+                if (ip_arr[j] == "") continue
+                for (i = 1; i <= n; i++) {
+                    item = tolower(a[i])
+                    if (item == "geoip:private") {
+                        if (ip_is_private(ip_arr[j])) { hit_ip = "geoip:private (" ip_arr[j] ")"; break }
+                    } else if (item == "geoip:!private") {
+                        if (!ip_is_private(ip_arr[j])) { hit_ip = "geoip:!private (" ip_arr[j] ")"; break }
+                    } else if (item ~ /^geoip:/) {
+                        UNKNOWN_GEOIP[item] = R_NUM[idx]
+                    } else {
+                        if (ip_matches_cidr(ip_arr[j], item)) { hit_ip = item " (" ip_arr[j] ")"; break }
+                    }
+                }
+            }
+            if (hit_ip == "") return ""
+            why = why (why == "" ? "" : " & ") "ip=" hit_ip
+        }
+
+        if (why == "") why = "无限制通配规则"
+        return why
+    }
+    {
+        CNT++
+        R_NUM[CNT] = $1
+        R_OUT[CNT] = $2
+        R_TAG[CNT] = $3
+        R_DOM[CNT] = $4
+        R_IP[CNT] = $5
+        R_PORT[CNT] = $6
+        R_NET[CNT] = $7
+        R_PROTO[CNT] = $8
+        R_IN[CNT] = $9
+        R_SRC[CNT] = $10
+        R_SRCPORT[CNT] = $11
+    }
+    END {
+        win_idx = 0; win_why = ""; win_phase = "第一轮直接匹配"
+        allow_p1_ip = (is_ip == 1 || strategy == "IPOnDemand")
+        for (r = 1; r <= CNT; r++) {
+            w = eval_rule(r, allow_p1_ip)
+            if (w != "") { win_idx = r; win_why = w; break }
+        }
+        if (win_idx == 0 && is_ip == 0 && strategy == "IPIfNonMatch" && ips_csv != "") {
+            for (r = 1; r <= CNT; r++) {
+                if (R_IP[r] == "") continue
+                w = eval_rule(r, 1)
+                if (w != "") { win_idx = r; win_why = w; win_phase = "第二轮 IPIfNonMatch DNS 解析后匹配"; break }
+            }
+        }
+
+        for (gs in UNKNOWN_GEOSITE) {
+            printf "  %s💡 提示: 规则 #%s 含动态规则集 %s (运行期由 Xray 读取 geosite.dat 精确判定)%s\n", C_Y, UNKNOWN_GEOSITE[gs], gs, C_P
+        }
+        for (gi in UNKNOWN_GEOIP) {
+            printf "  %s💡 提示: 规则 #%s 含 GeoIP 集合 %s (运行期由 Xray 读取 geoip.dat 精确判定)%s\n", C_Y, UNKNOWN_GEOIP[gi], gi, C_P
+        }
+        if (NOTE_INBOUND) {
+            printf "  %sℹ️ 提示: 存在限定入站的规则，可通过 --in <inboundTag> 模拟特定节点入站流量。%s\n", C_C, C_P
+        }
+        if (win_idx == 0 && is_ip == 0 && strategy == "AsIs" && SKIPPED_IP_UNDER_ASIS) {
+            printf "  %sℹ️ 提示: 当前 domainStrategy=AsIs，域名流量不会解析 IP 去匹配 IP/CIDR 规则。%s\n", C_C, C_P
+        }
+
+        if (win_idx > 0) {
+            extra_tag = (R_TAG[win_idx] != "" ? " [" R_TAG[win_idx] "]" : "")
+            printf "  命中结果     : %s[Rule #%s] -> %s%s%s\n", C_G, R_NUM[win_idx], R_OUT[win_idx], extra_tag, C_P
+            printf "  命中阶段     : %s\n", win_phase
+            printf "  匹配条件     : %s%s%s\n", C_C, win_why, C_P
+        } else {
+            printf "  命中结果     : %s[Fallback: outbounds[0]] -> %s%s\n", C_G, def_out, C_P
+            printf "  匹配条件     : 未命中任何显式规则，按 Xray 默认规则走首个出站 (%s)\n", def_out
+        }
+    }' <<< "$rules_tsv"
+    echo -e "${BLUE}====================================================================${PLAIN}"
+    return 0
+}
+
+route_preset_print_help() {
+    cat << 'EOF'
+用法: xm route preset [预设名] [--yes|-y]
+
+内置一键分流场景预设（应用前自动通过 Xray 语法预检）：
+  list         列出所有可用分流场景预设说明
+  ai           AI 全家桶防风控专线 (OpenAI/ChatGPT、Claude/Anthropic、Gemini/DeepMind、Perplexity/xAI/Grok -> warp-ipv6-out)
+  streaming    流媒体解锁增强 (Netflix、Disney+、YouTube、Spotify、TikTok -> warp-v6v4-out)
+  anti-bt      防版权投诉封机 (拦截全部 BitTorrent 协议流量 protocol:bittorrent -> block)
+  cn-direct    中国大陆域名与 IP 直连优化 (geosite:cn + geoip:cn -> direct，自动启用 IPIfNonMatch)
+  global-warp  全局 WARP 隐藏源站 IP (除内网保护与 AI 纯 IPv6 外，全部流量默认走 warp-v6v4-out)
+  default      恢复出厂洁净标准分流 (geoip:private -> block + OpenAI/DeepMind -> warp-ipv6-out + 其余 direct)
+EOF
+}
+
+route_preset() {
+    local _pa
+    for _pa in "$@"; do
+        case "$_pa" in
+            help|-h|--help)
+                route_preset_print_help
+                return 0
+                ;;
+        esac
+    done
+
+    local preset="" auto_yes=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --yes|-y) auto_yes=1; shift ;;
+            *)
+                if [ -z "$preset" ]; then
+                    preset=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+                else
+                    echo -e "${RED}❌ 多余参数: $1${PLAIN}"
+                    route_preset_print_help
+                    return 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [ "$preset" = "list" ] || [ "$preset" = "ls" ]; then
+        route_preset_print_help
+        return 0
+    fi
+
+    if [ -z "$preset" ]; then
+        echo -e "${BLUE}==================================================${PLAIN}"
+        echo -e "${GREEN}           一键分流场景预设中心 (preset)          ${PLAIN}"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        echo -e "  ${GREEN}1.${PLAIN} ${CYAN}ai${PLAIN}          - AI 全家桶防风控专线 (OpenAI/Claude/Gemini/Perplexity/Grok -> warp-ipv6-out)"
+        echo -e "  ${GREEN}2.${PLAIN} ${CYAN}streaming${PLAIN}   - 国际流媒体解锁增强 (Netflix/Disney+/YouTube/Spotify/TikTok -> warp-v6v4-out)"
+        echo -e "  ${GREEN}3.${PLAIN} ${CYAN}anti-bt${PLAIN}     - 屏蔽 BT 种子流量防机房版权投诉封机 (protocol:bittorrent -> block)"
+        echo -e "  ${GREEN}4.${PLAIN} ${CYAN}cn-direct${PLAIN}   - 中国大陆域名/IP 直连优化 (geosite:cn + geoip:cn -> direct)"
+        echo -e "  ${GREEN}5.${PLAIN} ${CYAN}global-warp${PLAIN} - 全局 WARP 代理出站 (彻底隐藏 VPS 源站真实公网 IP)"
+        echo -e "  ${GREEN}6.${PLAIN} ${CYAN}default${PLAIN}     - 恢复出厂洁净默认分流规则"
+        echo -e "  ${YELLOW}0.${PLAIN} 返回取消"
+        echo -e "${BLUE}==================================================${PLAIN}"
+        local pc=""
+        read_tty -r -p "请选择要应用的场景预设 [0-6]: " pc || return 0
+        pc=$(printf '%s' "$pc" | tr -d ' \t\r\n')
+        case "$pc" in
+            1) preset="ai" ;;
+            2) preset="streaming" ;;
+            3) preset="anti-bt" ;;
+            4) preset="cn-direct" ;;
+            5) preset="global-warp" ;;
+            6) preset="default" ;;
+            0|"") return 0 ;;
+            *) echo -e "${RED}❌ 无效选项！${PLAIN}"; return 1 ;;
+        esac
+    fi
+
+    case "$preset" in
+        ai|streaming|anti-bt|cn-direct|global-warp|default) ;;
+        *)
+            echo -e "${RED}❌ 未知场景预设: ${preset}（可选: list, ai, streaming, anti-bt, cn-direct, global-warp, default）${PLAIN}"
+            return 1
+            ;;
+    esac
+
+    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 当前系统缺少 jq，无法应用路由预设！${PLAIN}"; return 1; }
+
+    local has_w6=0 has_w64=0
+    jq -e '(.outbounds // []) | any(.tag == "warp-ipv6-out")' "$CONFIG" >/dev/null 2>&1 && has_w6=1
+    jq -e '(.outbounds // []) | any(.tag == "warp-v6v4-out")' "$CONFIG" >/dev/null 2>&1 && has_w64=1
+
+    case "$preset" in
+        ai)
+            if [ "$has_w6" -eq 0 ]; then
+                echo -e "${RED}❌ 当前配置未启用 warp-ipv6-out 出站！请先执行 'xm warp mode wg' 或安装 WARP。${PLAIN}"
+                return 1
+            fi
+            ;;
+        streaming|global-warp)
+            if [ "$has_w64" -eq 0 ] && [ "$has_w6" -eq 0 ]; then
+                echo -e "${RED}❌ 当前配置未启用 WARP 出站 (warp-v6v4-out / warp-ipv6-out)！请先执行 'xm warp mode wg'。${PLAIN}"
+                return 1
+            fi
+            ;;
+    esac
+
+    if { [ "$preset" = "default" ] || [ "$preset" = "global-warp" ]; } && [ "$auto_yes" -ne 1 ]; then
+        if [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; then
+            local _ans=""
+            read_tty -r -p "预设 '${preset}' 将覆盖当前全局兜底或自定义规则，确认应用？[Y/n]: " _ans || return 0
+            [[ "$_ans" == "n" || "$_ans" == "N" ]] && { echo -e "${YELLOW}已取消应用预设。${PLAIN}"; return 0; }
+        fi
+    fi
+
+    local jq_prog="" desc=""
+    case "$preset" in
+        ai)
+            desc="AI 全家桶防风控专线 (OpenAI / Claude / Gemini / Perplexity / xAI -> warp-ipv6-out)"
+            jq_prog=$(
+                route_jq_prelude
+                cat << 'JQ'
+    (["geosite:openai","geosite:google-deepmind","domain:claude.ai","domain:anthropic.com","domain:claudeusercontent.com","domain:gemini.google.com","domain:aistudio.google.com","domain:perplexity.ai","domain:x.ai","domain:grok.com","domain:poe.com"]) as $ai_doms
+    | .routing.rules |= (
+        (. // [])
+        | map(
+            if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != "warp-ipv6-out" and (.domain | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
+              .domain |= (. - $ai_doms)
+            else . end
+          )
+        | map(select((.domain | type != "array") or (.domain | length > 0)))
+        | ([to_entries[] | select((((.value.ruleTag // "") | startswith("auto-ipstack-")) | not) and .value.outboundTag == "warp-ipv6-out" and (.value.domain | type == "array") and (([.value | keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .key] | .[0]) as $idx
+        | if $idx != null then
+            .[$idx].domain = ((.[$idx].domain + $ai_doms) | uniq_keep)
+          else
+            ([to_entries[] | select(((.value.ruleTag // "") | startswith("auto-ipstack-")) or (.value.outboundTag == "direct" and (.value.domain == null) and (.value.ip == null) and (.value.port == null) and (.value.sourcePort == null) and (.value.protocol == null) and (.value.inboundTag == null) and (.value.source == null))) | .key] | .[0]) as $ins
+            | ({"type":"field","outboundTag":"warp-ipv6-out","domain":$ai_doms}) as $nr
+            | if $ins != null then .[:$ins] + [$nr] + .[$ins:] else . + [$nr] end
+          end
+      )
+    | sync_ip_catchall
+JQ
+            )
+            ;;
+        streaming)
+            local st_tag="warp-v6v4-out"
+            [ "$has_w64" -eq 0 ] && st_tag="warp-ipv6-out"
+            desc="国际流媒体解锁增强 (Netflix / Disney+ / YouTube / Spotify / TikTok -> ${st_tag})"
+            jq_prog=$(
+                route_jq_prelude
+                cat << JQ
+    (["geosite:netflix","geosite:disney","geosite:youtube","geosite:spotify","geosite:tiktok","domain:netflix.com","domain:disneyplus.com","domain:youtube.com","domain:spotify.com","domain:tiktok.com"]) as \$st_doms
+    | .routing.rules |= (
+        (. // [])
+        | map(
+            if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != "${st_tag}" and (.domain | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
+              .domain |= (. - \$st_doms)
+            else . end
+          )
+        | map(select((.domain | type != "array") or (.domain | length > 0)))
+        | ([to_entries[] | select((((.value.ruleTag // "") | startswith("auto-ipstack-")) | not) and .value.outboundTag == "${st_tag}" and (.value.domain | type == "array") and (([.value | keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .key] | .[0]) as \$idx
+        | if \$idx != null then
+            .[\$idx].domain = ((.[\$idx].domain + \$st_doms) | uniq_keep)
+          else
+            ([to_entries[] | select(((.value.ruleTag // "") | startswith("auto-ipstack-")) or (.value.outboundTag == "direct" and (.value.domain == null) and (.value.ip == null) and (.value.port == null) and (.value.sourcePort == null) and (.value.protocol == null) and (.value.inboundTag == null) and (.value.source == null))) | .key] | .[0]) as \$ins
+            | ({"type":"field","outboundTag":"${st_tag}","domain":\$st_doms}) as \$nr
+            | if \$ins != null then .[:\$ins] + [\$nr] + .[\$ins:] else . + [\$nr] end
+          end
+      )
+    | sync_ip_catchall
+JQ
+            )
+            ;;
+        anti-bt)
+            desc="防版权投诉封机 (拦截 BitTorrent 协议流量 protocol:bittorrent -> block)"
+            jq_prog=$(
+                route_jq_prelude
+                cat << 'JQ'
+    .routing.rules |= (
+        (. // [])
+        | map(
+            if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != "block" and (.protocol | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
+              .protocol |= (. - ["bittorrent"])
+            else . end
+          )
+        | map(select((.protocol | type != "array") or (.protocol | length > 0)))
+        | ([to_entries[] | select(.value.outboundTag == "block" and (.value.protocol | type == "array") and (([.value | keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .key] | .[0]) as $idx
+        | if $idx != null then
+            .[$idx].protocol = ((.[$idx].protocol + ["bittorrent"]) | uniq_keep)
+          else
+            ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
+            | ({"type":"field","outboundTag":"block","protocol":["bittorrent"]}) as $nr
+            | if $ins != null then .[:$ins] + [$nr] + .[$ins:] else . + [$nr] end
+          end
+      )
+    | sync_ip_catchall
+JQ
+            )
+            ;;
+        cn-direct)
+            desc="中国大陆域名与 IP 直连优化 (geosite:cn + geoip:cn -> direct, IPIfNonMatch)"
+            jq_prog=$(
+                route_jq_prelude
+                cat << 'JQ'
+    .routing.domainStrategy = "IPIfNonMatch"
+    | .routing.rules |= (
+        (. // [])
+        | map(
+            if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != "direct" and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
+              (if (.domain | type == "array") then .domain |= (. - ["geosite:cn"]) else . end)
+              | (if (.ip | type == "array") then .ip |= (. - ["geoip:cn"]) else . end)
+            else . end
+          )
+        | map(select(((.domain | type != "array") or (.domain | length > 0)) and ((.ip | type != "array") or (.ip | length > 0))))
+        | (if any(.[]; .outboundTag == "direct" and (.domain | type == "array") and ((.domain | index("geosite:cn")) != null)) then . else
+             ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
+             | ({"type":"field","outboundTag":"direct","domain":["geosite:cn"]}) as $nr
+             | if $ins != null then .[:$ins] + [$nr] + .[$ins:] else . + [$nr] end
+           end)
+        | (if any(.[]; .outboundTag == "direct" and (.ip | type == "array") and ((.ip | index("geoip:cn")) != null)) then . else
+             ([to_entries[] | select(((.value.ruleTag // "") | startswith("auto-ipstack-")) or (.value.outboundTag == "direct" and (.value.domain == null) and (.value.ip == null) and (.value.port == null) and (.value.sourcePort == null) and (.value.protocol == null) and (.value.inboundTag == null) and (.value.source == null))) | .key] | .[0]) as $ins2
+             | ({"type":"field","outboundTag":"direct","ip":["geoip:cn"]}) as $nr2
+             | if $ins2 != null then .[:$ins2] + [$nr2] + .[$ins2:] else . + [$nr2] end
+           end)
+      )
+    | sync_ip_catchall
+JQ
+            )
+            ;;
+        global-warp)
+            local gw_tag="warp-v6v4-out"
+            [ "$has_w64" -eq 0 ] && gw_tag="warp-ipv6-out"
+            desc="全局 WARP 出站隐藏源站真实 IP (默认兜底 -> ${gw_tag})"
+            jq_prog=$(
+                route_jq_prelude
+                cat << JQ
+    .routing.rules |= (
+        (. // [])
+        | map(select(((.network == "tcp,udp") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | not))
+        | map(select(((.ruleTag // "") | startswith("auto-ipstack-")) | not))
+        + [{"type":"field","outboundTag":"${gw_tag}","network":"tcp,udp"}]
+      )
+JQ
+            )
+            ;;
+        default)
+            desc="恢复出厂洁净标准分流规则"
+            jq_prog='
+    ([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))]) as $auto_rules
+    | (([(.outbounds // [])[].tag] | index("warp-ipv6-out")) != null) as $has_w6
+    | .routing.domainStrategy = (if ($auto_rules | length) > 0 then "IPIfNonMatch" else "AsIs" end)
+    | .routing.rules = (
+        [{"type":"field","outboundTag":"block","ip":["geoip:private"]}]
+        + (if $has_w6 then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
+        + (if ($auto_rules | length) > 0 then $auto_rules else [{"type":"field","outboundTag":"direct","network":"tcp,udp"}] end)
+      )
+'
+            ;;
+    esac
+
+    if route_apply_jq "$jq_prog"; then
+        echo -e "${GREEN}✅ 已应用分流场景预设 [${preset}]: ${desc}${PLAIN}"
+        route_list
+    fi
+}
+
 route_print_help() {
     echo "用法:"
     echo "  xm route list                                          查看出站、解析策略与所有分流规则"
     echo "  xm route add <v6v4|v6|v4|direct|block> <规则...>       添加独立条件 (如: geosite:google 1.2.3.4 in:xhttp-tunnel-in)"
     echo "  xm route combo <v6v4|v6|v4|direct|block> <条件...>     添加组合条件 AND 规则 (如: v6v4 in:xhttp-tunnel-in geoip:!cn)"
-    echo "  xm route del [出口] <规则...|rule:序号>                移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
+    echo "  xm route del [出口] <规则...|rule:序号> [--yes]        移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
     echo "  xm route move <原序号> <目标序号>                      调整规则匹配优先级顺序"
     echo "  xm route strategy <AsIs|IPIfNonMatch|IPOnDemand>       切换 routing.domainStrategy"
     echo "  xm route stack [auto|v4|v6|dual]                       按宿主机单栈/双栈自适应校准直连策略与 WARP 兜底"
+    echo "  xm route test <域名|IP|URL> [--port P] [--net tcp|udp] 模拟测试目标流量的路由规则命中序号与最终出站"
+    echo "  xm route preset [list|ai|streaming|anti-bt|cn-direct|global-warp|default] [--yes]  一键应用常用分流场景预设"
 }
 
 manage_routes() {
+    local action="${1:-}"
+    case "$action" in
+        test|sim|simulate|match)
+            shift
+            route_test "$@"
+            return $?
+            ;;
+        preset|presets|scene)
+            shift
+            route_preset "$@"
+            return $?
+            ;;
+    esac
+
     local _rarg
     for _rarg in "$@"; do
         case "$_rarg" in
@@ -1223,7 +2165,6 @@ manage_routes() {
                 ;;
         esac
     done
-    local action="${1:-}"
     [ $# -gt 0 ] && shift
     case "$action" in
         help|-h|--help)
@@ -1258,7 +2199,7 @@ manage_routes() {
                 local cur_st
                 cur_st=$(jq -r '.routing.domainStrategy // "AsIs"' "$CONFIG" 2>/dev/null || echo "AsIs")
                 echo ""
-                echo -e "${CYAN}分流路由管理 (支持 域名/URL/IP/CIDR/GeoIP/GeoSite/端口/协议/入站/组合):${PLAIN}"
+                echo -e "${CYAN}分流路由管理 (支持 域名/URL/IP/CIDR/GeoIP/GeoSite/端口/协议/入站/组合/模拟/预设):${PLAIN}"
                 echo -e "  ${GREEN}1.${PLAIN} 添加分流规则 -> WARP IPv6优先/回退IPv4 (${CYAN}warp-v6v4-out${PLAIN}，推荐泛规则/Google)"
                 echo -e "  ${GREEN}2.${PLAIN} 添加分流规则 -> WARP 严格纯 IPv6       (${CYAN}warp-ipv6-out${PLAIN}，推荐 AI 防风控)"
                 echo -e "  ${GREEN}3.${PLAIN} 添加分流规则 -> WARP 严格纯 IPv4       (${CYAN}warp-ipv4-out${PLAIN})"
@@ -1269,9 +2210,11 @@ manage_routes() {
                 echo -e "  ${GREEN}8.${PLAIN} 切换域名解析策略 (当前: ${YELLOW}${cur_st}${PLAIN})"
                 echo -e "  ${GREEN}9.${PLAIN} 调整分流规则优先级顺序 (move)"
                 echo -e "  ${GREEN}10.${PLAIN} 按当前 VPS IPv4/IPv6 单双栈自适应校准 DNS、直连策略与兜底分流 (stack)"
+                echo -e "  ${GREEN}11.${PLAIN} 模拟测试目标域名/IP 路由命中结果 (test)"
+                echo -e "  ${GREEN}12.${PLAIN} 一键应用常用分流场景预设 (AI全家桶/流媒体/防BT/大陆直连/全局WARP/恢复默认)"
                 echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
                 local choice=""
-                read_tty -p "请选择 [0-10]: " choice || return 0
+                read_tty -r -p "请选择 [0-12]: " choice || return 0
                 choice=$(echo "$choice" | tr -d ' \t\r\n')
                 case "$choice" in
                     1) route_add "v6v4" || true ;;
@@ -1284,6 +2227,8 @@ manage_routes() {
                     8) route_set_strategy || true ;;
                     9) route_move || true ;;
                     10) route_adapt_stack "auto" || true ;;
+                    11) route_test || true ;;
+                    12) route_preset || true ;;
                     0|"") return 0 ;;
                     *) echo -e "${RED}无效选项，请重新输入！${PLAIN}" ;;
                 esac

@@ -69,7 +69,22 @@ upgrade_core() {
     is_tunnel_active && [ -x "$CF_BIN" ] && upgrade_cloudflared || true
 }
 
+_truncate_geo_log_if_needed() {
+    local log_file="${GEO_LOG:-/var/log/xray-geo-update.log}" log_sz=0 tmp_log=""
+    [ -f "$log_file" ] || return 0
+    log_sz=$(wc -c < "$log_file" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    if [[ "$log_sz" =~ ^[0-9]+$ ]] && [ "$log_sz" -gt 1048576 ]; then
+        tmp_log=$(umask 077 && mktemp "${log_file}.XXXXXX" 2>/dev/null || true)
+        if [ -n "$tmp_log" ]; then
+            tail -c 262144 "$log_file" > "$tmp_log" 2>/dev/null || true
+            chmod 600 "$tmp_log" 2>/dev/null || true
+            mv -f "$tmp_log" "$log_file" 2>/dev/null || rm -f "$tmp_log"
+        fi
+    fi
+}
+
 upgrade_geo() {
+    _truncate_geo_log_if_needed
     echo -e "${CYAN}>>> 正在安全检查并升级 geosite.dat 与 geoip.dat 规则库...${PLAIN}"
     echo -e "  规则来源 : ${CYAN}${GEO_REPO_URL}${PLAIN}"
     mkdir -p "$XRAY_ASSET_DIR"
@@ -146,6 +161,7 @@ upgrade_geo() {
         rm -rf "$stage_dir"
         echo -e "${GREEN}✅ geosite.dat 与 geoip.dat 均已是最新版本，无需重启 Xray！${PLAIN}"
     fi
+    _truncate_geo_log_if_needed
 }
 
 geo_cron_status_str() {
@@ -198,7 +214,7 @@ convert_cron_to_oncalendar() {
 
 save_geo_cron_state() {
     local disabled="${1:-0}"
-    mkdir -p /etc/xray 2>/dev/null || true
+    mkdir -p "$(dirname "${GEO_CRON_CONF:-/etc/xray/geo_cron.conf}")" 2>/dev/null || true
     cat > "$GEO_CRON_CONF" 2>/dev/null << EOF || true
 GEO_CRON_DISABLED="${disabled}"
 EOF
@@ -280,7 +296,7 @@ TIMER
         local existing
         existing=$(crontab -l 2>/dev/null | grep -vF "$GEO_CRON_TAG" || true)
         {
-            [ -n "$existing" ] && printf '%s\n' "$existing"
+            if [ -n "$existing" ]; then printf '%s\n' "$existing"; fi
             echo "${cron_expr} /usr/local/bin/xm update-geo >> ${GEO_LOG} 2>&1 ${GEO_CRON_TAG}"
         } | crontab -
         pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1 || cron >/dev/null 2>&1 || crond >/dev/null 2>&1 || true
@@ -385,28 +401,29 @@ set_geo_schedule_cli() {
         echo -e " ${YELLOW}0.${PLAIN} 返回"
         echo -e "${BLUE}==================================================${PLAIN}"
         local c h d expr
-        read_tty -p "请输入选项 [0-5]: " c || return 1
+        read_tty -r -p "请输入选项 [0-5]: " c || return 0
+        c=$(printf '%s' "$c" | tr -d ' \t\r\n')
         case "$c" in
             1)
-                read_tty -p "请输入每日执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
+                read_tty -r -p "请输入每日执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
                 set_geo_schedule_cli daily "${h:-$GEO_DEFAULT_HOUR}"
                 ;;
             2)
-                read_tty -p "请输入每周一执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
+                read_tty -r -p "请输入每周一执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
                 set_geo_schedule_cli weekly "${h:-$GEO_DEFAULT_HOUR}"
                 ;;
             3)
-                read_tty -p "请输入更新间隔天数 [1-30, 默认 3]: " d || return 1
-                read_tty -p "请输入执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
+                read_tty -r -p "请输入更新间隔天数 [1-30, 默认 3]: " d || return 1
+                read_tty -r -p "请输入执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
                 set_geo_schedule_cli days "${d:-3}" "${h:-$GEO_DEFAULT_HOUR}"
                 ;;
             4)
                 echo -e "${YELLOW}示例: 5段Cron '0 23 * * *' / '30 3 * * 1'，或 Systemd OnCalendar '*-*-* 23:00:00'${PLAIN}"
-                read_tty -p "请输入表达式: " expr || return 1
+                read_tty -r -p "请输入表达式: " expr || return 1
                 set_geo_schedule_cli custom "$expr"
                 ;;
             5) disable_geo_schedule ;;
-            0) return 0 ;;
+            0|"") return 0 ;;
             *) echo -e "${RED}输入无效！${PLAIN}"; return 1 ;;
         esac
         return $?
@@ -439,30 +456,46 @@ set_geo_schedule_cli() {
             ;;
         daily)
             local hour="${arg2:-$GEO_DEFAULT_HOUR}"
-            if [[ ! "$hour" =~ ^[0-9]+$ ]] || [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
+            if [[ ! "$hour" =~ ^[0-9]+$ ]]; then
                 echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
             fi
-            hh=$(printf '%02d' "$((10#$hour))")
+            hour=$((10#$hour))
+            if [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
+                echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
+            fi
+            hh=$(printf '%02d' "$hour")
             apply_geo_schedule "*-*-* ${hh}:00:00" "0 ${hour} * * *" "每天 ${hh}:00"
             ;;
         weekly)
             local hour="${arg2:-$GEO_DEFAULT_HOUR}"
-            if [[ ! "$hour" =~ ^[0-9]+$ ]] || [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
+            if [[ ! "$hour" =~ ^[0-9]+$ ]]; then
                 echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
             fi
-            hh=$(printf '%02d' "$((10#$hour))")
+            hour=$((10#$hour))
+            if [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
+                echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
+            fi
+            hh=$(printf '%02d' "$hour")
             apply_geo_schedule "Mon *-*-* ${hh}:00:00" "0 ${hour} * * 1" "每周一 ${hh}:00"
             ;;
         days)
             local days="${arg2:-3}"
             local hour="${arg3:-$GEO_DEFAULT_HOUR}"
-            if [[ ! "$days" =~ ^[0-9]+$ ]] || [ "$days" -lt 1 ] || [ "$days" -gt 30 ]; then
+            if [[ ! "$days" =~ ^[0-9]+$ ]]; then
                 echo -e "${RED}❌ 天数必须是 1-30 之间的整数！${PLAIN}"; return 1
             fi
-            if [[ ! "$hour" =~ ^[0-9]+$ ]] || [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
+            days=$((10#$days))
+            if [ "$days" -lt 1 ] || [ "$days" -gt 30 ]; then
+                echo -e "${RED}❌ 天数必须是 1-30 之间的整数！${PLAIN}"; return 1
+            fi
+            if [[ ! "$hour" =~ ^[0-9]+$ ]]; then
                 echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
             fi
-            hh=$(printf '%02d' "$((10#$hour))")
+            hour=$((10#$hour))
+            if [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
+                echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
+            fi
+            hh=$(printf '%02d' "$hour")
             if [ "$days" -eq 1 ]; then
                 apply_geo_schedule "*-*-* ${hh}:00:00" "0 ${hour} * * *" "每天 ${hh}:00"
             else
@@ -515,28 +548,31 @@ manage_geo() {
         done
     fi
     if [ -z "$sub" ]; then
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e "${GREEN}      geosite / geoip 规则库更新与定时管理        ${PLAIN}"
-        echo -e "      规则来源: ${CYAN}${GEO_REPO_URL}${PLAIN}"
-        echo -e "      定时状态: ${CYAN}$(geo_cron_status_str)${PLAIN}"
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e " ${GREEN}1.${PLAIN} 立即检查并更新规则库 (update-geo)"
-        echo -e " ${GREEN}2.${PLAIN} 设置 / 修改定时自动更新 (geo-cron)"
-        echo -e " ${GREEN}3.${PLAIN} 查看规则库版本与定时器日志 (status)"
-        echo -e " ${RED}4.${PLAIN} 关闭定时自动更新 (off)"
-        echo -e " ${YELLOW}0.${PLAIN} 返回"
-        echo -e "${BLUE}==================================================${PLAIN}"
-        local c
-        read_tty -p "请输入选项 [0-4]: " c || return 1
-        case "$c" in
-            1) upgrade_geo ;;
-            2) set_geo_schedule_cli ;;
-            3) geo_status_view ;;
-            4) disable_geo_schedule ;;
-            0) return 0 ;;
-            *) echo -e "${RED}输入无效！${PLAIN}"; return 1 ;;
-        esac
-        return $?
+        while true; do
+            echo ""
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "${GREEN}      geosite / geoip 规则库更新与定时管理        ${PLAIN}"
+            echo -e "      规则来源: ${CYAN}${GEO_REPO_URL}${PLAIN}"
+            echo -e "      定时状态: ${CYAN}$(geo_cron_status_str)${PLAIN}"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e " ${GREEN}1.${PLAIN} 立即检查并更新规则库 (update-geo)"
+            echo -e " ${GREEN}2.${PLAIN} 设置 / 修改定时自动更新 (geo-cron)"
+            echo -e " ${GREEN}3.${PLAIN} 查看规则库版本与定时器日志 (status)"
+            echo -e " ${RED}4.${PLAIN} 关闭定时自动更新 (off)"
+            echo -e " ${YELLOW}0.${PLAIN} 返回主菜单"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            local c=""
+            read_tty -r -p "请输入选项 [0-4]: " c || return 0
+            c=$(printf '%s' "$c" | tr -d ' \t\r\n')
+            case "$c" in
+                1) upgrade_geo || true ;;
+                2) set_geo_schedule_cli || true ;;
+                3) geo_status_view || true ;;
+                4) disable_geo_schedule || true ;;
+                0|"") return 0 ;;
+                *) echo -e "${RED}❌ 输入无效，请输入 0-4！${PLAIN}" ;;
+            esac
+        done
     fi
     case "$sub" in
         help|-h|--help) echo "用法: xm geo [update|cron|status|off]"; return 0 ;;
