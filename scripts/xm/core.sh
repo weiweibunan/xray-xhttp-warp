@@ -538,6 +538,20 @@ format_host_for_url() {
     fi
 }
 
+is_bare_ip_literal() {
+    local s="${1:-}" o
+    s=$(printf '%s' "$s" | tr -d '[] \t\r\n')
+    [ -n "$s" ] || return 1
+    if [[ "$s" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        local IFS='.'
+        for o in $s; do
+            [ "$o" -ge 0 ] && [ "$o" -le 255 ] 2>/dev/null || return 1
+        done
+        return 0
+    fi
+    [[ "$s" == *:* ]] && [[ "$s" =~ ^[0-9a-fA-F:.]+$ ]] && [[ "$s" != *:::* ]] && [ "${#s}" -ge 2 ]
+}
+
 extract_sni_from_cert() {
     local cert_file="$1"
     [ -f "$cert_file" ] || return 0
@@ -680,7 +694,9 @@ show_info() {
         node_addr=$(format_host_for_url "$sni")
     fi
     sni_eff="${sni_eff:-$sni}"
-    if [[ "$sni_eff" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$sni_eff" == *:* ]]; then
+    local is_ip_cert=0
+    if is_bare_ip_literal "$sni_eff"; then
+        is_ip_cert=1
         dir_sni_qs=""
         cdn_sni=$(format_host_for_url "$sni_eff")
     else
@@ -714,20 +730,26 @@ show_info() {
 
     tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
     h3_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
-    if [ -n "$tcp_ech_keys" ]; then
-        tcp_ech_cfg=$(ech_derive_config_list "$tcp_ech_keys" 2>/dev/null || true)
-        [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(ech_uri_encode "$tcp_ech_cfg")"
-    fi
-    if [ -n "$h3_ech_keys" ]; then
-        if [ "$h3_ech_keys" = "$tcp_ech_keys" ] && [ -n "$tcp_ech_cfg" ]; then
-            h3_ech_cfg="$tcp_ech_cfg"
-        else
-            h3_ech_cfg=$(ech_derive_config_list "$h3_ech_keys" 2>/dev/null || true)
+    if [ "$is_ip_cert" -eq 1 ]; then
+        direct_tcp_ech_qs=""
+        direct_h3_ech_qs=""
+        ech_dir_txt="${YELLOW}IP证书免ECH${PLAIN}"
+    else
+        if [ -n "$tcp_ech_keys" ]; then
+            tcp_ech_cfg=$(ech_derive_config_list "$tcp_ech_keys" 2>/dev/null || true)
+            [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(ech_uri_encode "$tcp_ech_cfg")"
         fi
-        [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
-    fi
-    if [ -n "$tcp_ech_cfg" ] || [ -n "$h3_ech_cfg" ]; then
-        ech_dir_txt="${GREEN}开启${PLAIN}"
+        if [ -n "$h3_ech_keys" ]; then
+            if [ "$h3_ech_keys" = "$tcp_ech_keys" ] && [ -n "$tcp_ech_cfg" ]; then
+                h3_ech_cfg="$tcp_ech_cfg"
+            else
+                h3_ech_cfg=$(ech_derive_config_list "$h3_ech_keys" 2>/dev/null || true)
+            fi
+            [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
+        fi
+        if [ -n "$tcp_ech_cfg" ] || [ -n "$h3_ech_cfg" ]; then
+            ech_dir_txt="${GREEN}开启${PLAIN}"
+        fi
     fi
     if command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
         ech_is_hy2_enabled && ech_hy2_txt="${GREEN}开启${PLAIN}"
@@ -755,10 +777,14 @@ show_info() {
     echo -e "  TLS ECH 状态  : 直连[${ech_dir_txt}] | Hy2[${ech_hy2_txt}] | 优选[${ech_cf_txt}]"
     echo -e "  分流出站配置  : ${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out | 其余 -> direct${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
-    local cdn_host_url
-    cdn_host_url=$(format_host_for_url "${CDN_HOST:-www.shopify.com}")
-    echo -e "${GREEN}🌐 节点 1：【VLESS - XHTTP - CDN 优选节点】${PLAIN}(防封/CDN加速)"
-    echo -e "${YELLOW}vless://${uuid}@${cdn_host_url}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify${PLAIN}"
+    if [ "$is_ip_cert" -eq 1 ]; then
+        echo -e "${YELLOW}ℹ️  节点 1 (CDN 优选) 已自动略过：当前使用裸 IP 证书 (${sni_eff})，Cloudflare CDN 禁止裸 IP 作为回源 SNI/Host (Error 1003)；如需 CDN 优选请绑定域名证书或开启 xm 8 隧道。${PLAIN}"
+    else
+        local cdn_host_url
+        cdn_host_url=$(format_host_for_url "${CDN_HOST:-www.shopify.com}")
+        echo -e "${GREEN}🌐 节点 1：【VLESS - XHTTP - CDN 优选节点】${PLAIN}(防封/CDN加速)"
+        echo -e "${YELLOW}vless://${uuid}@${cdn_host_url}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify${PLAIN}"
+    fi
     echo -e "--------------------------------------------------"
     echo -e "${GREEN}🛡️ 节点 2：【VLESS - XHTTP - TCP ${port_xc} 直连】${PLAIN}(无 CDN 延迟损耗)"
     echo -e "${YELLOW}vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls${dir_sni_qs}&type=xhttp&path=${path_xc_enc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}${PLAIN}"
@@ -860,7 +886,9 @@ collect_share_uris() {
         node_addr=$(format_host_for_url "$sni")
     fi
     sni_eff="${sni_eff:-$sni}"
-    if [[ "$sni_eff" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$sni_eff" == *:* ]]; then
+    local is_ip_cert=0
+    if is_bare_ip_literal "$sni_eff"; then
+        is_ip_cert=1
         dir_sni_qs=""
         cdn_sni=$(format_host_for_url "$sni_eff")
     else
@@ -881,7 +909,7 @@ collect_share_uris() {
     path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
 
     local tcp_ech_keys h3_ech_keys tcp_ech_cfg="" h3_ech_cfg="" direct_tcp_ech_qs="" direct_h3_ech_qs=""
-    if [ "$no_ech" != "1" ]; then
+    if [ "$no_ech" != "1" ] && [ "$is_ip_cert" -eq 0 ]; then
         tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
         h3_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
         if [ -n "$tcp_ech_keys" ]; then
@@ -898,9 +926,11 @@ collect_share_uris() {
         fi
     fi
 
-    local cdn_host_url
-    cdn_host_url=$(format_host_for_url "${CDN_HOST:-www.shopify.com}")
-    echo "vless://${uuid}@${cdn_host_url}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify"
+    if [ "$is_ip_cert" -eq 0 ]; then
+        local cdn_host_url
+        cdn_host_url=$(format_host_for_url "${CDN_HOST:-www.shopify.com}")
+        echo "vless://${uuid}@${cdn_host_url}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify"
+    fi
     echo "vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls${dir_sni_qs}&type=xhttp&path=${path_xc_enc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}"
     echo "vless://${uuid}@${node_addr}:${port_h3}?encryption=none&security=tls${dir_sni_qs}&alpn=h3&type=xhttp&path=${path_h3_enc}&mode=auto${direct_h3_ech_qs}#XHTTP-H3-Direct-${port_h3}"
     if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ -n "$path_xt" ]; then

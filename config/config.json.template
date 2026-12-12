@@ -15,7 +15,7 @@
     {
       "tag": "xhttp-h3-in",
       "listen": "::",
-      "port": 8443,
+      "port": 443,
       "protocol": "vless",
       "settings": {
         "clients": [
@@ -31,9 +31,18 @@
         "security": "tls",
         "xhttpSettings": {
           "mode": "auto",
-          "path": "/YOUR_UUID_HERE-xu"
+          "path": "/YOUR_UUID_HERE-xu",
+          "xPaddingBytes": "100-1000",
+          "scMaxEachPostBytes": 1000000,
+          "scMaxBufferedPosts": 30,
+          "scStreamUpServerSecs": "20-80",
+          "headers": {
+            "Server": "nginx"
+          }
         },
         "tlsSettings": {
+          "minVersion": "1.3",
+          "rejectUnknownSni": true,
           "alpn": [
             "h3"
           ],
@@ -79,9 +88,19 @@
         },
         "xhttpSettings": {
           "mode": "auto",
-          "path": "/YOUR_UUID_HERE-xc"
+          "path": "/YOUR_UUID_HERE-xc",
+          "xPaddingBytes": "100-1000",
+          "scMaxEachPostBytes": 1000000,
+          "scMaxBufferedPosts": 30,
+          "scStreamUpServerSecs": "20-80",
+          "headers": {
+            "Server": "nginx",
+            "Alt-Svc": "h3=\":443\"; ma=86400"
+          }
         },
         "tlsSettings": {
+          "minVersion": "1.2",
+          "rejectUnknownSni": true,
           "alpn": [
             "h2",
             "http/1.1"

@@ -291,6 +291,57 @@ hy2_cert_is_ca_signed() {
     [ -n "$issuer" ] && [ "$issuer" != "$subj" ]
 }
 
+_hy2_is_bare_ip() {
+    local s="${1:-}" o
+    s=$(printf '%s' "$s" | tr -d '[] \t\r\n')
+    [ -n "$s" ] || return 1
+    if [[ "$s" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        local IFS='.'
+        for o in $s; do
+            [ "$o" -ge 0 ] && [ "$o" -le 255 ] 2>/dev/null || return 1
+        done
+        return 0
+    fi
+    [[ "$s" == *:* ]] && [[ "$s" =~ ^[0-9a-fA-F:.]+$ ]] && [[ "$s" != *:::* ]] && [ "${#s}" -ge 2 ]
+}
+
+_hy2_cert_has_dns_san() {
+    local cert_file="${1:-}"
+    [ -n "$cert_file" ] && [ -f "$cert_file" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+
+    local san_raw="" has_dns=0 has_ip=0
+    san_raw=$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null || true)
+    if ! printf '%s\n' "$san_raw" | grep -qE 'DNS:|IP Address:'; then
+        san_raw=$(openssl x509 -in "$cert_file" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; print}' || true)
+    fi
+
+    if printf '%s\n' "$san_raw" | grep -q 'DNS:'; then
+        has_dns=1
+    fi
+    if printf '%s\n' "$san_raw" | grep -q 'IP Address:'; then
+        has_ip=1
+    fi
+
+    # Self-signed cert carrying an IP SAN (e.g. hy2_self.crt with dummy DNS:www.bing.com,IP:<vps_ip>)
+    if [ "$has_ip" -eq 1 ] && ! hy2_cert_is_ca_signed "$cert_file"; then
+        return 1
+    fi
+    if [ "$has_dns" -eq 1 ]; then
+        return 0
+    fi
+    if [ "$has_ip" -eq 1 ]; then
+        return 1
+    fi
+
+    local cn=""
+    cn=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*//p' | sed -E 's#[,/].*$##' | tr -d ' \t\r\n' || true)
+    if [ -n "$cn" ] && ! _hy2_is_bare_ip "$cn" && [[ "$cn" == *.* ]]; then
+        return 0
+    fi
+    return 1
+}
+
 hy2_cert_is_trusted_domain() {
     local cert_file="$1" sni="${2:-}"
     [ -n "$sni" ] || return 1
@@ -1710,8 +1761,11 @@ hy2_enable() {
     fi
 
     local hy2_inbound_json
-    local hy2_listen_addr
+    local hy2_listen_addr hy2_reject_sni="false"
     hy2_listen_addr=$(xm_get_xray_listen_addr)
+    if _hy2_cert_has_dns_san "$HY2_CERT_FILE"; then
+        hy2_reject_sni="true"
+    fi
     hy2_inbound_json=$(jq -cn \
         --arg listen_addr "$hy2_listen_addr" \
         --argjson port "$hy2_port" \
@@ -1719,6 +1773,7 @@ hy2_enable() {
         --arg cert "$HY2_CERT_FILE" \
         --arg key "$HY2_KEY_FILE" \
         --arg ech_keys "$cur_ech_keys" \
+        --argjson reject_sni "$hy2_reject_sni" \
         --argjson fm "$finalmask_json" '
         {
             "tag": "hysteria2-in",
@@ -1736,6 +1791,8 @@ hy2_enable() {
                     "tlsSettings": (
                         {
                             "alpn": ["h3"],
+                            "minVersion": "1.3",
+                            "rejectUnknownSni": $reject_sni,
                             "certificates": [{"certificateFile": $cert, "keyFile": $key}]
                         } + (if ($ech_keys | length) > 0 then {"echServerKeys": $ech_keys} else {} end)
                     ),
@@ -1976,13 +2033,20 @@ hy2_set_cc() {
             ;;
     esac
 
-    local tmp_dir tmp_cfg err_out=""
+    local tmp_dir tmp_cfg err_out="" _cc_reject_sni="false"
+    if [ -n "${_HY2_META_CERT:-}" ] && _hy2_cert_has_dns_san "$_HY2_META_CERT"; then
+        _cc_reject_sni="true"
+    fi
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
-    jq --argjson qp "$qp_json" '
+    jq --argjson qp "$qp_json" --argjson reject_sni "$_cc_reject_sni" '
         .inbounds |= map(
             if .tag == "hysteria2-in" then
                 .streamSettings.finalmask = ((.streamSettings.finalmask // {}) + {quicParams: $qp})
+                | if (.streamSettings.tlsSettings? | type) == "object" then
+                    .streamSettings.tlsSettings.minVersion = "1.3"
+                    | .streamSettings.tlsSettings.rejectUnknownSni = $reject_sni
+                  else . end
             else . end
         )
     ' "$CONFIG" > "$tmp_cfg"

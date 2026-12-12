@@ -446,7 +446,14 @@ cat > "$TMP_CFG" << JSON
         },
         "xhttpSettings": {
           "mode": "auto",
-          "path": "${PATH_XC}"
+          "path": "${PATH_XC}",
+          "xPaddingBytes": "100-1000",
+          "scMaxEachPostBytes": 1000000,
+          "scMaxBufferedPosts": 30,
+          "scStreamUpServerSecs": "20-80",
+          "headers": {
+            "Server": "nginx"
+          }
         }
       },
       "sniffing": {

@@ -2016,29 +2016,75 @@ ensure_net_tools() {
 check_port_conflict() {
     local proto="$1"
     local port="$2"
-    local flag line hex_port
-    [ "$proto" = "udp" ] && flag="-ulnp" || flag="-tlnp"
+    [[ "$port" =~ ^[0-9]+$ ]] || return 1
+    local flag line="" hex_port proc_net
     if command -v ss >/dev/null 2>&1; then
-        line=$(ss "$flag" 2>/dev/null | grep -E ":${port}[[:space:]]" || true)
+        [ "$proto" = "udp" ] && flag="-unp" || flag="-tlnp"
+        line=$(LC_ALL=C ss "$flag" 2>/dev/null | awk -v tp="$port" '
+            $1 == "State" || $1 == "Netid" { next }
+            /"xray"|[0-9]+\/xray([^a-zA-Z0-9_-]|$)/ { next }
+            {
+                loc = ($1 ~ /^(tcp|udp)/) ? $5 : $4
+                n = split(loc, a, ":")
+                if (n >= 2 && a[n] == tp) {
+                    print $0
+                    exit
+                }
+            }
+        ' || true)
     elif command -v netstat >/dev/null 2>&1; then
-        line=$(netstat "$flag" 2>/dev/null | grep -E ":${port}[[:space:]]" || true)
-    else
+        [ "$proto" = "udp" ] && flag="-uanp" || flag="-tlnp"
+        line=$(LC_ALL=C netstat "$flag" 2>/dev/null | awk -v pr="$proto" -v tp="$port" '
+            tolower($1) ~ ("^" pr "6?$") && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+                if (pr == "tcp" && $6 != "LISTEN") next
+                if ($0 ~ /"xray"|[0-9]+\/xray([^a-zA-Z0-9_-]|$)/) next
+                n = split($4, a, ":")
+                if (n >= 2 && a[n] == tp) {
+                    print $0
+                    exit
+                }
+            }
+        ' || true)
+    fi
+
+    if [ -z "$line" ]; then
+        proc_net="${XM_PROC_NET_DIR:-${XM_PROC_ROOT:+${XM_PROC_ROOT%/}/net}}"
+        [ -n "$proc_net" ] || proc_net="/proc/net"
         hex_port=$(printf '%04X' "$port" 2>/dev/null || true)
         if [ -n "$hex_port" ]; then
+            local -a pfiles=()
+            local pf
             if [ "$proto" = "udp" ]; then
-                line=$(LC_ALL=C awk -v hp=":${hex_port}$" 'FNR > 1 && toupper($2) ~ hp {print "proc-udp:" $2; exit}' /proc/net/udp /proc/net/udp6 2>/dev/null || true)
+                for pf in "${proc_net}/udp" "${proc_net}/udp6"; do
+                    [ -r "$pf" ] && pfiles+=("$pf")
+                done
+                if [ "${#pfiles[@]}" -gt 0 ]; then
+                    line=$(LC_ALL=C awk -v hp=":${hex_port}$" 'FNR > 1 && toupper($2) ~ hp {print "proc-udp:" $2; exit}' "${pfiles[@]}" 2>/dev/null || true)
+                fi
             else
-                line=$(LC_ALL=C awk -v hp=":${hex_port}$" 'FNR > 1 && toupper($4) == "0A" && toupper($2) ~ hp {print "proc-tcp:" $2; exit}' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true)
+                for pf in "${proc_net}/tcp" "${proc_net}/tcp6"; do
+                    [ -r "$pf" ] && pfiles+=("$pf")
+                done
+                if [ "${#pfiles[@]}" -gt 0 ]; then
+                    line=$(LC_ALL=C awk -v hp=":${hex_port}$" 'FNR > 1 && toupper($4) == "0A" && toupper($2) ~ hp {print "proc-tcp:" $2; exit}' "${pfiles[@]}" 2>/dev/null || true)
+                fi
+            fi
+            if [ -n "$line" ] && [ "$proc_net" = "/proc/net" ] && is_xray_config_port_used_common "$port" && pgrep -x xray >/dev/null 2>&1; then
+                line=""
             fi
         fi
-        [ -z "$line" ] && return 1
     fi
+
     [ -z "$line" ] && return 1
-    if printf '%s\n' "$line" | grep -qE '"xray"|[0-9]+/xray'; then
+    if printf '%s\n' "$line" | grep -qE '"xray"|[0-9]+/xray([^a-zA-Z0-9_-]|$)'; then
         return 1
     fi
     echo "$line"
     return 0
+}
+
+check_udp_port_conflict() {
+    check_port_conflict udp "$1"
 }
 
 is_xray_config_port_used_common() {
@@ -2065,6 +2111,18 @@ pick_free_loopback_tcp_port_common() {
     return 1
 }
 
+pick_free_udp_port_common() {
+    local exclude_list=" ${1:-} " p
+    for p in 8443 8444 2053 2083 2087 2096 $(seq 8445 8545); do
+        case "$exclude_list" in *" ${p} "*) continue ;; esac
+        is_xray_config_port_used_common "$p" && continue
+        check_port_conflict udp "$p" >/dev/null 2>&1 && continue
+        echo "$p"
+        return 0
+    done
+    return 1
+}
+
 resolve_free_port() {
     local proto="$1"
     local port="$2"
@@ -2076,6 +2134,10 @@ resolve_free_port() {
         if [ ! -t 0 ] && ! ( : </dev/tty ) 2>/dev/null; then
             if [ "$proto" = "tcp" ] && input=$(pick_free_loopback_tcp_port_common 18080 "$port"); then
                 log_warn "⚠️ 当前为非交互终端环境，已自动改用空闲端口: ${input}"
+                RESOLVED_PORT="$input"
+                return 0
+            elif [ "$proto" = "udp" ] && input=$(pick_free_udp_port_common "$port ${PORT_H3:-} ${HY2_PORT:-}"); then
+                log_warn "⚠️ 当前为非交互终端环境，已自动改用空闲 UDP 端口: ${input}"
                 RESOLVED_PORT="$input"
                 return 0
             fi
@@ -3366,7 +3428,71 @@ apply_migrated_routing() {
     fi
 }
 
-# 重跑安装脚本生成新配置时，可选迁移旧配置中的高级自定义项（Hysteria2 节点、ECH 密钥、自定义分流规则），
+# 判断主机/SNI 字符串是否为裸 IPv4 或 IPv6 字面量
+is_bare_ip_literal() {
+    local h="${1:-}"
+    h="${h#[}"
+    h="${h%]}"
+    [ -n "$h" ] || return 1
+    if [[ "$h" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        return 0
+    fi
+    if [[ "$h" == *:* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# 检测 X.509 证书是否包含至少一个非 IP 的 DNS: SAN（或无 SAN 扩展时具有非 IP 域名 CN）。
+# 域名证书返回 0（可安全开启 rejectUnknownSni: true），裸 IP 证书返回 1（需设 rejectUnknownSni: false）。
+cert_has_dns_san() {
+    local cert_file="${1:-}"
+    [ -n "$cert_file" ] && [ -f "$cert_file" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+
+    local san_ext="" dns_tokens="" token="" dval="" has_ip=0 has_dns=0
+    san_ext=$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null | tr '\r\n' ' ' || true)
+    if ! printf '%s\n' "$san_ext" | grep -qiE 'Subject Alternative Name|DNS:|IP Address:|IP:'; then
+        san_ext=$(openssl x509 -in "$cert_file" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; print}' | tr '\r\n' ' ' || true)
+    fi
+    if printf '%s\n' "$san_ext" | grep -qiE 'Subject Alternative Name|DNS:|IP Address:|IP:'; then
+        if printf '%s\n' "$san_ext" | grep -qiE 'IP Address:|(^|[[:space:],])IP:'; then
+            has_ip=1
+        fi
+        dns_tokens=$(printf '%s\n' "$san_ext" | grep -oE 'DNS:[^,[:space:]]+' || true)
+        while IFS= read -r token; do
+            [ -n "$token" ] || continue
+            dval="${token#DNS:}"
+            dval="${dval//[[:space:],]/}"
+            if [ -n "$dval" ] && ! is_bare_ip_literal "$dval"; then
+                has_dns=1
+                break
+            fi
+        done <<< "$dns_tokens"
+
+        if [ "$has_ip" -eq 1 ]; then
+            local _iss="" _sub=""
+            _iss=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//' | tr -d ' \t\r\n' || true)
+            _sub=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//' | tr -d ' \t\r\n' || true)
+            if [ -z "$_iss" ] || [ "$_iss" = "$_sub" ]; then
+                return 1
+            fi
+        fi
+        [ "$has_dns" -eq 1 ] && return 0
+        return 1
+    fi
+
+    local subj="" cn=""
+    subj=$(openssl x509 -in "$cert_file" -noout -subject -nameopt RFC2253 2>/dev/null || openssl x509 -in "$cert_file" -noout -subject 2>/dev/null || true)
+    cn=$(printf '%s\n' "$subj" | sed 's/^subject=[[:space:]]*//' | sed -nE 's/.*(^|[,/[:space:]])CN[[:space:]]*=[[:space:]]*([^,/\r\n]+).*/\2/p' | head -n1 | tr -d ' \t\r\n"'\''' || true)
+    if [ -n "$cn" ] && ! is_bare_ip_literal "$cn"; then
+        return 0
+    fi
+    return 1
+}
+
+# 重跑安装脚本生成新配置时，迁移旧配置中的高级自定义项（Hysteria2 节点、ECH 密钥、自定义分流/XHTTP 参数），
+# 并同步升级/保留 TFO sockopt、域名感知 rejectUnknownSni、TLS minVersion 与抗 DPI xhttpSettings，
 # 校验失败时自动回退全新基础配置，确保重装既不丢高级设置也绝不破坏可用性。
 merge_preserved_xray_state() {
     local old_cfg="$1"
@@ -3379,14 +3505,49 @@ merge_preserved_xray_state() {
     [ -f "$old_cfg" ] && [ -f "$new_cfg" ] && command -v jq >/dev/null 2>&1 || return 0
     jq -e . "$old_cfg" >/dev/null 2>&1 || return 0
 
-    local has_hy2=0 has_ech=0 has_custom_route=0 has_custom_log=0 def_hy2_ech=""
+    local eff_cert="$new_cert" cert_checked="false" has_dns_san="true"
+    if [ -z "$eff_cert" ] || [ ! -f "$eff_cert" ]; then
+        eff_cert=$(jq -r '(.inbounds // [])[] | select((.streamSettings.security // "") == "tls" and .tag != "hysteria2-in") | .streamSettings.tlsSettings.certificates[0].certificateFile // empty' "$new_cfg" 2>/dev/null | head -n1 || true)
+    fi
+    if [ -z "$eff_cert" ] || [ ! -f "$eff_cert" ]; then
+        eff_cert=$(jq -r '(.inbounds // [])[] | select((.streamSettings.security // "") == "tls" and .tag != "hysteria2-in") | .streamSettings.tlsSettings.certificates[0].certificateFile // empty' "$old_cfg" 2>/dev/null | head -n1 || true)
+    fi
+    if [ -n "$eff_cert" ] && [ -f "$eff_cert" ] && command -v openssl >/dev/null 2>&1; then
+        cert_checked="true"
+        if cert_has_dns_san "$eff_cert"; then
+            has_dns_san="true"
+        else
+            has_dns_san="false"
+        fi
+    fi
+
+    local has_hy2=0 has_ech=0 has_custom_route=0 has_custom_log=0 has_custom_xhttp=0 needs_schema_upgrade=0
+    local def_hy2_ech="" hy2_cert_checked="false" hy2_has_dns_san="$has_dns_san"
     if [ "$mode" = "native" ] && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$old_cfg" >/dev/null 2>&1; then
         has_hy2=1
-        if ! is_ech_explicitly_disabled hy2 && ! jq -e '(.inbounds // [])[] | select(.tag == "hysteria2-in") | ((.streamSettings.tlsSettings.echServerKeys // "") != "")' "$old_cfg" >/dev/null 2>&1; then
+        local old_hy2_cert="" eff_hy2_cert=""
+        old_hy2_cert=$(jq -r '(.inbounds // [])[] | select(.tag == "hysteria2-in") | .streamSettings.tlsSettings.certificates[0].certificateFile // empty' "$old_cfg" 2>/dev/null | head -n1 || true)
+        if [ -n "$new_cert" ] && [ -n "$new_key" ] && [ "$old_hy2_cert" != "/etc/xray/cert/hy2_self.crt" ]; then
+            eff_hy2_cert="$new_cert"
+        else
+            eff_hy2_cert="$old_hy2_cert"
+        fi
+        if [ -n "$eff_hy2_cert" ] && [ -f "$eff_hy2_cert" ] && command -v openssl >/dev/null 2>&1; then
+            hy2_cert_checked="true"
+            if cert_has_dns_san "$eff_hy2_cert"; then
+                hy2_has_dns_san="true"
+            else
+                hy2_has_dns_san="false"
+            fi
+        elif [ "$cert_checked" = "true" ] && [ "$old_hy2_cert" != "/etc/xray/cert/hy2_self.crt" ]; then
+            hy2_cert_checked="true"
+            hy2_has_dns_san="$has_dns_san"
+        fi
+        if [ "$hy2_has_dns_san" = "true" ] && ! is_ech_explicitly_disabled hy2 && ! jq -e '(.inbounds // [])[] | select(.tag == "hysteria2-in") | ((.streamSettings.tlsSettings.echServerKeys // "") != "")' "$old_cfg" >/dev/null 2>&1; then
             def_hy2_ech=$(generate_ech_server_keys || true)
         fi
     fi
-    if jq -s -e '
+    if [ "$has_dns_san" = "true" ] && jq -s -e '
         .[0] as $old | .[1] as $new
         | [($old.inbounds // [])[]
             | select(.tag != "hysteria2-in")
@@ -3401,6 +3562,40 @@ merge_preserved_xray_state() {
     fi
     if jq -e '((.log.loglevel // "error") != "error")' "$old_cfg" >/dev/null 2>&1; then
         has_custom_log=1
+    fi
+    if jq -e '
+        [(.inbounds // [])[]
+          | select((.streamSettings.network // "") == "xhttp")
+          | .streamSettings.xhttpSettings // {}
+          | select(((.host // "") != "") or (((.mode // "auto") != "auto") and ((.mode // "") != "")))
+        ] | length > 0
+    ' "$old_cfg" >/dev/null 2>&1; then
+        has_custom_xhttp=1
+    fi
+    if jq -e --argjson cert_checked "$cert_checked" --argjson has_dns_san "$has_dns_san" '
+        (
+          [(.inbounds // [])[]
+            | (
+                (((.streamSettings.network // "") == "xhttp") and (
+                  ((.streamSettings.xhttpSettings.xPaddingBytes // "") == "")
+                  or ((.streamSettings.xhttpSettings.scMaxEachPostBytes // 0) == 0)
+                  or ((.streamSettings.xhttpSettings.headers.Server // "") == "")
+                  or ((.tag != "xhttp-h3-in" and ((.streamSettings.tlsSettings.alpn // []) != ["h3"])) and ((.streamSettings.sockopt.tcpFastOpen // false) != true))
+                ))
+                or (((.streamSettings.security // "") == "tls") and (
+                  ((.streamSettings.tlsSettings.minVersion // "") == "")
+                  or ((.streamSettings.tlsSettings | has("rejectUnknownSni")) | not)
+                  or ($cert_checked and ((.streamSettings.tlsSettings.rejectUnknownSni // null) != $has_dns_san))
+                ))
+              )
+            | select(. == true)
+          ] | length > 0
+        )
+        or (
+          [(.outbounds // [])[] | select(.tag == "direct" and .protocol == "freedom") | ((.streamSettings.sockopt.tcpFastOpen // false) != true)] | any
+        )
+    ' "$new_cfg" >/dev/null 2>&1; then
+        needs_schema_upgrade=1
     fi
     if jq -e '
         ((([(.outbounds // [])[].tag] | index("warp-ipv6-out")) != null) or (([(.outbounds // [])[].tag] | index("warp-out")) != null)) as $has_warp
@@ -3426,19 +3621,23 @@ merge_preserved_xray_state() {
         has_custom_route=1
     fi
 
-    [ "$has_hy2" -eq 0 ] && [ "$has_ech" -eq 0 ] && [ "$has_custom_route" -eq 0 ] && [ "$has_custom_log" -eq 0 ] && return 0
+    [ "$has_hy2" -eq 0 ] && [ "$has_ech" -eq 0 ] && [ "$has_custom_route" -eq 0 ] && [ "$has_custom_log" -eq 0 ] && [ "$has_custom_xhttp" -eq 0 ] && [ "$needs_schema_upgrade" -eq 0 ] && return 0
 
-    local items_desc=() ans="y"
+    local items_desc=() ans="y" migrate_user_state="true"
     [ "$has_hy2" -eq 1 ] && items_desc+=("Hysteria2 节点")
     [ "$has_ech" -eq 1 ] && items_desc+=("TLS ECH 服务端密钥")
     [ "$has_custom_route" -eq 1 ] && items_desc+=("自定义分流规则")
     [ "$has_custom_log" -eq 1 ] && items_desc+=("自定义日志级别")
-    log_info "ℹ️ 检测到现有配置中包含已开启的高级设置: ${items_desc[*]}"
-    if [ "${REINSTALL_MODE:-0}" != "1" ]; then
-        read_tty -p "是否自动迁移并保留上述现有高级配置？[Y/n]: " ans || ans="y"
-        if [[ "$ans" == "n" || "$ans" == "N" ]]; then
-            log_warn "ℹ️ 已按选择使用全新默认分流与节点配置。"
-            return 0
+    [ "$has_custom_xhttp" -eq 1 ] && items_desc+=("自定义 XHTTP 参数")
+    if [ "${#items_desc[@]}" -gt 0 ]; then
+        log_info "ℹ️ 检测到现有配置中包含已开启的高级设置: ${items_desc[*]}"
+        if [ "${REINSTALL_MODE:-0}" != "1" ]; then
+            read_tty -p "是否自动迁移并保留上述现有高级配置？[Y/n]: " ans || ans="y"
+            if [[ "$ans" == "n" || "$ans" == "N" ]]; then
+                log_warn "ℹ️ 已按选择使用全新默认分流与节点配置。"
+                [ "$needs_schema_upgrade" -eq 1 ] || return 0
+                migrate_user_state="false"
+            fi
         fi
     fi
 
@@ -3448,31 +3647,83 @@ merge_preserved_xray_state() {
         --argjson h3p "${h3_port:-0}" \
         --arg ncert "$new_cert" \
         --arg nkey "$new_key" \
-        --arg def_hy2_ech "$def_hy2_ech" '
+        --arg def_hy2_ech "$def_hy2_ech" \
+        --argjson cert_checked "$cert_checked" \
+        --argjson has_dns_san "$has_dns_san" \
+        --argjson hy2_cert_checked "$hy2_cert_checked" \
+        --argjson hy2_has_dns_san "$hy2_has_dns_san" \
+        --argjson migrate_user "$migrate_user_state" '
         .[0] as $old | .[1] as $new
         | ([($new.outbounds // [])[].tag]) as $valid_outs
+        | (if $h3p > 0 then $h3p else ([($new.inbounds // [])[] | select(.tag == "xhttp-h3-in") | .port // 0][0] // 0) end) as $eff_h3p
         | $new
-        | ($old.log.loglevel // "error") as $old_lvl
-        | .log.loglevel = $old_lvl
-        | (if ($old_lvl == "error" or $old_lvl == "none") then .log.access = "none" else del(.log.access) end)
+        | if $migrate_user then
+            ($old.log.loglevel // "error") as $old_lvl
+            | .log.loglevel = $old_lvl
+            | (if ($old_lvl == "error" or $old_lvl == "none") then .log.access = "none" else del(.log.access) end)
+          else . end
         | .inbounds |= map(
             . as $inb
-            | ([($old.inbounds // [])[] | select(.tag == $inb.tag) | .streamSettings.tlsSettings.echServerKeys // empty][0] // "") as $ek
-            | if ($ek != "") and ((.streamSettings.security // "") == "tls") then
-                .streamSettings.tlsSettings.echServerKeys = $ek
-              else . end
+            | ([($old.inbounds // [])[] | select(.tag == $inb.tag)][0] // {}) as $old_inb
+            | ($old_inb.streamSettings.tlsSettings.echServerKeys // "") as $ek
+            | ($old_inb.streamSettings.xhttpSettings // {}) as $old_xh
+            | (($inb.tag == "xhttp-h3-in") or ($inb.tag == "hysteria2-in") or ((.streamSettings.tlsSettings.alpn // []) == ["h3"])) as $is_quic
+            | (if ((.streamSettings.security // "") == "tls") then
+                (if $migrate_user and ($ek != "") and (($cert_checked | not) or $has_dns_san) then
+                   .streamSettings.tlsSettings.echServerKeys = $ek
+                 elif $cert_checked and ($has_dns_san | not) then
+                   .streamSettings.tlsSettings |= del(.echServerKeys)
+                 else . end)
+                | .streamSettings.tlsSettings.minVersion = (if $is_quic then "1.3" else (.streamSettings.tlsSettings.minVersion // "1.2") end)
+                | .streamSettings.tlsSettings.rejectUnknownSni = (if $cert_checked then $has_dns_san else (.streamSettings.tlsSettings.rejectUnknownSni // true) end)
+              else . end)
+            | (if ((.streamSettings.network // "") == "xhttp") then
+                .streamSettings.xhttpSettings = (
+                  {
+                    "mode": "auto",
+                    "xPaddingBytes": "100-1000",
+                    "scMaxEachPostBytes": 1000000,
+                    "scMaxBufferedPosts": 30,
+                    "scStreamUpServerSecs": "20-80"
+                  }
+                  + (.streamSettings.xhttpSettings // {})
+                  + (if $migrate_user and (($old_xh.host // "") != "") and ((.streamSettings.xhttpSettings.host // "") == "") then {"host": $old_xh.host} else {} end)
+                  + (if $migrate_user and (($old_xh.mode // "") != "") and ($old_xh.mode != "auto") then {"mode": $old_xh.mode} else {} end)
+                  | .headers = (
+                      {"Server": "nginx"}
+                      + (.headers // {})
+                      + (if ($inb.tag == "xhttp-cdn-443-in" and $eff_h3p > 0) then {"Alt-Svc": ("h3=\":" + ($eff_h3p | tostring) + "\"; ma=86400")} else {} end)
+                    )
+                )
+                | (if ($is_quic | not) then
+                    .streamSettings.sockopt = (
+                      {"tcpFastOpen": true, "tcpKeepAliveIdle": 60, "tcpNoDelay": true}
+                      + (if ($inb.tag == "xhttp-cdn-443-in" or $inb.tag == "xhttp-tunnel-in") then {"trustedXForwardedFor": ["CF-Connecting-IP"]} else {} end)
+                      + (.streamSettings.sockopt // {})
+                    )
+                  else . end)
+              else . end)
           )
-        | if $mode == "native" then
+        | .outbounds |= map(
+            if (.tag == "direct" and .protocol == "freedom") then
+              .streamSettings = ((.streamSettings // {}) | .sockopt = ({"tcpFastOpen": true, "tcpKeepAliveIdle": 60, "tcpNoDelay": true} + (.sockopt // {})))
+            else . end
+          )
+        | if $migrate_user and ($mode == "native") then
             ([($old.inbounds // [])[] | select(.tag == "hysteria2-in")][0] // null) as $hy2
-            | if ($hy2 != null) and (($hy2.port // 0) != $h3p) then
+            | if ($hy2 != null) and (($hy2.port // 0) != $eff_h3p) then
                 ($hy2
                   | (if ($ncert != "" and $nkey != "" and ((.streamSettings.tlsSettings.certificates[0].certificateFile // "") != "/etc/xray/cert/hy2_self.crt")) then
                       .streamSettings.tlsSettings.certificates[0].certificateFile = $ncert
                       | .streamSettings.tlsSettings.certificates[0].keyFile = $nkey
                     else . end)
-                  | (if ((.streamSettings.tlsSettings.echServerKeys // "") == "") and ($def_hy2_ech != "") then
+                  | (if $hy2_cert_checked and ($hy2_has_dns_san | not) then
+                      .streamSettings.tlsSettings |= del(.echServerKeys)
+                    elif ((.streamSettings.tlsSettings.echServerKeys // "") == "") and ($def_hy2_ech != "") and ((($hy2_cert_checked | not) or $hy2_has_dns_san)) then
                       .streamSettings.tlsSettings.echServerKeys = $def_hy2_ech
                     else . end)
+                  | .streamSettings.tlsSettings.minVersion = "1.3"
+                  | .streamSettings.tlsSettings.rejectUnknownSni = (if $hy2_cert_checked then $hy2_has_dns_san else (.streamSettings.tlsSettings.rejectUnknownSni // true) end)
                   | (if ((.streamSettings.finalmask.quicParams // null) == null) or ((.streamSettings.finalmask.quicParams | length) == 0) then
                       .streamSettings.finalmask = ((.streamSettings.finalmask // {}) + {"quicParams": {"congestion": "bbr", "bbrProfile": "standard"}})
                     else . end)
@@ -3480,7 +3731,7 @@ merge_preserved_xray_state() {
                 | .inbounds = ((.inbounds | map(select(.tag != "hysteria2-in"))) + [$hy2_fixed])
               else . end
           else . end
-        | if ($old.routing? != null) then
+        | if $migrate_user and ($old.routing? != null) then
             .routing.domainStrategy = ($old.routing.domainStrategy // "AsIs")
             | (if ($old.routing.balancers? != null) then .routing.balancers = $old.routing.balancers else . end)
             | .routing.rules = (
@@ -3502,10 +3753,10 @@ merge_preserved_xray_state() {
     ' "$old_cfg" "$new_cfg" > "$merged_tmp" 2>/dev/null && \
        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$merged_tmp" >/dev/null 2>&1; then
         mv -f "$merged_tmp" "$new_cfg"
-        log_ok "✅ 已自动迁移并保留: ${items_desc[*]}"
+        [ "${#items_desc[@]}" -gt 0 ] && [ "$migrate_user_state" = "true" ] && log_ok "✅ 已自动迁移并保留: ${items_desc[*]}"
     else
         rm -f "$merged_tmp"
-        log_warn "⚠️ 旧高级配置与当前新参数不兼容，已自动回退使用标准基础配置（原连接不受影响）。"
+        [ "${#items_desc[@]}" -gt 0 ] && log_warn "⚠️ 旧高级配置与当前新参数不兼容，已自动回退使用标准基础配置（原连接不受影响）。"
     fi
 }
 

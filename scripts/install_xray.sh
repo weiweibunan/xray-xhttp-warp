@@ -109,8 +109,45 @@ if [ "$USE_BUILTIN_WARP_WG" -eq 1 ]; then
 elif ! command -v warp-cli >/dev/null 2>&1 || ! systemctl is-active --quiet warp-svc 2>/dev/null; then
     log_warn "⚠️ 未检测到运行中的 WARP SOCKS5 服务 (127.0.0.1:${SOCKS_PORT})，OpenAI/Gemini 分流需先运行 install.sh warp 安装并启动 WARP（或执行 xm warp mode wg 切换内置 WireGuard）。"
 fi
+_ix_has_udp_conflict() {
+    local p="$1"
+    if declare -F check_udp_port_conflict >/dev/null 2>&1; then
+        check_udp_port_conflict "$p" >/dev/null 2>&1
+        return $?
+    fi
+    check_port_conflict udp "$p" >/dev/null 2>&1
+}
+
+_ix_cert_has_dns_san() {
+    local cf="${1:-}"
+    if declare -F cert_has_dns_san >/dev/null 2>&1; then
+        cert_has_dns_san "$cf"
+        return $?
+    fi
+    [ -n "$cf" ] && [ -f "$cf" ] && command -v openssl >/dev/null 2>&1 || return 1
+    local san_raw cn
+    san_raw=$(openssl x509 -in "$cf" -noout -ext subjectAltName 2>/dev/null || true)
+    if ! printf '%s\n' "$san_raw" | grep -qE 'DNS:|IP Address:'; then
+        san_raw=$(openssl x509 -in "$cf" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; print}' || true)
+    fi
+    if printf '%s\n' "$san_raw" | grep -q 'DNS:'; then
+        return 0
+    fi
+    if printf '%s\n' "$san_raw" | grep -q 'IP Address:'; then
+        return 1
+    fi
+    cn=$(openssl x509 -in "$cf" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*//p' | sed -E 's#[,/].*$##' | tr -d ' \r\n' || true)
+    if [ -n "$cn" ] && [[ ! "$cn" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && [[ "$cn" != *:* ]]; then
+        return 0
+    fi
+    return 1
+}
+
 PORT_H3=""
 PORT_XC=""
+SAVED_PORT_H3="${SAVED_PORT_H3:-}"
+SAVED_PORT_XC="${SAVED_PORT_XC:-}"
+SAVED_HY2_PORT="${SAVED_HY2_PORT:-}"
 SAVED_PATH_H3=""
 SAVED_PATH_XC=""
 SAVED_PATH_XT=""
@@ -118,8 +155,9 @@ SAVED_ECH_H3=""
 SAVED_ECH_XC=""
 HAS_SAVED_XT="0"
 if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-    PORT_H3=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-h3-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
-    PORT_XC=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    [ -z "$SAVED_PORT_H3" ] && SAVED_PORT_H3=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-h3-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    [ -z "$SAVED_PORT_XC" ] && SAVED_PORT_XC=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    [ -z "$SAVED_HY2_PORT" ] && SAVED_HY2_PORT=$(jq -r '(.inbounds // [])[] | select(.tag=="hysteria2-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
     SAVED_PATH_H3=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-h3-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
     SAVED_PATH_XC=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
     SAVED_PATH_XT=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-tunnel-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
@@ -127,14 +165,32 @@ if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
     SAVED_ECH_XC=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .streamSettings.tlsSettings.echServerKeys // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
     [ -n "$SAVED_PATH_XT" ] && HAS_SAVED_XT="1"
 fi
-[ -z "$PORT_H3" ] && PORT_H3=8443
-[ -z "$PORT_XC" ] && PORT_XC=443
-[ -n "${MIGRATE_PORT_H3:-}" ] && PORT_H3="$MIGRATE_PORT_H3"
-[ -n "${MIGRATE_PORT_XC:-}" ] && PORT_XC="$MIGRATE_PORT_XC"
 
+PORT_XC="${OPT_PORT_XC:-${MIGRATE_PORT_XC:-${SAVED_PORT_XC:-443}}}"
 resolve_free_port tcp "$PORT_XC" "TCP" "如 2053/2083/2096" || exit 1
 PORT_XC="$RESOLVED_PORT"
-resolve_free_port udp "$PORT_H3" "H3/UDP" "如 2087/8444" || exit 1
+
+_REQ_HY2_PORT="${OPT_HY2_PORT:-${MIGRATE_HY2_PORT:-${SAVED_HY2_PORT:-}}}"
+if [ -n "${OPT_PORT_H3:-}" ]; then
+    PORT_H3="$OPT_PORT_H3"
+elif [ -n "${MIGRATE_PORT_H3:-}" ]; then
+    PORT_H3="$MIGRATE_PORT_H3"
+elif [ -n "${SAVED_PORT_H3:-}" ]; then
+    PORT_H3="$SAVED_PORT_H3"
+elif [ "$PORT_XC" = "443" ] && [ "$_REQ_HY2_PORT" != "443" ] && ! _ix_has_udp_conflict 443; then
+    PORT_H3=443
+else
+    PORT_H3=8443
+    if _ix_has_udp_conflict "$PORT_H3"; then
+        for _cand_h3 in 8444 2087 2096 2083 2053; do
+            if [ "$_cand_h3" != "$_REQ_HY2_PORT" ] && ! _ix_has_udp_conflict "$_cand_h3"; then
+                PORT_H3="$_cand_h3"
+                break
+            fi
+        done
+    fi
+fi
+resolve_free_port udp "$PORT_H3" "H3/UDP" "如 443/2087/8443" || exit 1
 PORT_H3="$RESOLVED_PORT"
 
 HY2_PORT=""
@@ -161,6 +217,11 @@ fi
 if ! openssl x509 -in "$CERT" -noout >/dev/null 2>&1; then
     log_err "❌ 证书文件格式无效: $CERT"
     exit 1
+fi
+
+TLS_REJECT_UNKNOWN_SNI="false"
+if _ix_cert_has_dns_san "$CERT"; then
+    TLS_REJECT_UNKNOWN_SNI="true"
 fi
 
 # 可选：标准原生 VPS 同时启用 Cloudflare Tunnel 隧道入栈节点
@@ -577,7 +638,14 @@ if [ "$OPT_CF_TUNNEL" = "true" ]; then
         },
         \"xhttpSettings\": {
           \"mode\": \"auto\",
-          \"path\": \"${PATH_XT}\"
+          \"path\": \"${PATH_XT}\",
+          \"xPaddingBytes\": \"100-1000\",
+          \"scMaxEachPostBytes\": 1000000,
+          \"scMaxBufferedPosts\": 30,
+          \"scStreamUpServerSecs\": \"20-80\",
+          \"headers\": {
+            \"Server\": \"nginx\"
+          }
         }
       },
       \"sniffing\": {
@@ -755,9 +823,18 @@ cat > "$TMP_CFG" << JSON
         "security": "tls",
         "xhttpSettings": {
           "mode": "auto",
-          "path": "${PATH_H3}"
+          "path": "${PATH_H3}",
+          "xPaddingBytes": "100-1000",
+          "scMaxEachPostBytes": 1000000,
+          "scMaxBufferedPosts": 30,
+          "scStreamUpServerSecs": "20-80",
+          "headers": {
+            "Server": "nginx"
+          }
         },
         "tlsSettings": {
+          "minVersion": "1.3",
+          "rejectUnknownSni": ${TLS_REJECT_UNKNOWN_SNI},
           "alpn": [
             "h3"
           ],
@@ -802,9 +879,19 @@ cat > "$TMP_CFG" << JSON
         },
         "xhttpSettings": {
           "mode": "auto",
-          "path": "${PATH_XC}"
+          "path": "${PATH_XC}",
+          "xPaddingBytes": "100-1000",
+          "scMaxEachPostBytes": 1000000,
+          "scMaxBufferedPosts": 30,
+          "scStreamUpServerSecs": "20-80",
+          "headers": {
+            "Server": "nginx",
+            "Alt-Svc": "h3=\":${PORT_H3}\"; ma=86400"
+          }
         },
         "tlsSettings": {
+          "minVersion": "1.2",
+          "rejectUnknownSni": ${TLS_REJECT_UNKNOWN_SNI},
           "alpn": [
             "h2",
             "http/1.1"
@@ -906,6 +993,7 @@ if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
         --arg cert "$CERT" \
         --arg key "$KEY" \
         --arg ech_keys "$HY2_ECH_KEYS" \
+        --argjson reject_sni "$TLS_REJECT_UNKNOWN_SNI" \
         --argjson fm "$HY2_FM_JSON" '
         .inbounds = ((.inbounds // []) | map(select(.tag != "hysteria2-in")) + [{
             "tag": "hysteria2-in",
@@ -922,6 +1010,8 @@ if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
                     "security": "tls",
                     "tlsSettings": (
                         {
+                            "minVersion": "1.3",
+                            "rejectUnknownSni": $reject_sni,
                             "alpn": ["h3"],
                             "certificates": [{"certificateFile": $cert, "keyFile": $key}]
                         } + (if ($ech_keys | length) > 0 then {"echServerKeys": $ech_keys} else {} end)

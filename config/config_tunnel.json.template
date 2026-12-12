@@ -39,7 +39,14 @@
         },
         "xhttpSettings": {
           "mode": "auto",
-          "path": "/YOUR_UUID_HERE-xc"
+          "path": "/YOUR_UUID_HERE-xc",
+          "xPaddingBytes": "100-1000",
+          "scMaxEachPostBytes": 1000000,
+          "scMaxBufferedPosts": 30,
+          "scStreamUpServerSecs": "20-80",
+          "headers": {
+            "Server": "nginx"
+          }
         }
       },
       "sniffing": {

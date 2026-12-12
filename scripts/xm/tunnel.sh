@@ -1646,7 +1646,20 @@ _cf_sync_xhttp_tunnel_inbound() {
                         "tcpNoDelay": true,
                         "trustedXForwardedFor": ["CF-Connecting-IP"]
                     }) |
-                    .streamSettings.xhttpSettings = ((.streamSettings.xhttpSettings // {"mode": "auto"}) + {"path": $path})
+                    .streamSettings.xhttpSettings = (
+                        {
+                            "mode": "auto",
+                            "xPaddingBytes": "100-1000",
+                            "scMaxEachPostBytes": 1000000,
+                            "scMaxBufferedPosts": 30,
+                            "scStreamUpServerSecs": "20-80"
+                        }
+                        + (.streamSettings.xhttpSettings // {})
+                        + {
+                            "path": $path,
+                            "headers": ({"Server": "nginx"} + ((.streamSettings.xhttpSettings.headers? // null) | if type == "object" then . else {} end))
+                        }
+                    )
                 else . end)
             else
                 . + [{
@@ -1667,7 +1680,17 @@ _cf_sync_xhttp_tunnel_inbound() {
                             "tcpNoDelay": true,
                             "trustedXForwardedFor": ["CF-Connecting-IP"]
                         },
-                        "xhttpSettings": {"mode": "auto", "path": $path}
+                        "xhttpSettings": {
+                            "mode": "auto",
+                            "path": $path,
+                            "xPaddingBytes": "100-1000",
+                            "scMaxEachPostBytes": 1000000,
+                            "scMaxBufferedPosts": 30,
+                            "scStreamUpServerSecs": "20-80",
+                            "headers": {
+                                "Server": "nginx"
+                            }
+                        }
                     },
                     "sniffing": {
                         "enabled": true,
