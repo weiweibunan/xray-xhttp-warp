@@ -2,7 +2,7 @@
 # ==============================================================================
 # 官方 acme.sh 证书申请与续期管理脚本
 # 支持模式：
-#   1. HTTP-01 独立 80 端口申请域名证书 (Let's Encrypt EC-256)
+#   1. HTTP-01 独立 80 端口申请域名证书 (Let's Encrypt EC-384)
 #   2. DNS API 申请域名/泛域名证书 (Cloudflare / 腾讯云 DNSPod / 阿里云)
 #   3. HTTP-01 独立 80 端口申请 IP 短期证书 (Let's Encrypt shortlived)
 # 默认输出路径：/etc/xray/cert/cert.crt 与 /etc/xray/cert/private.key
@@ -19,7 +19,7 @@ elif [ -f "${SCRIPT_DIR}/scripts/common.sh" ]; then
     . "${SCRIPT_DIR}/scripts/common.sh"
 else
     _COMMON_TMP=$(mktemp /tmp/xray-common.XXXXXX.sh)
-    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/scripts/common.sh" -o "$_COMMON_TMP"; then
+    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/scripts/common.sh?_ts=$(date +%s)" -o "$_COMMON_TMP"; then
         rm -f "$_COMMON_TMP"
         echo "❌ 下载公共函数库 scripts/common.sh 失败！"
         exit 1
@@ -269,10 +269,10 @@ issue_standalone_domain() {
     [ "$listen_v6" = "true" ] && extra_flags="--listen-v6"
 
     local issue_rc=0
-    run_acme_issue "$domain" -d "$domain" --standalone -k ec-256 --server letsencrypt $extra_flags || issue_rc=$?
+    run_acme_issue "$domain" -d "$domain" --standalone -k ec-384 --server letsencrypt $extra_flags || issue_rc=$?
     restore_stopped_web_svcs
     if [ "$issue_rc" -ne 0 ]; then
-        log_err "❌ 域名证书签发失败！请检查：1) 80 端口公网入站防火墙是否放行；2) 域名解析是否关闭 CDN 小黄云并指向本机。"
+        log_err "❌ 域名证书签发失败（详见上方 acme.sh 输出）！请检查：1) 80 端口公网入站防火墙是否放行；2) 域名解析是否关闭 CDN 小黄云并指向本机；3) 是否触发 Let's Encrypt 速率限制。"
         return 1
     fi
 }
@@ -353,7 +353,7 @@ issue_dns_api() {
 
     local main_d="$domain"
     [[ "$domain" == \*.* ]] && main_d="${domain#\*.}"
-    if ! run_acme_issue "$main_d" --dns "$dns_type" "${domain_args[@]}" -k ec-256 --server letsencrypt; then
+    if ! run_acme_issue "$main_d" --dns "$dns_type" "${domain_args[@]}" -k ec-384 --server letsencrypt; then
         log_err "❌ DNS API 证书签发失败！请核对 API 密钥权限与域名归属。"
         return 1
     fi
@@ -394,7 +394,7 @@ issue_standalone_ip() {
     [[ "$target_ip" == *:* ]] && extra_flags="--listen-v6"
 
     local issue_rc=0
-    run_acme_issue "$target_ip" -d "$target_ip" --standalone -k ec-256 --server letsencrypt --cert-profile shortlived $extra_flags || issue_rc=$?
+    run_acme_issue "$target_ip" -d "$target_ip" --standalone -k ec-384 --server letsencrypt --cert-profile shortlived $extra_flags || issue_rc=$?
     restore_stopped_web_svcs
     if [ "$issue_rc" -ne 0 ]; then
         log_err "❌ IP 证书签发失败，请确认 80 端口公网可达且未触发速率限制。"

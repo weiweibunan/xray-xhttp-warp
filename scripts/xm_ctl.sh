@@ -6768,10 +6768,10 @@ manage_cert() {
             fi
             ;;
         issue|standalone|dns|ip)
-            local tmp_dir
+            local tmp_dir _cb="?_ts=$(date +%s)"
             tmp_dir=$(mktemp -d)
-            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/common.sh" -o "${tmp_dir}/common.sh" || \
-               ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/install_cert.sh" -o "${tmp_dir}/install_cert.sh"; then
+            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/common.sh${_cb}" -o "${tmp_dir}/common.sh" || \
+               ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/install_cert.sh${_cb}" -o "${tmp_dir}/install_cert.sh"; then
                 rm -rf "$tmp_dir"
                 echo -e "${RED}❌ 下载证书申请模块失败！${PLAIN}"
                 return 1
