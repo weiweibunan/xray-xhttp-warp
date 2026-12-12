@@ -595,8 +595,20 @@ show_info() {
         [ "$x_act" = "active" ] && x_status="${GREEN}运行中 (active)${PLAIN}" || x_status="${RED}未运行 ($x_act)${PLAIN}"
         [ "$cf_act" = "active" ] && cf_status="${GREEN}运行中 (active)${PLAIN}" || cf_status="${RED}未运行 ($cf_act)${PLAIN}"
     else
-        is_proc_alive xray && x_status="${GREEN}运行中 (PID: $(first_live_pid xray))${PLAIN}" || x_status="${RED}未运行${PLAIN}"
-        is_proc_alive cloudflared && cf_status="${GREEN}运行中 (PID: $(first_live_pid cloudflared))${PLAIN}" || cf_status="${RED}未运行${PLAIN}"
+        if is_proc_alive xray; then
+            x_status="${GREEN}运行中 (PID: $(first_live_pid xray))${PLAIN}"
+        elif _core_has_openrc_xray && rc-service xray status >/dev/null 2>&1; then
+            x_status="${GREEN}运行中 (OpenRC active)${PLAIN}"
+        else
+            x_status="${RED}未运行${PLAIN}"
+        fi
+        if is_proc_alive cloudflared; then
+            cf_status="${GREEN}运行中 (PID: $(first_live_pid cloudflared))${PLAIN}"
+        elif _core_has_openrc_cloudflared && rc-service cloudflared status >/dev/null 2>&1; then
+            cf_status="${GREEN}运行中 (OpenRC active)${PLAIN}"
+        else
+            cf_status="${RED}未运行${PLAIN}"
+        fi
     fi
 
     # ---------------- 容器/隧道穿透模式 ----------------
@@ -1031,6 +1043,190 @@ show_sub() {
     esac
 }
 
+_core_etc_dir() {
+    if [ -n "${XM_ETC_DIR:-}" ]; then
+        printf '%s' "$XM_ETC_DIR"
+    elif [ -n "${CONFIG:-}" ] && [ "$CONFIG" != "/etc/xray/config.json" ]; then
+        dirname "$CONFIG"
+    else
+        printf '/etc/xray'
+    fi
+}
+
+_core_stopped_flag() {
+    printf '%s' "${XM_STOPPED_FLAG:-$(_core_etc_dir)/.stopped}"
+}
+
+_core_maint_lock_file() {
+    printf '%s' "${XM_MAINT_LOCK_FILE:-$(_core_etc_dir)/.cf_maint.lock}"
+}
+
+_core_xray_log_path() {
+    if [ -n "${XRAY_LOG_FILE:-}" ]; then
+        printf '%s' "$XRAY_LOG_FILE"
+    elif [ -n "${XM_LOG_DIR:-}" ]; then
+        printf '%s/xray.log' "$XM_LOG_DIR"
+    else
+        printf '/var/log/xray.log'
+    fi
+}
+
+_core_openrc_xray_init_path() {
+    if [ -n "${XRAY_OPENRC_INIT:-}" ]; then
+        printf '%s' "$XRAY_OPENRC_INIT"
+    elif [ -n "${XM_INITD_DIR:-}" ]; then
+        printf '%s/xray' "$XM_INITD_DIR"
+    else
+        printf '/etc/init.d/xray'
+    fi
+}
+
+_core_openrc_cloudflared_init_path() {
+    if [ -n "${CLOUDFLARED_OPENRC_INIT:-}" ]; then
+        printf '%s' "$CLOUDFLARED_OPENRC_INIT"
+    elif [ -n "${XM_INITD_DIR:-}" ]; then
+        printf '%s/cloudflared' "$XM_INITD_DIR"
+    else
+        printf '/etc/init.d/cloudflared'
+    fi
+}
+
+_core_has_openrc_xray() {
+    local init_f
+    init_f=$(_core_openrc_xray_init_path)
+    [ -x "$init_f" ] && command -v rc-service >/dev/null 2>&1
+}
+
+_core_has_openrc_cloudflared() {
+    local init_f
+    init_f=$(_core_openrc_cloudflared_init_path)
+    [ -x "$init_f" ] && command -v rc-service >/dev/null 2>&1 && grep -qF '/etc/xray/tunnel.env' "$init_f" 2>/dev/null
+}
+
+_core_is_xray_running_non_systemd() {
+    if is_proc_alive xray; then
+        return 0
+    fi
+    if _core_has_openrc_xray && rc-service xray status >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
+_rotate_xray_log_file() {
+    local log_file="${1:-$(_core_xray_log_path)}" log_sz=0
+    mkdir -p "$(dirname "$log_file")" 2>/dev/null || true
+    if [ -f "$log_file" ]; then
+        log_sz=$(wc -c < "$log_file" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        if [[ "$log_sz" =~ ^[0-9]+$ ]] && [ "$log_sz" -gt 2097152 ]; then
+            local tmp_log
+            tmp_log=$(umask 077 && mktemp "${log_file}.XXXXXX" 2>/dev/null || true)
+            if [ -n "$tmp_log" ]; then
+                tail -c 524288 "$log_file" > "$tmp_log" 2>/dev/null || true
+                chmod 600 "$tmp_log" 2>/dev/null || true
+                mv -f "$tmp_log" "$log_file" 2>/dev/null || rm -f "$tmp_log"
+            fi
+        fi
+    else
+        ( umask 077 && : > "$log_file" ) 2>/dev/null || true
+    fi
+    chmod 600 "$log_file" 2>/dev/null || true
+}
+
+start_xray_container() {
+    local log_file
+    log_file=$(_core_xray_log_path)
+    _rotate_xray_log_file "$log_file"
+    if _core_has_openrc_xray; then
+        if rc-service xray start >/dev/null 2>&1; then
+            chmod 600 "$log_file" 2>/dev/null || true
+            return 0
+        fi
+    fi
+    if ! is_proc_alive xray; then
+        ( umask 077 && XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" </dev/null >>"$log_file" 2>&1 & )
+    fi
+    chmod 600 "$log_file" 2>/dev/null || true
+}
+
+write_xray_unit_local() {
+    local unit="${1:-${XRAY_SYSTEMD_UNIT:-${XM_SYSTEMD_DIR:+${XM_SYSTEMD_DIR}/xray.service}}}"
+    [ -z "$unit" ] && unit="/etc/systemd/system/xray.service"
+    local xray_bin="${XRAY_UNIT_BIN:-/usr/local/bin/xray}"
+    local cfg_path="${XRAY_UNIT_CONFIG:-/etc/xray/config.json}"
+    local asset_dir="${XRAY_UNIT_ASSET_DIR:-/usr/local/share/xray}"
+    local warp_dep="" tmp_unit=""
+
+    if [ -f "$CONFIG" ] && grep -q '"socks-warp"' "$CONFIG" 2>/dev/null; then
+        warp_dep=" warp-svc.service"
+    elif [ ! -f "$CONFIG" ] && [ -f "$unit" ] && grep -q 'warp-svc\.service' "$unit" 2>/dev/null; then
+        warp_dep=" warp-svc.service"
+    fi
+
+    mkdir -p "$(dirname "$unit")" 2>/dev/null || return 1
+    tmp_unit=$(mktemp "${unit}.XXXXXX" 2>/dev/null) || return 1
+    cat > "$tmp_unit" << SERVICE
+[Unit]
+Description=Xray Service
+Documentation=https://github.com/xtls
+StartLimitIntervalSec=0
+After=network-online.target nss-lookup.target${warp_dep}
+Wants=network-online.target${warp_dep}
+
+[Service]
+User=root
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+Environment="XRAY_LOCATION_ASSET=${asset_dir}"
+ExecStartPre=${xray_bin} run -test -config ${cfg_path}
+ExecStart=${xray_bin} run -config ${cfg_path}
+Restart=always
+RestartSec=3s
+RestartPreventExitStatus=23
+TimeoutStopSec=10s
+LimitNPROC=65535
+LimitNOFILE=524288
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+    chmod 644 "$tmp_unit" 2>/dev/null || true
+    mv -f "$tmp_unit" "$unit" 2>/dev/null || { rm -f "$tmp_unit" 2>/dev/null || true; return 1; }
+    return 0
+}
+
+_sync_systemd_xray_unit() {
+    local unit="${XRAY_SYSTEMD_UNIT:-${XM_SYSTEMD_DIR:+${XM_SYSTEMD_DIR}/xray.service}}"
+    [ -z "$unit" ] && unit="/etc/systemd/system/xray.service"
+    local need_sync=0
+    if [ -f "$unit" ]; then
+        grep -qE '^[[:space:]]*StartLimitIntervalSec=0([[:space:]]|$)' "$unit" 2>/dev/null || need_sync=1
+        grep -qE '^[[:space:]]*OOMScoreAdjust=-500([[:space:]]|$)' "$unit" 2>/dev/null || need_sync=1
+        grep -qE '^[[:space:]]*ExecStartPre=' "$unit" 2>/dev/null || need_sync=1
+        grep -qE '^[[:space:]]*Restart=always([[:space:]]|$)' "$unit" 2>/dev/null || need_sync=1
+        grep -qE '^[[:space:]]*LimitNOFILE=524288([[:space:]]|$)' "$unit" 2>/dev/null || need_sync=1
+        if [ -f "$CONFIG" ]; then
+            if grep -q '"socks-warp"' "$CONFIG" 2>/dev/null; then
+                grep -q 'warp-svc\.service' "$unit" 2>/dev/null || need_sync=1
+            else
+                grep -q 'warp-svc\.service' "$unit" 2>/dev/null && need_sync=1
+            fi
+        fi
+    elif [ -n "${XRAY_SYSTEMD_UNIT:-}${XM_SYSTEMD_DIR:-}" ]; then
+        need_sync=1
+    fi
+
+    if [ "$need_sync" -eq 1 ]; then
+        if write_xray_unit_local "$unit"; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+    return 0
+}
+
 ensure_tunnel_env_file() {
     if [ -n "$TUNNEL_TOKEN" ] && [ ! -f "$TUNNEL_ENV" ]; then
         mkdir -p "$(dirname "$TUNNEL_ENV")"
@@ -1073,7 +1269,7 @@ start_cloudflared_container() {
     fi
     chmod 600 "$log_file" 2>/dev/null || true
 
-    if [ -x /etc/init.d/cloudflared ] && command -v rc-service >/dev/null 2>&1 && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+    if _core_has_openrc_cloudflared; then
         rc-service cloudflared restart >/dev/null 2>&1 && return 0
     fi
 
@@ -1127,7 +1323,9 @@ _sync_and_run_systemd_cloudflared() {
 
 stop_proc_graceful() {
     local proc_name="$1" i
-    if [ "$proc_name" = "cloudflared" ] && [ -x /etc/init.d/cloudflared ] && command -v rc-service >/dev/null 2>&1 && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+    if [ "$proc_name" = "xray" ] && _core_has_openrc_xray; then
+        rc-service xray stop >/dev/null 2>&1 || true
+    elif [ "$proc_name" = "cloudflared" ] && _core_has_openrc_cloudflared; then
         rc-service cloudflared stop >/dev/null 2>&1 || true
     fi
     pkill -x "$proc_name" 2>/dev/null || true
@@ -1183,8 +1381,9 @@ _core_show_hy2_hop_status() {
 
 start_xray() {
     load_tunnel_meta
-    rm -f /etc/xray/.stopped 2>/dev/null || true
+    rm -f "$(_core_stopped_flag)" /etc/xray/.stopped 2>/dev/null || true
     if is_systemd; then
+        _sync_systemd_xray_unit
         systemctl reset-failed xray >/dev/null 2>&1 || true
         if ! systemctl start xray; then
             echo -e "${RED}❌ Xray 服务启动失败！${PLAIN}"
@@ -1204,19 +1403,34 @@ start_xray() {
             fi
         fi
     else
-        if ! is_proc_alive xray; then
-            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" </dev/null >/var/log/xray.log 2>&1 &
+        local xlog used_openrc=0
+        xlog=$(_core_xray_log_path)
+        _rotate_xray_log_file "$xlog"
+        if _core_has_openrc_xray && rc-service xray start >/dev/null 2>&1; then
+            used_openrc=1
+        else
+            start_xray_container
         fi
         if is_tunnel_active && ! is_proc_alive cloudflared; then
             start_cloudflared_container
         fi
-        sleep 1
-        if ! is_proc_alive xray; then
+        if [ "$used_openrc" -eq 1 ]; then
+            sleep 0.2
+        else
+            sleep 1
+        fi
+        if ! _core_is_xray_running_non_systemd; then
+            if [ "$used_openrc" -eq 1 ]; then
+                start_xray_container
+                sleep 0.5
+            fi
+        fi
+        if ! _core_is_xray_running_non_systemd; then
             echo -e "${RED}❌ Xray 进程启动失败，最近日志：${PLAIN}"
-            tail -n 10 /var/log/xray.log 2>/dev/null || true
+            tail -n 10 "$xlog" 2>/dev/null || true
             return 1
         fi
-        if is_tunnel_active && ! is_proc_alive cloudflared; then
+        if is_tunnel_active && ! is_proc_alive cloudflared && ! { _core_has_openrc_cloudflared && rc-service cloudflared status >/dev/null 2>&1; }; then
             echo -e "${YELLOW}⚠️ Xray 已启动，但 cloudflared 进程未运行，最近日志：${PLAIN}"
             tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
         fi
@@ -1233,8 +1447,13 @@ stop_xray() {
             systemctl stop cloudflared 2>/dev/null || true
         fi
     else
-        mkdir -p /etc/xray 2>/dev/null || true
-        : > /etc/xray/.stopped 2>/dev/null || true
+        local sflag
+        sflag=$(_core_stopped_flag)
+        mkdir -p "$(dirname "$sflag")" 2>/dev/null || true
+        : > "$sflag" 2>/dev/null || true
+        if [ "$sflag" != "/etc/xray/.stopped" ] && [ -d /etc/xray ] && [ -w /etc/xray ]; then
+            : > /etc/xray/.stopped 2>/dev/null || true
+        fi
         stop_proc_graceful xray
         if is_tunnel_active || [ -f "$TUNNEL_CONF" ] || [ -f "$TUNNEL_ENV" ]; then
             stop_proc_graceful cloudflared
@@ -1249,8 +1468,9 @@ restart_xray_only() {
         XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
         return 1
     fi
-    rm -f /etc/xray/.stopped 2>/dev/null || true
+    rm -f "$(_core_stopped_flag)" /etc/xray/.stopped 2>/dev/null || true
     if is_systemd; then
+        _sync_systemd_xray_unit
         systemctl reset-failed xray >/dev/null 2>&1 || true
         if ! systemctl restart xray || ! { sleep 1; systemctl is-active --quiet xray; }; then
             echo -e "${RED}❌ Xray 服务重启失败，最近日志：${PLAIN}"
@@ -1258,12 +1478,24 @@ restart_xray_only() {
             return 1
         fi
     else
-        stop_proc_graceful xray
-        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" </dev/null >/var/log/xray.log 2>&1 &
-        sleep 1
-        if ! is_proc_alive xray; then
+        local xlog
+        xlog=$(_core_xray_log_path)
+        _rotate_xray_log_file "$xlog"
+        if _core_has_openrc_xray && rc-service xray restart >/dev/null 2>&1; then
+            sleep 0.2
+            if ! _core_is_xray_running_non_systemd; then
+                stop_proc_graceful xray
+                start_xray_container
+                sleep 0.5
+            fi
+        else
+            stop_proc_graceful xray
+            start_xray_container
+            sleep 1
+        fi
+        if ! _core_is_xray_running_non_systemd; then
             echo -e "${RED}❌ Xray 进程重启失败，最近日志：${PLAIN}"
-            tail -n 10 /var/log/xray.log 2>/dev/null || true
+            tail -n 10 "$xlog" 2>/dev/null || true
             return 1
         fi
     fi
@@ -1278,8 +1510,9 @@ restart_xray() {
         return 1
     fi
     load_tunnel_meta
-    rm -f /etc/xray/.stopped 2>/dev/null || true
+    rm -f "$(_core_stopped_flag)" /etc/xray/.stopped 2>/dev/null || true
     if is_systemd; then
+        _sync_systemd_xray_unit
         systemctl reset-failed xray >/dev/null 2>&1 || true
         if ! systemctl restart xray || ! { sleep 1; systemctl is-active --quiet xray; }; then
             echo -e "${RED}❌ Xray 服务重启失败，最近日志：${PLAIN}"
@@ -1293,22 +1526,44 @@ restart_xray() {
             fi
         fi
     else
-        mkdir -p /etc/xray 2>/dev/null || true
-        printf '%s\n' "$$" > /etc/xray/.cf_maint.lock 2>/dev/null || true
-        stop_proc_graceful xray
-        if is_tunnel_active || [ -f "$TUNNEL_CONF" ] || [ -f "$TUNNEL_ENV" ]; then
-            stop_proc_graceful cloudflared
+        local mlock xlog used_openrc=0
+        mlock=$(_core_maint_lock_file)
+        xlog=$(_core_xray_log_path)
+        mkdir -p "$(dirname "$mlock")" 2>/dev/null || true
+        printf '%s\n' "$$" > "$mlock" 2>/dev/null || true
+        _rotate_xray_log_file "$xlog"
+        if _core_has_openrc_xray && rc-service xray restart >/dev/null 2>&1; then
+            used_openrc=1
+            if is_tunnel_active || [ -f "$TUNNEL_CONF" ] || [ -f "$TUNNEL_ENV" ]; then
+                stop_proc_graceful cloudflared
+            fi
+        else
+            stop_proc_graceful xray
+            if is_tunnel_active || [ -f "$TUNNEL_CONF" ] || [ -f "$TUNNEL_ENV" ]; then
+                stop_proc_graceful cloudflared
+            fi
+            start_xray_container
         fi
-        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" </dev/null >/var/log/xray.log 2>&1 &
-        is_tunnel_active && start_cloudflared_container
-        rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
-        sleep 1
-        if ! is_proc_alive xray; then
+        if is_tunnel_active; then
+            start_cloudflared_container
+        fi
+        rm -f "$mlock" /etc/xray/.cf_maint.lock 2>/dev/null || true
+        if [ "$used_openrc" -eq 1 ]; then
+            sleep 0.2
+            if ! _core_is_xray_running_non_systemd; then
+                stop_proc_graceful xray
+                start_xray_container
+                sleep 0.5
+            fi
+        else
+            sleep 1
+        fi
+        if ! _core_is_xray_running_non_systemd; then
             echo -e "${RED}❌ Xray 进程重启失败，最近日志：${PLAIN}"
-            tail -n 10 /var/log/xray.log 2>/dev/null || true
+            tail -n 10 "$xlog" 2>/dev/null || true
             return 1
         fi
-        if is_tunnel_active && ! is_proc_alive cloudflared; then
+        if is_tunnel_active && ! is_proc_alive cloudflared && ! { _core_has_openrc_cloudflared && rc-service cloudflared status >/dev/null 2>&1; }; then
             echo -e "${YELLOW}⚠️ Xray 已重启，但 cloudflared 进程未运行，最近日志：${PLAIN}"
             tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
         fi
@@ -1329,6 +1584,37 @@ status_xray() {
                 echo -e "\n${YELLOW}>>> cloudflared 最近错误日志:${PLAIN}"
                 journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
             fi
+        fi
+        _core_show_hy2_hop_status
+    elif _core_has_openrc_xray; then
+        echo -e "${CYAN}>>> Xray 服务状态 (OpenRC):${PLAIN}"
+        rc-service xray status || true
+        local live_x live_cf
+        live_x=$(list_live_procs xray)
+        [ -n "$live_x" ] && echo "$live_x"
+        if is_tunnel_active; then
+            echo -e "\n${CYAN}>>> Cloudflare Tunnel 状态 (OpenRC):${PLAIN}"
+            if _core_has_openrc_cloudflared; then
+                rc-service cloudflared status || true
+            fi
+            live_cf=$(list_live_procs cloudflared)
+            if [ -n "$live_cf" ]; then
+                echo "$live_cf"
+            elif ! { _core_has_openrc_cloudflared && rc-service cloudflared status >/dev/null 2>&1; }; then
+                echo "cloudflared 未运行"
+                if [ -s /var/log/cloudflared.log ]; then
+                    echo -e "\n${YELLOW}>>> cloudflared 最近错误日志:${PLAIN}"
+                    tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
+                fi
+            fi
+        fi
+        echo -e "\n${CYAN}>>> 本地监听端口:${PLAIN}"
+        if command -v ss >/dev/null 2>&1; then
+            ss -tulnp 2>/dev/null | grep -E 'xray|cloudflared' || true
+        elif command -v netstat >/dev/null 2>&1; then
+            netstat -tulnp 2>/dev/null | grep -E 'xray|cloudflared' || true
+        else
+            echo "未检测到 ss / netstat 工具（跳过端口展示）"
         fi
         _core_show_hy2_hop_status
     else
@@ -1429,13 +1715,15 @@ show_log() {
     fi
     [ "$cur_level" = "error" ] && echo -e "${YELLOW}💡 当前 Xray 日志级别为 error（仅记录报错）；如需看连接记录，可先运行 xm loglevel info。${PLAIN}"
 
+    local xlog
+    xlog=$(_core_xray_log_path)
     echo -e "${CYAN}>>> 查看 Xray 运行日志 (按 Ctrl+C 退出实时追踪)...${PLAIN}"
     if is_systemd; then
         _follow_log_safe_int journalctl -u xray -f -n 50
-    elif [ -f /var/log/xray.log ]; then
-        _follow_log_safe_int tail -n 50 -f /var/log/xray.log
+    elif [ -f "$xlog" ]; then
+        _follow_log_safe_int tail -n 50 -f "$xlog"
     else
-        echo "未找到日志文件 /var/log/xray.log"
+        echo "未找到日志文件 ${xlog}"
     fi
 }
 

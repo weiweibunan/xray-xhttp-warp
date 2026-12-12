@@ -37,8 +37,8 @@ require_root
 detect_arch
 
 if ! is_systemd; then
-    log_err "❌ 原生双节点模式需要 Systemd 环境；容器/无 Systemd 请使用: bash install.sh tunnel"
-    exit 1
+    export OPT_WARP_MODE="wg"
+    log_info ">>> 检测到非 Systemd 环境（Alpine / OpenRC / 容器）：自动启用内置用户态 WireGuard WARP 与 OpenRC/自守护部署模式。"
 fi
 
 resolve_or_issue_xray_cert "$SCRIPT_DIR"
@@ -84,29 +84,33 @@ fi
 
 _REQ_WARP_MODE=$(printf '%s' "${OPT_WARP_MODE:-${MIGRATE_WARP_MODE:-auto}}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
 USE_BUILTIN_WARP_WG=0
-case "$_REQ_WARP_MODE" in
-    wg|wireguard|builtin)
-        USE_BUILTIN_WARP_WG=1
-        ;;
-    client|socks|cli|warp-cli)
-        USE_BUILTIN_WARP_WG=0
-        ;;
-    *)
-        if [ "${WARP_INSTALLED_ENGINE:-}" = "wg" ]; then
+if ! is_systemd; then
+    USE_BUILTIN_WARP_WG=1
+else
+    case "$_REQ_WARP_MODE" in
+        wg|wireguard|builtin)
             USE_BUILTIN_WARP_WG=1
-        elif [ "${REINSTALL_MODE:-0}" = "1" ] && [ "$_PREV_HAS_WG" -eq 1 ] && [ "$_PREV_HAS_SOCKS" -eq 0 ]; then
-            USE_BUILTIN_WARP_WG=1
-        elif command -v warp-cli >/dev/null 2>&1 && systemctl is-active --quiet warp-svc 2>/dev/null; then
+            ;;
+        client|socks|cli|warp-cli)
             USE_BUILTIN_WARP_WG=0
-        elif [ -f "${WARP_CACHE_FILE:-/etc/xray/warp-tunnel.json}" ] || ! command -v warp-cli >/dev/null 2>&1; then
-            USE_BUILTIN_WARP_WG=1
-        fi
-        ;;
-esac
+            ;;
+        *)
+            if [ "${WARP_INSTALLED_ENGINE:-}" = "wg" ]; then
+                USE_BUILTIN_WARP_WG=1
+            elif [ "${REINSTALL_MODE:-0}" = "1" ] && [ "$_PREV_HAS_WG" -eq 1 ] && [ "$_PREV_HAS_SOCKS" -eq 0 ]; then
+                USE_BUILTIN_WARP_WG=1
+            elif command -v warp-cli >/dev/null 2>&1 && systemctl is-active --quiet warp-svc 2>/dev/null; then
+                USE_BUILTIN_WARP_WG=0
+            elif [ -f "${WARP_CACHE_FILE:-/etc/xray/warp-tunnel.json}" ] || ! command -v warp-cli >/dev/null 2>&1; then
+                USE_BUILTIN_WARP_WG=1
+            fi
+            ;;
+    esac
+fi
 
 if [ "$USE_BUILTIN_WARP_WG" -eq 1 ]; then
     log_info ">>> WARP 引擎模式: Xray 内置用户态 WireGuard (noKernelTun，免 warp-svc 守护进程)"
-elif ! command -v warp-cli >/dev/null 2>&1 || ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+elif ! command -v warp-cli >/dev/null 2>&1 || { is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; }; then
     log_warn "⚠️ 未检测到运行中的 WARP SOCKS5 服务 (127.0.0.1:${SOCKS_PORT})，OpenAI/Gemini 分流需先运行 install.sh warp 安装并启动 WARP（或执行 xm warp mode wg 切换内置 WireGuard）。"
 fi
 _ix_has_udp_conflict() {
@@ -1045,76 +1049,387 @@ else
     ensure_default_ech_conf
 fi
 
-log_ok ">>> [XRAY 5/5] 配置 Systemd 服务与开机自启动..."
-if [ "$USE_BUILTIN_WARP_WG" -eq 1 ]; then
-    _XRAY_UNIT_AFTER="After=network.target nss-lookup.target"
-    _XRAY_UNIT_WANTS=""
-else
-    _XRAY_UNIT_AFTER="After=network.target nss-lookup.target warp-svc.service"
-    _XRAY_UNIT_WANTS="Wants=warp-svc.service"
-fi
-cat > /etc/systemd/system/xray.service << SERVICE
+_ix_rotate_log_0600() {
+    local lf="$1" lsz=0 ltmp=""
+    mkdir -p "$(dirname "$lf")" 2>/dev/null || true
+    if [ -f "$lf" ]; then
+        lsz=$(wc -c < "$lf" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        [[ "$lsz" =~ ^[0-9]+$ ]] || lsz=0
+        if [ "$lsz" -gt 2097152 ]; then
+            ltmp=$(umask 077 && mktemp "${lf}.XXXXXX" 2>/dev/null || echo "${lf}.tmp.$$")
+            if ( umask 077 && tail -c 524288 "$lf" > "$ltmp" 2>/dev/null ); then
+                chmod 600 "$ltmp" 2>/dev/null || true
+                mv -f "$ltmp" "$lf" 2>/dev/null || rm -f "$ltmp" 2>/dev/null
+            else
+                rm -f "$ltmp" 2>/dev/null || true
+            fi
+        fi
+    else
+        ( umask 077 && : > "$lf" ) 2>/dev/null || true
+    fi
+    chmod 600 "$lf" 2>/dev/null || true
+}
+
+_ix_write_xray_systemd_fallback() {
+    local unit_path="${XRAY_SYSTEMD_UNIT:-/etc/systemd/system/xray.service}"
+    local after_line="After=network-online.target nss-lookup.target"
+    local wants_line="Wants=network-online.target"
+    if [ "${USE_BUILTIN_WARP_WG:-1}" -eq 0 ]; then
+        after_line="After=network-online.target nss-lookup.target warp-svc.service"
+        wants_line="Wants=network-online.target warp-svc.service"
+    fi
+    mkdir -p "$(dirname "$unit_path")"
+    cat > "$unit_path" << SERVICE
 [Unit]
 Description=Xray Service
 Documentation=https://github.com/xtls
-${_XRAY_UNIT_AFTER}
-${_XRAY_UNIT_WANTS}
+${after_line}
+${wants_line}
+StartLimitIntervalSec=0
 
 [Service]
 User=root
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
-Environment="XRAY_LOCATION_ASSET=${XRAY_ASSET_DIR}"
-ExecStart=/usr/local/bin/xray run -c /etc/xray/config.json
-Restart=on-failure
-RestartSec=5s
+PrivateTmp=true
+Environment="XRAY_LOCATION_ASSET=${XRAY_ASSET_DIR:-/usr/local/share/xray}"
+ExecStartPre=/usr/local/bin/xray run -test -config /etc/xray/config.json
+ExecStart=/usr/local/bin/xray run -config /etc/xray/config.json
+Restart=always
+RestartSec=3s
 RestartPreventExitStatus=23
-LimitNPROC=10000
-LimitNOFILE=1000000
+TimeoutStopSec=10s
+OOMScoreAdjust=-500
+LimitNPROC=65535
+LimitNOFILE=524288
 
 [Install]
 WantedBy=multi-user.target
 SERVICE
+}
 
-systemctl daemon-reload
-systemctl enable xray
-systemctl restart xray
-sleep 1
-if ! systemctl is-active --quiet xray; then
-    log_err "❌ Xray 服务启动失败，最近日志如下："
-    journalctl -u xray -n 15 --no-pager || true
-    exit 1
+_ix_write_xray_openrc_fallback() {
+    local init_path="${XRAY_OPENRC_INIT:-/etc/init.d/xray}"
+    local shebang="/sbin/openrc-run"
+    [ ! -x "$shebang" ] && command -v openrc-run >/dev/null 2>&1 && shebang=$(command -v openrc-run)
+    mkdir -p "$(dirname "$init_path")"
+    cat > "$init_path" << OPENRC_XRAY
+#!${shebang}
+description="Xray Service"
+command="/usr/local/bin/xray"
+command_args="run -config /etc/xray/config.json"
+command_background="yes"
+pidfile="/run/xray.pid"
+output_log="/var/log/xray.log"
+error_log="/var/log/xray.log"
+rc_ulimit="-n 524288"
+
+depend() {
+    need net
+}
+
+start_pre() {
+    export XRAY_LOCATION_ASSET="${XRAY_ASSET_DIR:-/usr/local/share/xray}"
+    mkdir -p /var/log 2>/dev/null || true
+    if [ -f "\$output_log" ]; then
+        local _sz
+        _sz=\$(wc -c < "\$output_log" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "\$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+        if [ "\$_sz" -gt 2097152 ]; then
+            ( umask 077 && tail -c 524288 "\$output_log" > "\${output_log}.tmp" 2>/dev/null ) && chmod 600 "\${output_log}.tmp" 2>/dev/null && mv -f "\${output_log}.tmp" "\$output_log" || rm -f "\${output_log}.tmp"
+        fi
+    else
+        ( umask 077 && : > "\$output_log" ) 2>/dev/null || true
+    fi
+    chmod 600 "\$output_log" 2>/dev/null || true
+    /usr/local/bin/xray run -test -config /etc/xray/config.json >/dev/null 2>&1
+}
+OPENRC_XRAY
+    chmod 755 "$init_path"
+}
+
+rm -f /etc/xray/.stopped 2>/dev/null || true
+
+if is_systemd; then
+    log_ok ">>> [XRAY 5/5] 配置 Systemd 服务与开机自启动..."
+    if declare -F write_xray_systemd_unit_common >/dev/null 2>&1; then
+        write_xray_systemd_unit_common
+    else
+        _ix_write_xray_systemd_fallback
+    fi
+
+    systemctl daemon-reload
+    systemctl enable xray
+    systemctl restart xray
+    sleep 1
+    if ! systemctl is-active --quiet xray; then
+        log_err "❌ Xray 服务启动失败，最近日志如下："
+        journalctl -u xray -n 15 --no-pager || true
+        exit 1
+    fi
+
+    if [ "$OPT_CF_TUNNEL" = "true" ]; then
+        # Xray 本地源站 127.0.0.1:${LOCAL_PORT} 就绪后再执行双模式协议测速优选并无缝交接至生产 cloudflared 服务
+        CF_METRICS_PORT=$(pick_free_cf_metrics_port_common "${CF_METRICS_PORT:-43121}")
+        resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
+
+        write_tunnel_conf_and_env_common \
+            "$CF_TOKEN" "$CF_DOMAIN" "$LOCAL_PORT" "0" "1" "1" \
+            "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+            "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+            "$CF_METRICS_PORT" \
+            "${OPT_CF_CDN:-${CF_CDN_ENDPOINTS:-}}"
+
+        write_cf_tunnel_systemd_unit_common \
+            "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+            "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+            "$CF_METRICS_PORT"
+
+        start_and_verify_cf_tunnel_systemd_common "$CF_METRICS_PORT" 7 || true
+        cleanup_cf_bench_handoff_probe
+    else
+        # 未启用可选隧道时仅清理本脚本托管的 cloudflared.service（含 /etc/xray/tunnel.env），绝不误杀用户自有外部 cloudflared 服务
+        if [ -f /etc/systemd/system/cloudflared.service ] && grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
+            systemctl stop cloudflared 2>/dev/null || true
+            systemctl disable cloudflared 2>/dev/null || true
+            rm -f /etc/systemd/system/cloudflared.service
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+        rm -f "$TUNNEL_CONF" "$TUNNEL_ENV" /etc/xray/.cf_maint.lock
+    fi
+else
+    log_ok ">>> [XRAY 5/5] 配置非 Systemd (OpenRC / 容器自守护) 服务与开机自启动..."
+    _HAS_OPENRC_BIN=0
+    if [ -x /sbin/openrc-run ] || command -v openrc-run >/dev/null 2>&1; then
+        _HAS_OPENRC_BIN=1
+    fi
+
+    mkdir -p /etc/xray /var/log 2>/dev/null || true
+    printf '%s\n' "$$" > /etc/xray/.cf_maint.lock 2>/dev/null || true
+
+    if [ "$_HAS_OPENRC_BIN" -eq 1 ]; then
+        log_info "检测到 OpenRC 环境，正在写入 /etc/init.d/xray 守护服务..."
+        if declare -F write_xray_openrc_init_common >/dev/null 2>&1; then
+            write_xray_openrc_init_common
+        else
+            _ix_write_xray_openrc_fallback
+        fi
+        command -v rc-update >/dev/null 2>&1 && rc-update add xray default >/dev/null 2>&1 || true
+    fi
+
+    _XRAY_STARTED_BY_OPENRC=0
+    if [ "$_HAS_OPENRC_BIN" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
+        if rc-service xray restart >/dev/null 2>&1; then
+            _XRAY_STARTED_BY_OPENRC=1
+        fi
+    fi
+    if [ "$_XRAY_STARTED_BY_OPENRC" -eq 0 ]; then
+        pkill -x xray 2>/dev/null || true
+        for _i in $(seq 1 25); do
+            ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "xray" {f=1} END{exit !f}' || break
+            sleep 0.2
+        done
+        pkill -9 -x xray 2>/dev/null || true
+        sleep 0.1
+        _ix_rotate_log_0600 /var/log/xray.log
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -config "$XRAY_CONFIG" </dev/null >>/var/log/xray.log 2>&1 &
+        sleep 1
+    fi
+
+    if [ "$OPT_CF_TUNNEL" = "true" ]; then
+        CF_METRICS_PORT=$(pick_free_cf_metrics_port_common "${CF_METRICS_PORT:-43121}")
+        resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
+
+        write_tunnel_conf_and_env_common \
+            "$CF_TOKEN" "$CF_DOMAIN" "$LOCAL_PORT" "0" "1" "1" \
+            "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+            "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+            "$CF_METRICS_PORT" \
+            "${OPT_CF_CDN:-${CF_CDN_ENDPOINTS:-}}"
+
+        _cf_common_stop_existing_except "${_CF_BENCH_HANDOFF_PID:-}"
+        _ix_rotate_log_0600 /var/log/cloudflared.log
+
+        if [ "$_HAS_OPENRC_BIN" -eq 1 ]; then
+            _OPENRC_SHEBANG="/sbin/openrc-run"
+            [ ! -x "$_OPENRC_SHEBANG" ] && _OPENRC_SHEBANG=$(command -v openrc-run)
+            mkdir -p /etc/init.d 2>/dev/null || true
+            cat > /etc/init.d/cloudflared << OPENRC_CF
+#!${_OPENRC_SHEBANG}
+description="Cloudflare Tunnel Agent"
+command="/usr/local/bin/cloudflared"
+pidfile="/run/cloudflared.pid"
+command_background="yes"
+output_log="/var/log/cloudflared.log"
+error_log="/var/log/cloudflared.log"
+
+depend() {
+    need net
+    after xray
+}
+
+start_pre() {
+    if [ ! -r /etc/xray/tunnel.env ]; then
+        eerror "Missing /etc/xray/tunnel.env"
+        return 1
+    fi
+    local _tok _p _m _ipv _mp _cli_p _sz
+    _tok=\$(grep -E '^TUNNEL_TOKEN=' /etc/xray/tunnel.env 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    case "\$_tok" in ""|*[!A-Za-z0-9+/=_-]*) eerror "Invalid TUNNEL_TOKEN"; return 1 ;; esac
+    export TUNNEL_TOKEN="\$_tok"
+    _p=\$(grep -E '^CF_TUNNEL_PROTOCOL=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    _m=\$(grep -E '^CF_TUNNEL_PROTO_MODE=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    _ipv=\$(grep -E '^CF_TUNNEL_IP_VERSION=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    _mp=\$(grep -E '^CF_METRICS_PORT=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    if [ "\$_m" = "manual" ]; then
+        case "\$_p" in http2|quic|auto) _cli_p="\$_p" ;; *) _cli_p="auto" ;; esac
+    else
+        case "\$_p" in http2) _cli_p="http2" ;; *) _cli_p="auto" ;; esac
+    fi
+    case "\$_ipv" in 4|6|auto) ;; *) _ipv="auto" ;; esac
+    case "\$_mp" in ""|*[!0-9]*) _mp="43121" ;; esac
+    command_args="tunnel --no-autoupdate --grace-period 4s --retries 5 --edge-ip-version \${_ipv} --protocol \${_cli_p} --metrics 127.0.0.1:\${_mp} --loglevel info run"
+    if [ -f "\$output_log" ]; then
+        _sz=\$(wc -c < "\$output_log" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "\$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+        if [ "\$_sz" -gt 2097152 ]; then
+            ( umask 077 && tail -c 524288 "\$output_log" > "\${output_log}.tmp" 2>/dev/null ) && chmod 600 "\${output_log}.tmp" 2>/dev/null && mv -f "\${output_log}.tmp" "\$output_log" || rm -f "\${output_log}.tmp"
+        fi
+    else
+        ( umask 077 && : > "\$output_log" ) 2>/dev/null || true
+    fi
+    chmod 600 "\$output_log" 2>/dev/null || true
+}
+OPENRC_CF
+            chmod 755 /etc/init.d/cloudflared
+            command -v rc-update >/dev/null 2>&1 && rc-update add cloudflared default >/dev/null 2>&1 || true
+        fi
+
+        _EFF_CLI_PROTO=$(cf_effective_cli_protocol "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}")
+        _EFF_EDGE_IPV=$(cf_effective_edge_ip_version "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}")
+
+        if [ "$_HAS_OPENRC_BIN" -eq 1 ] && command -v rc-service >/dev/null 2>&1 && rc-service cloudflared restart >/dev/null 2>&1; then
+            :
+        else
+            env TUNNEL_TOKEN="$CF_TOKEN" nohup /usr/local/bin/cloudflared tunnel \
+                --no-autoupdate --grace-period 4s --retries 5 \
+                --edge-ip-version "$_EFF_EDGE_IPV" --protocol "$_EFF_CLI_PROTO" \
+                --metrics "127.0.0.1:${CF_METRICS_PORT}" --loglevel info run </dev/null >>/var/log/cloudflared.log 2>&1 &
+        fi
+        wait_cf_metrics_ready_common "$CF_METRICS_PORT" 7 || true
+        cleanup_cf_bench_handoff_probe
+    else
+        if [ -f /etc/init.d/cloudflared ] && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+            command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop 2>/dev/null || true
+            command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default 2>/dev/null || true
+            rm -f /etc/init.d/cloudflared /run/cloudflared.pid
+        fi
+        rm -f "$TUNNEL_CONF" "$TUNNEL_ENV"
+    fi
+
+    rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
+    cleanup_autostart_hooks
+
+    cat > /etc/xray/container-watchdog.sh << 'WATCHDOG'
+#!/bin/sh
+if [ -f /etc/xray/.cf_maint.lock ]; then
+    _lk_pid=$(head -n1 /etc/xray/.cf_maint.lock 2>/dev/null | tr -d ' \t\r\n')
+    if [ -n "$_lk_pid" ] && kill -0 "$_lk_pid" 2>/dev/null; then
+        exit 0
+    fi
+    rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
 fi
 
-if [ "$OPT_CF_TUNNEL" = "true" ]; then
-    # Xray 本地源站 127.0.0.1:${LOCAL_PORT} 就绪后再执行双模式协议测速优选并无缝交接至生产 cloudflared 服务
-    CF_METRICS_PORT=$(pick_free_cf_metrics_port_common "${CF_METRICS_PORT:-43121}")
-    resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
-
-    write_tunnel_conf_and_env_common \
-        "$CF_TOKEN" "$CF_DOMAIN" "$LOCAL_PORT" "0" "1" "1" \
-        "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
-        "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
-        "$CF_METRICS_PORT" \
-        "${OPT_CF_CDN:-${CF_CDN_ENDPOINTS:-}}"
-
-    write_cf_tunnel_systemd_unit_common \
-        "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
-        "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
-        "$CF_METRICS_PORT"
-
-    start_and_verify_cf_tunnel_systemd_common "$CF_METRICS_PORT" 7 || true
-    cleanup_cf_bench_handoff_probe
-else
-    # 未启用可选隧道时仅清理本脚本托管的 cloudflared.service（含 /etc/xray/tunnel.env），绝不误杀用户自有外部 cloudflared 服务
-    if [ -f /etc/systemd/system/cloudflared.service ] && grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
-        systemctl stop cloudflared 2>/dev/null || true
-        systemctl disable cloudflared 2>/dev/null || true
-        rm -f /etc/systemd/system/cloudflared.service
-        systemctl daemon-reload 2>/dev/null || true
+rotate_log_0600() {
+    _lf="$1"
+    mkdir -p "$(dirname "$_lf")" 2>/dev/null || true
+    if [ -f "$_lf" ]; then
+        _lsz=$(wc -c < "$_lf" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "$_lsz" in ''|*[!0-9]*) _lsz=0 ;; esac
+        if [ "$_lsz" -gt 2097152 ]; then
+            _ltmp="${_lf}.tmp.$$"
+            if ( umask 077 && tail -c 524288 "$_lf" > "$_ltmp" 2>/dev/null ); then
+                chmod 600 "$_ltmp" 2>/dev/null || true
+                mv -f "$_ltmp" "$_lf" 2>/dev/null || rm -f "$_ltmp" 2>/dev/null
+            else
+                rm -f "$_ltmp" 2>/dev/null || true
+            fi
+        fi
+    else
+        ( umask 077 && : > "$_lf" ) 2>/dev/null || true
     fi
-    rm -f "$TUNNEL_CONF" "$TUNNEL_ENV" /etc/xray/.cf_maint.lock
+    chmod 600 "$_lf" 2>/dev/null || true
+}
+
+is_alive() {
+    if ps -eo stat=,comm= >/dev/null 2>&1; then
+        ps -eo stat=,comm= 2>/dev/null | awk -v t="$1" '$1 !~ /^Z/ && $2 == t {f=1} END{exit !f}'
+    elif command -v pgrep >/dev/null 2>&1; then
+        pgrep -x "$1" >/dev/null 2>&1
+    else
+        ps 2>/dev/null | grep -v grep | grep -q "[ /]$1"
+    fi
+}
+
+if [ "$(id -u)" -eq 0 ] && [ ! -f /etc/xray/.stopped ]; then
+    if [ -f /etc/xray/config.json ] && ! is_alive xray; then
+        if [ -x /etc/init.d/xray ] && command -v rc-service >/dev/null 2>&1; then
+            rc-service xray start >/dev/null 2>&1 || true
+        fi
+        if ! is_alive xray; then
+            rotate_log_0600 /var/log/xray.log
+            XRAY_LOCATION_ASSET=/usr/local/share/xray nohup /usr/local/bin/xray run -config /etc/xray/config.json </dev/null >>/var/log/xray.log 2>&1 &
+        fi
+    fi
+    if [ -f /etc/xray/tunnel.conf ] && [ -r /etc/xray/tunnel.env ] && grep -qE '^(TUNNEL_MODE|CF_TUNNEL_ENABLED)=["'\'']?1' /etc/xray/tunnel.conf 2>/dev/null && ! is_alive cloudflared; then
+        if [ -x /etc/init.d/cloudflared ] && command -v rc-service >/dev/null 2>&1; then
+            rc-service cloudflared start >/dev/null 2>&1 || true
+        fi
+        if ! is_alive cloudflared; then
+            _cf_tok=$(grep -E '^TUNNEL_TOKEN=' /etc/xray/tunnel.env 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+            case "$_cf_tok" in ""|*[!A-Za-z0-9+/=_-]*) _cf_tok="" ;; esac
+            if [ -n "$_cf_tok" ]; then
+                _cf_p=$(grep -E '^CF_TUNNEL_PROTOCOL=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                _cf_m=$(grep -E '^CF_TUNNEL_PROTO_MODE=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                _cf_ipv=$(grep -E '^CF_TUNNEL_IP_VERSION=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                _cf_mp=$(grep -E '^CF_METRICS_PORT=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                if [ "$_cf_m" = "manual" ]; then
+                    case "$_cf_p" in http2|quic|auto) _cf_cli_p="$_cf_p" ;; *) _cf_cli_p="auto" ;; esac
+                else
+                    case "$_cf_p" in http2) _cf_cli_p="http2" ;; *) _cf_cli_p="auto" ;; esac
+                fi
+                case "$_cf_ipv" in 4|6|auto) ;; *) _cf_ipv="auto" ;; esac
+                case "$_cf_mp" in ""|*[!0-9]*) _cf_mp="43121" ;; esac
+                rotate_log_0600 /var/log/cloudflared.log
+                env TUNNEL_TOKEN="$_cf_tok" nohup /usr/local/bin/cloudflared tunnel \
+                    --no-autoupdate --grace-period 4s --retries 5 \
+                    --edge-ip-version "$_cf_ipv" --protocol "$_cf_cli_p" \
+                    --metrics "127.0.0.1:${_cf_mp}" --loglevel info run </dev/null >>/var/log/cloudflared.log 2>&1 &
+            fi
+        fi
+    fi
+fi
+WATCHDOG
+    chmod 700 /etc/xray/container-watchdog.sh
+
+    AUTORUN_CODE='
+# BEGIN [xray-xhttp-warp]
+[ "$(id -u)" -eq 0 ] && [ -x /etc/xray/container-watchdog.sh ] && /etc/xray/container-watchdog.sh
+# END [xray-xhttp-warp]'
+
+    echo "$AUTORUN_CODE" >> /root/.bashrc
+    [ -f /etc/profile ] && echo "$AUTORUN_CODE" >> /etc/profile
+
+    if command -v crontab >/dev/null 2>&1; then
+        _EXIST_CRON=$(crontab -l 2>/dev/null | grep -vF "# xray-xhttp-warp-autostart" || true)
+        {
+            [ -n "$_EXIST_CRON" ] && printf '%s\n' "$_EXIST_CRON"
+            echo "@reboot /etc/xray/container-watchdog.sh >/dev/null 2>&1 # xray-xhttp-warp-autostart"
+            echo "*/5 * * * * /etc/xray/container-watchdog.sh >/dev/null 2>&1 # xray-xhttp-warp-autostart"
+        } | crontab - 2>/dev/null || true
+        pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1 || cron >/dev/null 2>&1 || crond >/dev/null 2>&1 || true
+    fi
 fi
 
 # 放行端口 (兼容 ufw / firewalld / iptables)

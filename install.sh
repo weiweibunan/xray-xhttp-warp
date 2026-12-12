@@ -152,9 +152,12 @@ install_tunnel_only() {
 
 install_all() {
     if ! is_systemd; then
-        log_err "❌ 检测到当前处于非 Systemd 环境（如容器/PRoot），标准原生模式依赖 Systemd 运行 warp-svc！"
-        log_warn "👉 请改用选项 2（容器/NAT 穿透模式）或执行: bash install.sh tunnel"
-        exit 1
+        case "$(printf '%s' "${OPT_WARP_MODE:-}" | tr '[:upper:]' '[:lower:]')" in
+            ""|auto|client|socks|cli|warp-cli)
+                export OPT_WARP_MODE="wg"
+                ;;
+        esac
+        log_info ">>> 检测到非 Systemd 环境（Alpine / OpenRC / 容器）：自动启用内置用户态 WireGuard WARP (--warp-mode wg) 与 OpenRC/自守护部署！"
     fi
 
     preflight_xray_cert
@@ -213,8 +216,8 @@ reinstall_existing() {
         install_tunnel_only
     else
         if ! is_systemd; then
-            log_err "❌ 原生 VPS 模式需要 Systemd 环境；容器环境请检查 /etc/xray/tunnel.conf 或使用 tunnel 模式。"
-            exit 1
+            export OPT_WARP_MODE="wg"
+            log_info ">>> 检测到非 Systemd 环境（Alpine / OpenRC / 容器），自动使用内置用户态 WireGuard WARP 保持现有参数重装..."
         fi
         log_info ">>> 检测到当前为【标准原生 VPS 模式】，正在保持现有参数重装..."
         enable_bbr
@@ -297,10 +300,20 @@ uninstall_all() {
             systemctl disable cloudflared.service 2>/dev/null || true
             rm -f /etc/systemd/system/cloudflared.service
         fi
-    elif [ "$_cf_init_managed" -eq 1 ]; then
-        command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop 2>/dev/null || true
-        command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default 2>/dev/null || true
-        rm -f /etc/init.d/cloudflared
+    else
+        if [ -f /etc/init.d/xray ]; then
+            command -v rc-service >/dev/null 2>&1 && rc-service xray stop 2>/dev/null || true
+            command -v rc-update >/dev/null 2>&1 && rc-update del xray default 2>/dev/null || true
+            rm -f /etc/init.d/xray /run/xray.pid
+        fi
+        if [ "$_cf_init_managed" -eq 1 ]; then
+            command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop 2>/dev/null || true
+            command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default 2>/dev/null || true
+            rm -f /etc/init.d/cloudflared /run/cloudflared.pid
+        fi
+    fi
+    if [ -f /etc/init.d/xray ]; then
+        rm -f /etc/init.d/xray /run/xray.pid
     fi
     pkill -x xray 2>/dev/null || true
     [ "$_cf_has_external" -eq 0 ] && pkill -x cloudflared 2>/dev/null || true

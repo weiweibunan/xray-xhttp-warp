@@ -318,23 +318,30 @@ try_install_warp_official_client() {
     warp-cli --accept-tos connect >/dev/null 2>&1 || { _CLIENT_SKIP_REASON="warp-cli 启动连接失败"; return 1; }
 
     local warp_cli_bin
-    warp_cli_bin=$(command -v warp-cli)
-    cat > /etc/systemd/system/warp-proxy-autoconnect.service << EOF
+    warp_cli_bin=$(command -v warp-cli || echo "/usr/bin/warp-cli")
+    if declare -F write_warp_autoconnect_unit_common >/dev/null 2>&1; then
+        write_warp_autoconnect_unit_common "$warp_cli_bin"
+    else
+        cat > /etc/systemd/system/warp-proxy-autoconnect.service << EOF
 [Unit]
 Description=Cloudflare WARP Proxy Auto Connect
 After=network-online.target warp-svc.service
 Wants=network-online.target
 Requires=warp-svc.service
+PartOf=warp-svc.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -c 'for _i in {1..15}; do ${warp_cli_bin} --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec ${warp_cli_bin} --accept-tos connect'
-ExecStop=${warp_cli_bin} --accept-tos disconnect
+TimeoutStartSec=30s
+ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${warp_cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec "\$CLI" --accept-tos connect'
+ExecStop=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${warp_cli_bin}); "\$CLI" --accept-tos disconnect >/dev/null 2>&1 || true'
 RemainAfterExit=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target warp-svc.service
 EOF
+        chmod 644 /etc/systemd/system/warp-proxy-autoconnect.service 2>/dev/null || true
+    fi
 
     systemctl daemon-reload
     systemctl enable warp-proxy-autoconnect.service >/dev/null 2>&1 || true

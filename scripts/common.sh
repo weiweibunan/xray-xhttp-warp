@@ -1495,6 +1495,205 @@ write_cloudflared_systemd_unit() {
     write_cf_tunnel_systemd_unit_common "${1:-${CF_PROTO:-auto}}" "${2:-${CF_PROTO_MODE:-auto}}" "${3:-${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}}" "${4:-${CF_METRICS_PORT:-43121}}"
 }
 
+rotate_and_secure_xray_log_common() {
+    local log_file="${1:-${XRAY_LOG_FILE:-/var/log/xray.log}}"
+    local max_bytes="${2:-2097152}"
+    local keep_bytes="${3:-524288}"
+    local log_dir
+    log_dir=$(dirname "$log_file")
+    [ -d "$log_dir" ] || mkdir -p "$log_dir" 2>/dev/null || true
+    if [ -f "$log_file" ]; then
+        local sz=0
+        sz=$(wc -c < "$log_file" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+        if [ "$sz" -gt "$max_bytes" ]; then
+            local tmp_log="${log_file}.rot.$$"
+            if ( umask 077 && tail -c "$keep_bytes" "$log_file" > "$tmp_log" ) 2>/dev/null; then
+                chmod 600 "$tmp_log" 2>/dev/null || true
+                mv -f "$tmp_log" "$log_file" 2>/dev/null || rm -f "$tmp_log" 2>/dev/null || true
+            else
+                rm -f "$tmp_log" 2>/dev/null || true
+            fi
+        fi
+    else
+        ( umask 077 && : > "$log_file" ) 2>/dev/null || true
+    fi
+    chmod 600 "$log_file" 2>/dev/null || true
+}
+
+write_xray_systemd_unit_common() {
+    local unit_path="${XM_XRAY_UNIT_PATH:-${XM_SYSTEMD_UNIT_DIR:+${XM_SYSTEMD_UNIT_DIR%/}/xray.service}}"
+    [ -n "$unit_path" ] || unit_path="${XM_SYSTEMD_DIR:+${XM_SYSTEMD_DIR%/}/xray.service}"
+    [ -n "$unit_path" ] || unit_path="/etc/systemd/system/xray.service"
+    local want_warp_svc="" a
+    for a in "$@"; do
+        case "$a" in
+            "") ;;
+            */*|*.service)
+                unit_path="$a"
+                ;;
+            --warp-svc|warp-svc|client|socks|socks-warp|with-warp-svc|1|true|yes)
+                want_warp_svc="1"
+                ;;
+            --no-warp-svc|no-warp-svc|wg|none|direct|tunnel|0|false|no)
+                want_warp_svc="0"
+                ;;
+        esac
+    done
+    if [ -z "$want_warp_svc" ]; then
+        if [ "${TUNNEL_MODE:-0}" = "1" ]; then
+            want_warp_svc="0"
+        elif [ -n "${USE_BUILTIN_WARP_WG:-}" ]; then
+            if [ "$USE_BUILTIN_WARP_WG" = "0" ]; then
+                want_warp_svc="1"
+            else
+                want_warp_svc="0"
+            fi
+        elif [ -f "${XRAY_CONFIG:-/etc/xray/config.json}" ] && grep -q '"socks-warp"' "${XRAY_CONFIG:-/etc/xray/config.json}" 2>/dev/null; then
+            want_warp_svc="1"
+        else
+            want_warp_svc="0"
+        fi
+    fi
+
+    local xray_bin="${XRAY_BIN:-/usr/local/bin/xray}"
+    local xray_cfg="${XRAY_CONFIG:-${CONFIG:-/etc/xray/config.json}}"
+    local asset_dir="${XRAY_ASSET_DIR:-/usr/local/share/xray}"
+    local after_line="After=network-online.target nss-lookup.target"
+    local wants_line="Wants=network-online.target"
+    if [ "$want_warp_svc" = "1" ]; then
+        after_line="After=network-online.target nss-lookup.target warp-svc.service"
+        wants_line="Wants=network-online.target warp-svc.service"
+    fi
+
+    mkdir -p "$(dirname "$unit_path")" 2>/dev/null || return 1
+    local tmp_unit="${unit_path}.tmp.$$"
+    cat > "$tmp_unit" << SERVICE
+[Unit]
+Description=Xray Service
+Documentation=https://github.com/xtls
+${after_line}
+${wants_line}
+StartLimitIntervalSec=0
+
+[Service]
+User=root
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+OOMScoreAdjust=-500
+Environment="XRAY_LOCATION_ASSET=${asset_dir}"
+ExecStartPre=${xray_bin} run -test -config ${xray_cfg}
+ExecStart=${xray_bin} run -config ${xray_cfg}
+Restart=always
+RestartSec=3s
+RestartPreventExitStatus=23
+TimeoutStopSec=10s
+LimitNPROC=65535
+LimitNOFILE=524288
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+    chmod 644 "$tmp_unit" 2>/dev/null || true
+    mv -f "$tmp_unit" "$unit_path"
+}
+
+write_xray_openrc_init_common() {
+    local init_path="${XM_XRAY_OPENRC_PATH:-${XM_INITD_DIR:+${XM_INITD_DIR%/}/xray}}"
+    [ -n "$init_path" ] || init_path="/etc/init.d/xray"
+    if [ "$#" -ge 1 ] && [ -n "${1:-}" ]; then
+        case "$1" in
+            */*) init_path="$1" ;;
+        esac
+    fi
+
+    local xray_bin="${XRAY_BIN:-/usr/local/bin/xray}"
+    local xray_cfg="${XRAY_CONFIG:-${CONFIG:-/etc/xray/config.json}}"
+    local asset_dir="${XRAY_ASSET_DIR:-/usr/local/share/xray}"
+    local log_file="${XRAY_LOG_FILE:-/var/log/xray.log}"
+
+    mkdir -p "$(dirname "$init_path")" 2>/dev/null || return 1
+    local tmp_init="${init_path}.tmp.$$"
+    cat > "$tmp_init" << OPENRC_XRAY
+#!/sbin/openrc-run
+description="Xray Service"
+export XRAY_LOCATION_ASSET="${asset_dir}"
+command="${xray_bin}"
+command_args="run -config ${xray_cfg}"
+command_background="yes"
+pidfile="/run/xray.pid"
+output_log="${log_file}"
+error_log="${log_file}"
+rc_ulimit="-n 524288"
+
+depend() {
+    need net
+    after firewall
+}
+
+start_pre() {
+    export XRAY_LOCATION_ASSET="\${XRAY_LOCATION_ASSET:-${asset_dir}}"
+    local _ld _sz=0 _tmp=""
+    _ld=\$(dirname "\$output_log")
+    [ -d "\$_ld" ] || mkdir -p "\$_ld" 2>/dev/null || true
+    if [ -f "\$output_log" ]; then
+        _sz=\$(wc -c < "\$output_log" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        case "\$_sz" in ''|*[!0-9]*) _sz=0 ;; esac
+        if [ "\$_sz" -gt 2097152 ]; then
+            _tmp="\${output_log}.rot.\$\$"
+            if ( umask 077 && tail -c 524288 "\$output_log" > "\$_tmp" ) 2>/dev/null; then
+                chmod 600 "\$_tmp" 2>/dev/null || true
+                mv -f "\$_tmp" "\$output_log" 2>/dev/null || rm -f "\$_tmp" 2>/dev/null || true
+            else
+                rm -f "\$_tmp" 2>/dev/null || true
+            fi
+        fi
+    else
+        ( umask 077 && : > "\$output_log" ) 2>/dev/null || true
+    fi
+    chmod 600 "\$output_log" 2>/dev/null || true
+    rm -f /etc/xray/.stopped 2>/dev/null || true
+    if ! "\$command" run -test -config "${xray_cfg}" >/dev/null 2>&1; then
+        "\$command" run -test -config "${xray_cfg}"
+        return 1
+    fi
+    return 0
+}
+OPENRC_XRAY
+    chmod 755 "$tmp_init" 2>/dev/null || true
+    mv -f "$tmp_init" "$init_path"
+}
+
+write_warp_autoconnect_unit_common() {
+    local cli_bin="${1:-$(command -v warp-cli 2>/dev/null || echo /usr/bin/warp-cli)}"
+    local unit_dir="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+    local unit_path="${2:-${XM_WARP_AUTOCONNECT_UNIT:-${unit_dir%/}/warp-proxy-autoconnect.service}}"
+    mkdir -p "$(dirname "$unit_path")" 2>/dev/null || return 1
+    local tmp_u="${unit_path}.tmp.$$"
+    cat > "$tmp_u" << EOF
+[Unit]
+Description=Cloudflare WARP Proxy Auto Connect
+After=network-online.target warp-svc.service
+Wants=network-online.target
+Requires=warp-svc.service
+PartOf=warp-svc.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30s
+ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec "\$CLI" --accept-tos connect'
+ExecStop=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); "\$CLI" --accept-tos disconnect >/dev/null 2>&1 || true'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target warp-svc.service
+EOF
+    chmod 644 "$tmp_u" 2>/dev/null || true
+    mv -f "$tmp_u" "$unit_path"
+}
+
 wait_cf_metrics_ready_common() {
     local mport="${1:-43121}" timeout_sec="${2:-7}" ticks i
     ticks=$(( timeout_sec * 10 ))

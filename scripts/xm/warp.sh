@@ -800,7 +800,7 @@ _warp_rewrite_config_engine() {
     fi
     local ep_use="${_WARP_ENDPOINT:-162.159.192.1:2408}"
     local v4_cidr="${_WARP_V4:-172.16.0.2}/32"
-    local v6_cidr="${_WARP_V6}/128"
+    local v6_cidr="${_WARP_V6:-}/128"
 
     local tmp_dir tmp_cfg err_out=""
     tmp_dir=$(mktemp -d)
@@ -810,10 +810,10 @@ _warp_rewrite_config_engine() {
         if [ "$target_engine" = "wg" ]; then
             local wg_obj
             wg_obj=$(jq -cn \
-                --arg sk "$_WARP_PRIV_KEY" \
+                --arg sk "${_WARP_PRIV_KEY:-}" \
                 --arg v4 "$v4_cidr" \
                 --arg v6 "$v6_cidr" \
-                --arg pk "$_WARP_PUB_KEY" \
+                --arg pk "${_WARP_PUB_KEY:-}" \
                 --arg ep "$ep_use" \
                 --argjson res "$res_lit" '
                 {
@@ -1163,6 +1163,11 @@ warp_upgrade_pkg() {
     [ "$rc" -eq 0 ] || return "$rc"
 
     cli=$(command -v warp-cli || true)
+    if is_systemd || [ -n "${XM_WARP_AUTOCONNECT_UNIT:-}${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
+        if [ "$(warp_detect_engine_mode)" = "client" ] || [ -f "${XM_WARP_AUTOCONNECT_UNIT:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}/warp-proxy-autoconnect.service}" ]; then
+            _warp_ensure_autoconnect_unit "${cli:-/usr/bin/warp-cli}" 1 || true
+        fi
+    fi
     is_systemd && systemctl restart warp-svc 2>/dev/null || true
     if [ -n "$cli" ]; then
         local _i
@@ -1403,6 +1408,58 @@ warp_set_license() {
     return 0
 }
 
+_warp_ensure_autoconnect_unit() {
+    local cli_bin="${1:-}"
+    local enable_now="${2:-1}"
+    if [ -z "$cli_bin" ]; then
+        cli_bin=$(command -v warp-cli 2>/dev/null || echo "/usr/bin/warp-cli")
+    fi
+    local unit_dir="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+    local unit_path="${XM_WARP_AUTOCONNECT_UNIT:-${unit_dir%/}/warp-proxy-autoconnect.service}"
+    local need_write=0
+    if [ ! -f "$unit_path" ] || \
+       ! grep -qF 'PartOf=warp-svc.service' "$unit_path" 2>/dev/null || \
+       ! grep -qF 'TimeoutStartSec=30s' "$unit_path" 2>/dev/null; then
+        need_write=1
+    fi
+    if [ "$need_write" -eq 1 ]; then
+        mkdir -p "$(dirname "$unit_path")" 2>/dev/null || return 1
+        local tmp_u="${unit_path}.tmp.$$"
+        cat > "$tmp_u" << EOF
+[Unit]
+Description=Cloudflare WARP Proxy Auto Connect
+After=network-online.target warp-svc.service
+Wants=network-online.target
+Requires=warp-svc.service
+PartOf=warp-svc.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30s
+ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec "\$CLI" --accept-tos connect'
+ExecStop=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); "\$CLI" --accept-tos disconnect >/dev/null 2>&1 || true'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target warp-svc.service
+EOF
+        chmod 644 "$tmp_u" 2>/dev/null || true
+        mv -f "$tmp_u" "$unit_path" 2>/dev/null || { rm -f "$tmp_u" 2>/dev/null || true; return 1; }
+        if is_systemd || [ -n "${XM_WARP_AUTOCONNECT_UNIT:-}${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
+            command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ "$enable_now" = "1" ]; then
+        if is_systemd || [ -n "${XM_WARP_AUTOCONNECT_UNIT:-}${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
+            if command -v systemctl >/dev/null 2>&1; then
+                systemctl enable --now warp-proxy-autoconnect.service >/dev/null 2>&1 || \
+                    systemctl enable warp-proxy-autoconnect.service >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+    return 0
+}
+
 warp_manage_mode() {
     if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
     local target="" opt_ep="" opt_lic="" opt_port="" keep_svc=0 auto_yes=0 force_flag=0
@@ -1507,6 +1564,11 @@ warp_manage_mode() {
                 command -v warp-cli >/dev/null 2>&1 && warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
                 systemctl disable --now warp-proxy-autoconnect.service >/dev/null 2>&1 || true
                 systemctl disable --now warp-svc.service >/dev/null 2>&1 || true
+                local _x_unit="${XM_XRAY_UNIT_PATH:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}/xray.service}"
+                if [ -f "$_x_unit" ] && grep -q 'Wants=.*warp-svc\.service' "$_x_unit" 2>/dev/null; then
+                    sed -i 's/^\(Wants=.*\) warp-svc\.service$/\1/; /^Wants=warp-svc\.service$/d' "$_x_unit" 2>/dev/null || true
+                    systemctl daemon-reload >/dev/null 2>&1 || true
+                fi
                 echo -e "${GREEN}✅ 已停止并关闭后台 warp-svc 服务，内存已释放。${PLAIN}"
             fi
         fi
@@ -1569,6 +1631,10 @@ warp_manage_mode() {
             printf '%s\n' "$st_out" | grep -qi "Connected" && break
             sleep 1
         done
+    fi
+
+    if is_systemd || [ -n "${XM_WARP_AUTOCONNECT_UNIT:-}${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
+        _warp_ensure_autoconnect_unit "${cli:-/usr/bin/warp-cli}" 1 || true
     fi
 
     _warp_rewrite_config_engine "client" "$socks_port" 1 || return 1
@@ -2497,17 +2563,28 @@ manage_warp() {
             warp_sync_xray_socks_port "$target_port"
             ;;
         autostart)
-            if [ "$eng" = "wg" ] && [ -z "$cli" ]; then
+            if [ "$eng" = "wg" ] && [ -z "$cli" ] && [ -z "${XM_WARP_AUTOCONNECT_UNIT:-}${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
                 echo -e "${GREEN}ℹ️ 内置 WireGuard 模式随 Xray 服务自动启动，无需单独开启 warp-svc 自启。${PLAIN}"
                 return 0
             fi
+            if ! is_systemd && [ -z "${XM_WARP_AUTOCONNECT_UNIT:-}${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
+                echo -e "${YELLOW}⚠️ 当前环境未运行 Systemd，无法管理 warp-proxy-autoconnect.service（建议执行 'xm warp mode wg' 使用内置免守护进程模式）。${PLAIN}"
+                return 1
+            fi
             case "${1:-}" in
                 on)
+                    command -v systemctl >/dev/null 2>&1 && systemctl enable --now warp-svc.service >/dev/null 2>&1 || true
+                    if ! _warp_ensure_autoconnect_unit "${cli:-/usr/bin/warp-cli}" 0; then
+                        echo -e "${RED}❌ 创建 warp-proxy-autoconnect.service 失败！${PLAIN}"
+                        return 1
+                    fi
                     systemctl enable --now warp-proxy-autoconnect.service
                     echo -e "${GREEN}✅ WARP 开机自启动已开启！${PLAIN}"
                     ;;
                 off)
-                    systemctl disable warp-proxy-autoconnect.service
+                    if [ -f "${XM_WARP_AUTOCONNECT_UNIT:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}/warp-proxy-autoconnect.service}" ]; then
+                        systemctl disable warp-proxy-autoconnect.service
+                    fi
                     echo -e "${YELLOW}⏸️ WARP 开机自动连接已关闭（当前活动连接保持不变；如需立即断开可执行 xm warp stop）！${PLAIN}"
                     ;;
                 *)
