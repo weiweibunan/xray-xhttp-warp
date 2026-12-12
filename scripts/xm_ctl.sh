@@ -26,6 +26,9 @@ HY2_HOP_CONF="/etc/xray/hy2_hop.conf"
 HY2_HOP_SCRIPT="/etc/xray/hy2_hop_apply.sh"
 HY2_HOP_UNIT="/etc/systemd/system/xray-hy2-hop.service"
 HY2_HOP_DEFAULT_RANGE="20000-20999"
+NFT_PORTS_CONF="/etc/xray/nft_ports.conf"
+NFT_PORTS_SCRIPT="/etc/xray/nft_ports_apply.sh"
+NFT_PORTS_UNIT="/etc/systemd/system/xray-nft-ports.service"
 WARP_CACHE_FILE="/etc/xray/warp-tunnel.json"
 ECH_DEFAULT_OUTER_SNI="cloudflare-ech.com"
 ECH_DEFAULT_CF_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
@@ -94,15 +97,43 @@ if _xm_all_modules_present || [ -w "$_XM_MOD_DIR" ] || [ -w "$(dirname "$_XM_MOD
             help|-h|--help) _NEEDS_ROOT=0 ;;
             status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
         esac
+    elif [ "${1:-}" = "ssh" ] || [ "${1:-}" = "ssh-port" ] || [ "${1:-}" = "18" ]; then
+        case "${2:-}" in
+            help|-h|--help|status|info|show) _NEEDS_ROOT=0 ;;
+            *)
+                case "${3:-}" in
+                    help|-h|--help) _NEEDS_ROOT=0 ;;
+                    *)
+                        case "${4:-}" in
+                            help|-h|--help) _NEEDS_ROOT=0 ;;
+                        esac
+                        ;;
+                esac
+                ;;
+        esac
     elif [ "${1:-}" = "migrate" ] || [ "${1:-}" = "export" ] || [ "${1:-}" = "23" ] || \
          [ "${1:-}" = "tunnel" ] || [ "${1:-}" = "8" ] || \
          [ "${1:-}" = "ech" ] || [ "${1:-}" = "tls-ech" ] || [ "${1:-}" = "21" ] || \
          [ "${1:-}" = "hy2" ] || [ "${1:-}" = "hysteria" ] || [ "${1:-}" = "hysteria2" ] || [ "${1:-}" = "20" ] || \
          [ "${1:-}" = "route" ] || [ "${1:-}" = "routes" ] || [ "${1:-}" = "19" ] || \
-         [ "${1:-}" = "ssh" ] || [ "${1:-}" = "ssh-port" ] || [ "${1:-}" = "18" ] || \
-         [ "${1:-}" = "sub" ] || [ "${1:-}" = "subscription" ] || [ "${1:-}" = "22" ]; then
+         [ "${1:-}" = "sub" ] || [ "${1:-}" = "subscription" ] || [ "${1:-}" = "22" ] || \
+         [ "${1:-}" = "geo" ] || [ "${1:-}" = "geo-cron" ] || [ "${1:-}" = "10" ] || \
+         [ "${1:-}" = "cert" ] || [ "${1:-}" = "14" ] || \
+         [ "${1:-}" = "update-script" ] || [ "${1:-}" = "self-update" ] || [ "${1:-}" = "upgrade-script" ] || [ "${1:-}" = "16" ] || \
+         [ "${1:-}" = "reinstall" ] || [ "${1:-}" = "rebuild" ] || [ "${1:-}" = "17" ] || \
+         [ "${1:-}" = "uninstall" ] || [ "${1:-}" = "del" ] || [ "${1:-}" = "24" ]; then
         case "${2:-}" in
             help|-h|--help) _NEEDS_ROOT=0 ;;
+            *)
+                case "${3:-}" in
+                    help|-h|--help) _NEEDS_ROOT=0 ;;
+                    *)
+                        case "${4:-}" in
+                            help|-h|--help) _NEEDS_ROOT=0 ;;
+                        esac
+                        ;;
+                esac
+                ;;
         esac
     fi
 fi
@@ -184,9 +215,9 @@ xm_print_help() {
   warp [子命令] (15)            管理 Cloudflare WARP 客户端或内置 WireGuard 出口
   update-script (16)            在线热更新 xm 管理脚本与子模块
   reinstall [--yes] (17)        保持当前参数一键重装并同步最新配置结构
-  ssh [端口|--help] (18)        SSH 端口修改与仅公钥登录安全加固
+  ssh [子命令|端口] (18)        SSH 安全加固与密钥管理中心 (status|port|key|password|fix-perms|--help)
   route [子命令] (19)           管理分流路由规则与单双栈自适应 (xm route --help)
-  hy2 [子命令] (20)             管理 Hysteria2 协议节点与端口跳跃 (xm hy2 --help)
+  hy2 [子命令] (20)             管理 Hysteria2 节点、端口跳跃自愈与真机自检 (status|test|enable|cc|hop|disable|--help)
   ech [子命令] (21)             管理 TLS ECH 加密 SNI 三开关与自检 (xm ech --help)
   sub [base64|raw|--no-ech](22) 导出全节点聚合订阅串或原始链接列表
   migrate [--help] (23)         导出跨机迁移 / 明文带参重装一键命令
@@ -259,7 +290,11 @@ menu() {
         echo -e " ${GREEN}18.${PLAIN} SSH 端口修改与仅密钥登录加固 (ssh)"
         echo -e " ${GREEN}19.${PLAIN} 管理分流路由与 WARP 多出口 (route)"
         if hy2_get_current_cc_info; then
-            echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启 | ${_HY2_CUR_BADGE}]${PLAIN}"
+            if [ "${_HY2_CUR_HOP_LIVE:-1}" = "0" ]; then
+                echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${YELLOW}[已开启 | ${_HY2_CUR_BADGE}]${PLAIN}"
+            else
+                echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启 | ${_HY2_CUR_BADGE}]${PLAIN}"
+            fi
         else
             echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${YELLOW}[未开启]${PLAIN}"
         fi
@@ -298,7 +333,7 @@ menu() {
             15) manage_warp ;;
             16) update_xm_script 1 ;;
             17) reinstall_keep_params 1 ;;
-            18) manage_ssh ;;
+            18) manage_ssh; continue ;;
             19) manage_routes; continue ;;
             20) manage_hy2; continue ;;
             21) manage_ech; continue ;;
@@ -337,12 +372,12 @@ case "${1:-}" in
     7|uuid) reset_uuid "${2:-}" ;;
     token) shift; update_tunnel_token "$@" ;;
     8|tunnel) shift; manage_native_tunnel "$@" ;;
-    14|cert) manage_cert "${2:-}" ;;
+    14|cert) shift; manage_cert "$@" ;;
     15|warp) shift; manage_warp "$@" ;;
     9|update-core) upgrade_core ;;
     update-cloudflared|upgrade-cloudflared) upgrade_cloudflared ;;
     update-geo) upgrade_geo ;;
-    16|update-script|self-update|upgrade-script) update_xm_script 0 ;;
+    16|update-script|self-update|upgrade-script) shift; update_xm_script 0 "$@" ;;
     17|reinstall|rebuild) shift; reinstall_keep_params 0 "$@" ;;
     23|migrate|export) shift; export_migrate_command "$@" ;;
     10|geo) shift; manage_geo "$@" ;;

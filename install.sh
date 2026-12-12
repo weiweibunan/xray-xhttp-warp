@@ -275,8 +275,8 @@ uninstall_all() {
         warp-cli --accept-tos registration delete 2>/dev/null || true
     fi
     if is_systemd; then
-        systemctl stop warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
-        systemctl disable warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
+        systemctl stop warp-proxy-autoconnect.service warp-svc.service xray-nft-ports.service 2>/dev/null || true
+        systemctl disable warp-proxy-autoconnect.service warp-svc.service xray-nft-ports.service 2>/dev/null || true
         if [ "$_cf_unit_managed" -eq 1 ] || grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
             systemctl stop cloudflared.service 2>/dev/null || true
             systemctl disable cloudflared.service 2>/dev/null || true
@@ -309,17 +309,25 @@ uninstall_all() {
         fi
     fi
     hy2_hop_teardown_common 2>/dev/null || true
+    if [ -x /etc/xray/nft_ports_apply.sh ]; then
+        /etc/xray/nft_ports_apply.sh stop >/dev/null 2>&1 || /etc/xray/nft_ports_apply.sh flush >/dev/null 2>&1 || true
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet xray_nft_ports 2>/dev/null || true
+        nft delete table inet xray_ports 2>/dev/null || true
+    fi
     rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
           /etc/systemd/system/xray.service \
           /etc/systemd/system/xray-geo-update.service \
           /etc/systemd/system/xray-geo-update.timer \
+          /etc/systemd/system/xray-nft-ports.service \
           /etc/apt/sources.list.d/cloudflare-client.list \
           /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \
           /usr/local/bin/warp /usr/bin/warp \
           /usr/local/bin/xm /usr/bin/xm /usr/local/bin/xinfo \
           /usr/local/bin/xray \
           /var/log/xray.log /var/log/xray-geo-update.log \
-          /etc/xray/.cf_maint.lock
+          /etc/xray/.cf_maint.lock /etc/xray/nft_ports*
     if [ "$_cf_has_external" -eq 0 ]; then
         rm -f /usr/local/bin/cloudflared /var/log/cloudflared.log
     else

@@ -1109,6 +1109,48 @@ stop_proc_graceful() {
     sleep 0.2
 }
 
+_core_ensure_hy2_hop_live() {
+    if declare -F hy2_ensure_hop_rules_live >/dev/null 2>&1; then
+        hy2_ensure_hop_rules_live || true
+    elif [ -f "${HY2_HOP_CONF:-/etc/xray/hy2_hop.conf}" ] && [ -x "${HY2_HOP_SCRIPT:-/etc/xray/hy2_hop_apply.sh}" ]; then
+        if grep -qE '^HY2_HOP_ENABLED=["'\'']?1' "${HY2_HOP_CONF:-/etc/xray/hy2_hop.conf}" 2>/dev/null; then
+            "${HY2_HOP_SCRIPT:-/etc/xray/hy2_hop_apply.sh}" start >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+_core_show_hy2_hop_status() {
+    local hop_conf="${HY2_HOP_CONF:-/etc/xray/hy2_hop.conf}" hop_en="" hop_rg="" hop_tg=""
+    if declare -F hy2_load_hop_meta >/dev/null 2>&1; then
+        hy2_load_hop_meta 2>/dev/null || true
+        hop_en="${HY2_HOP_ENABLED:-0}"
+        hop_rg="${HY2_HOP_RANGE:-}"
+        hop_tg="${HY2_HOP_TARGET:-}"
+    elif [ -f "$hop_conf" ]; then
+        hop_en=$(grep -E '^HY2_HOP_ENABLED=' "$hop_conf" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        hop_rg=$(grep -E '^HY2_HOP_RANGE=' "$hop_conf" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        hop_tg=$(grep -E '^HY2_HOP_TARGET=' "$hop_conf" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+    [ "$hop_en" = "1" ] || return 0
+
+    echo -e "\n${CYAN}>>> Hysteria2 端口跳跃内核转发状态:${PLAIN}"
+    local is_live=0
+    if declare -F hy2_is_hop_rule_live >/dev/null 2>&1; then
+        hy2_is_hop_rule_live && is_live=1
+    else
+        if { command -v nft >/dev/null 2>&1 && nft list table inet xray_hy2_hop >/dev/null 2>&1; } || \
+           { command -v iptables >/dev/null 2>&1 && iptables -t nat -S XRAY_HY2_HOP 2>/dev/null | grep -q 'REDIRECT'; } || \
+           { command -v ip6tables >/dev/null 2>&1 && ip6tables -t nat -S XRAY_HY2_HOP 2>/dev/null | grep -q 'REDIRECT'; }; then
+            is_live=1
+        fi
+    fi
+    if [ "$is_live" -eq 1 ]; then
+        echo -e "  ${GREEN}✅ 内核 NAT 转发已生效${PLAIN} (${CYAN}${hop_rg:-20000-20999}/udp -> ${hop_tg:-hy2}/udp${PLAIN})"
+    else
+        echo -e "  ${RED}⚠️ 跳跃规则未生效！${PLAIN}(内核 NAT 规则缺失，可执行 ${GREEN}xm restart${PLAIN} 或 ${GREEN}xm hy2${PLAIN} 自动修复)"
+    fi
+}
+
 start_xray() {
     load_tunnel_meta
     rm -f /etc/xray/.stopped 2>/dev/null || true
@@ -1149,6 +1191,7 @@ start_xray() {
             tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
         fi
     fi
+    _core_ensure_hy2_hop_live
     echo -e "${GREEN}✅ 服务已启动！${PLAIN}"
 }
 
@@ -1194,6 +1237,7 @@ restart_xray_only() {
             return 1
         fi
     fi
+    _core_ensure_hy2_hop_live
     echo -e "${GREEN}✅ Xray 服务已成功重载！${PLAIN}"
 }
 
@@ -1239,6 +1283,7 @@ restart_xray() {
             tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
         fi
     fi
+    _core_ensure_hy2_hop_live
     echo -e "${GREEN}✅ 服务已成功重启！${PLAIN}"
 }
 
@@ -1255,6 +1300,7 @@ status_xray() {
                 journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
             fi
         fi
+        _core_show_hy2_hop_status
     else
         echo -e "${CYAN}>>> 进程运行状态 (容器环境):${PLAIN}"
         local live_x live_cf
@@ -1280,6 +1326,7 @@ status_xray() {
         else
             echo "未检测到 ss / netstat 工具（跳过端口展示）"
         fi
+        _core_show_hy2_hop_status
     fi
 }
 

@@ -1172,10 +1172,34 @@ route_adapt_stack() {
     fi
 }
 
+route_print_help() {
+    echo "用法:"
+    echo "  xm route list                                          查看出站、解析策略与所有分流规则"
+    echo "  xm route add <v6v4|v6|v4|direct|block> <规则...>       添加独立条件 (如: geosite:google 1.2.3.4 in:xhttp-tunnel-in)"
+    echo "  xm route combo <v6v4|v6|v4|direct|block> <条件...>     添加组合条件 AND 规则 (如: v6v4 in:xhttp-tunnel-in geoip:!cn)"
+    echo "  xm route del [出口] <规则...|rule:序号>                移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
+    echo "  xm route move <原序号> <目标序号>                      调整规则匹配优先级顺序"
+    echo "  xm route strategy <AsIs|IPIfNonMatch|IPOnDemand>       切换 routing.domainStrategy"
+    echo "  xm route stack [auto|v4|v6|dual]                       按宿主机单栈/双栈自适应校准直连策略与 WARP 兜底"
+}
+
 manage_routes() {
+    local _rarg
+    for _rarg in "$@"; do
+        case "$_rarg" in
+            help|-h|--help)
+                route_print_help
+                return 0
+                ;;
+        esac
+    done
     local action="${1:-}"
     [ $# -gt 0 ] && shift
     case "$action" in
+        help|-h|--help)
+            route_print_help
+            return 0
+            ;;
         list|ls|show)
             route_list
             ;;
@@ -1236,14 +1260,7 @@ manage_routes() {
             done
             ;;
         *)
-            echo "用法:"
-            echo "  xm route list                                          查看出站、解析策略与所有分流规则"
-            echo "  xm route add <v6v4|v6|v4|direct|block> <规则...>       添加独立条件 (如: geosite:google 1.2.3.4 in:xhttp-tunnel-in)"
-            echo "  xm route combo <v6v4|v6|v4|direct|block> <条件...>     添加组合条件 AND 规则 (如: v6v4 in:xhttp-tunnel-in geoip:!cn)"
-            echo "  xm route del [出口] <规则...|rule:序号>                移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
-            echo "  xm route move <原序号> <目标序号>                      调整规则匹配优先级顺序"
-            echo "  xm route strategy <AsIs|IPIfNonMatch|IPOnDemand>       切换 routing.domainStrategy"
-            echo "  xm route stack [auto|v4|v6|dual]                       按宿主机单栈/双栈自适应校准直连策略与 WARP 兜底"
+            route_print_help
             return 1
             ;;
     esac

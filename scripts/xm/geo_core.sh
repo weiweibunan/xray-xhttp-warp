@@ -412,8 +412,22 @@ set_geo_schedule_cli() {
         return $?
     fi
 
+    local _garg
+    for _garg in "$@"; do
+        case "$_garg" in
+            help|-h|--help)
+                echo "用法: xm geo-cron [daily [小时]|weekly [小时]|days <1-30> [小时]|custom <表达式>|status|off]"
+                return 0
+                ;;
+        esac
+    done
+
     local hh
     case "$mode" in
+        help|-h|--help)
+            echo "用法: xm geo-cron [daily [小时]|weekly [小时]|days <1-30> [小时]|custom <表达式>|status|off]"
+            return 0
+            ;;
         ensure-default|init-default)
             ensure_default_geo_schedule
             ;;
@@ -489,7 +503,17 @@ set_geo_schedule_cli() {
 }
 
 manage_geo() {
-    local sub="${1:-}"
+    local sub="${1:-}" _garg
+    if [ "$sub" != "cron" ] && [ "$sub" != "schedule" ] && [ "$sub" != "timer" ]; then
+        for _garg in "$@"; do
+            case "$_garg" in
+                help|-h|--help)
+                    echo "用法: xm geo [update|cron|status|off]"
+                    return 0
+                    ;;
+            esac
+        done
+    fi
     if [ -z "$sub" ]; then
         echo -e "${BLUE}==================================================${PLAIN}"
         echo -e "${GREEN}      geosite / geoip 规则库更新与定时管理        ${PLAIN}"
@@ -515,6 +539,7 @@ manage_geo() {
         return $?
     fi
     case "$sub" in
+        help|-h|--help) echo "用法: xm geo [update|cron|status|off]"; return 0 ;;
         update|now) upgrade_geo ;;
         cron|schedule|timer) shift; set_geo_schedule_cli "$@" ;;
         status) geo_status_view ;;

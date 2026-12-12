@@ -1,6 +1,16 @@
 #!/bin/bash
 # xm 模块: 配置校验、BBR 网络调优、卸载、热更新、无损重装、跨机迁移导出与 SSL 证书
 
+_xm_etc_dir() {
+    if [ -n "${XM_ETC_DIR:-}" ]; then
+        printf '%s' "${XM_ETC_DIR%/}"
+    elif [ -n "${CONFIG:-}" ]; then
+        dirname "$CONFIG"
+    else
+        printf '/etc/xray'
+    fi
+}
+
 test_config() {
     echo -e "${CYAN}>>> 正在测试配置文件语法合法性...${PLAIN}"
     XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
@@ -152,6 +162,10 @@ uninstall_xray() {
     local auto_yes=0 purge_cert=0 keep_warp=0 _arg confirm=""
     for _arg in "$@"; do
         case "$_arg" in
+            help|-h|--help)
+                echo "用法: xm uninstall [--yes|-y] [--purge-cert] [--keep-warp]"
+                return 0
+                ;;
             --yes|-y) auto_yes=1 ;;
             --purge-cert) purge_cert=1 ;;
             --keep-warp) keep_warp=1 ;;
@@ -191,12 +205,22 @@ uninstall_xray() {
 
     stop_xray
     hy2_hop_teardown
+    if [ -x /etc/xray/nft_ports_apply.sh ]; then
+        /etc/xray/nft_ports_apply.sh stop >/dev/null 2>&1 || /etc/xray/nft_ports_apply.sh flush >/dev/null 2>&1 || true
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet xray_nft_ports 2>/dev/null || true
+        nft delete table inet xray_ports 2>/dev/null || true
+    fi
     disable_geo_schedule 1
     pkill -x xray 2>/dev/null || true
     [ "$_cf_has_external" -eq 0 ] && pkill -x cloudflared 2>/dev/null || true
     if is_systemd; then
         systemctl disable xray 2>/dev/null || true
         rm -f /etc/systemd/system/xray.service
+        systemctl stop xray-nft-ports.service 2>/dev/null || true
+        systemctl disable xray-nft-ports.service 2>/dev/null || true
+        rm -f /etc/systemd/system/xray-nft-ports.service
         if [ "$_cf_unit_managed" -eq 1 ]; then
             systemctl stop cloudflared 2>/dev/null || true
             systemctl disable cloudflared 2>/dev/null || true
@@ -209,7 +233,7 @@ uninstall_xray() {
         rm -f /etc/init.d/cloudflared
     fi
     cleanup_autostart_hooks
-    rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
+    rm -f /etc/xray/.cf_maint.lock /etc/xray/nft_ports* 2>/dev/null || true
     if [ -d /etc/xray ]; then
         find /etc/xray -mindepth 1 -maxdepth 1 ! -name cert -exec rm -rf {} + 2>/dev/null || true
         rmdir /etc/xray 2>/dev/null || true
@@ -288,6 +312,16 @@ uninstall_xray() {
 
 update_xm_script() {
     local from_menu="${1:-0}"
+    [ $# -gt 0 ] && shift
+    local _uarg
+    for _uarg in "$@"; do
+        case "$_uarg" in
+            help|-h|--help)
+                echo "用法: xm update-script"
+                return 0
+                ;;
+        esac
+    done
     local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
     local target_mod_dir="${XM_LIB_DIR:-/usr/local/lib/xm}"
     local tmp_dir _cb _m
@@ -345,6 +379,10 @@ reinstall_keep_params() {
     local auto_yes=0 _a
     for _a in "$@"; do
         case "$_a" in
+            help|-h|--help)
+                echo "用法: xm reinstall [--yes|-y]"
+                return 0
+                ;;
             --yes|-y) auto_yes=1 ;;
         esac
     done
@@ -855,7 +893,15 @@ cert_apply_to_config() {
 }
 
 manage_cert() {
-    local sub="${1:-}"
+    local sub="${1:-}" _arg
+    for _arg in "$@"; do
+        case "$_arg" in
+            help|-h|--help)
+                echo "用法: xm cert [status|issue|renew]"
+                return 0
+                ;;
+        esac
+    done
     local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
     load_tunnel_meta
 

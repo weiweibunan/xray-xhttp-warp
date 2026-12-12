@@ -21,6 +21,9 @@ HY2_HOP_CONF="/etc/xray/hy2_hop.conf"
 HY2_HOP_SCRIPT="/etc/xray/hy2_hop_apply.sh"
 HY2_HOP_UNIT="/etc/systemd/system/xray-hy2-hop.service"
 HY2_HOP_DEFAULT_RANGE="20000-20999"
+NFT_PORTS_CONF="${NFT_PORTS_CONF:-/etc/xray/nft_ports.conf}"
+NFT_PORTS_SCRIPT="${NFT_PORTS_SCRIPT:-/etc/xray/nft_ports_apply.sh}"
+NFT_PORTS_UNIT="${NFT_PORTS_UNIT:-/etc/systemd/system/xray-nft-ports.service}"
 ECH_DEFAULT_OUTER_SNI="cloudflare-ech.com"
 ECH_DEFAULT_CF_CONFIG="cloudflare-ech.com+https://dns.alidns.com/dns-query"
 
@@ -1785,26 +1788,226 @@ resolve_free_port() {
     RESOLVED_PORT="$port"
 }
 
+_fw_common_parse_args() {
+    _FW_PROTO=""
+    _FW_SEGS=()
+    local a1 a2 raw_ports=""
+    a1=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    a2=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    if [ "$a1" = "tcp" ] || [ "$a1" = "udp" ]; then
+        _FW_PROTO="$a1"
+        raw_ports="$a2"
+    elif [ "$a2" = "tcp" ] || [ "$a2" = "udp" ]; then
+        _FW_PROTO="$a2"
+        raw_ports="$a1"
+    else
+        return 1
+    fi
+    [ -n "$raw_ports" ] || return 1
+    local IFS=',' seg s e
+    for seg in $raw_ports; do
+        seg="${seg//:/-}"
+        if [[ "$seg" =~ ^[0-9]+$ ]]; then
+            [ "$seg" -ge 1 ] && [ "$seg" -le 65535 ] || return 1
+            _FW_SEGS+=("$seg")
+        elif [[ "$seg" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            s="${BASH_REMATCH[1]}"; e="${BASH_REMATCH[2]}"
+            [ "$s" -ge 1 ] && [ "$e" -le 65535 ] && [ "$s" -le "$e" ] || return 1
+            _FW_SEGS+=("${s}-${e}")
+        else
+            return 1
+        fi
+    done
+    [ "${#_FW_SEGS[@]}" -gt 0 ]
+}
+
+_fw_common_resolve_nft_paths() {
+    local base_etc="/etc/xray"
+    if [ -n "${XM_ETC_DIR:-}" ]; then
+        base_etc="$XM_ETC_DIR"
+    elif [ -n "${XRAY_CONFIG:-}" ] && [ "$XRAY_CONFIG" != "/etc/xray/config.json" ]; then
+        base_etc=$(dirname "$XRAY_CONFIG")
+    elif [ -n "${CONFIG:-}" ] && [ "$CONFIG" != "/etc/xray/config.json" ]; then
+        base_etc=$(dirname "$CONFIG")
+    fi
+    if [ -n "${NFT_PORTS_CONF:-}" ] && { [ "$NFT_PORTS_CONF" != "/etc/xray/nft_ports.conf" ] || [ "$base_etc" = "/etc/xray" ]; }; then
+        _FW_NFT_CONF="$NFT_PORTS_CONF"
+    else
+        _FW_NFT_CONF="${base_etc}/nft_ports.conf"
+    fi
+    if [ -n "${NFT_PORTS_SCRIPT:-}" ] && { [ "$NFT_PORTS_SCRIPT" != "/etc/xray/nft_ports_apply.sh" ] || [ "$base_etc" = "/etc/xray" ]; }; then
+        _FW_NFT_SCRIPT="$NFT_PORTS_SCRIPT"
+    else
+        _FW_NFT_SCRIPT="${base_etc}/nft_ports_apply.sh"
+    fi
+    _FW_NFT_UNIT="${NFT_PORTS_UNIT:-/etc/systemd/system/xray-nft-ports.service}"
+}
+
+_fw_common_retrigger_hy2_hop() {
+    local hop_sh="${HY2_HOP_SCRIPT:-/etc/xray/hy2_hop_apply.sh}"
+    if [ -x "$hop_sh" ]; then
+        "$hop_sh" start >/dev/null 2>&1 || true
+    fi
+}
+
+_fw_common_ensure_nft_persistence() {
+    _fw_common_resolve_nft_paths
+    mkdir -p "$(dirname "$_FW_NFT_SCRIPT")"
+    cat > "$_FW_NFT_SCRIPT" << 'NFT_APPLY_EOF'
+#!/bin/bash
+export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "/etc/xray")
+CONF="${NFT_PORTS_CONF:-${SELF_DIR}/nft_ports.conf}"
+ACTION="${1:-start}"
+
+command -v nft >/dev/null 2>&1 || exit 0
+[ -f "$CONF" ] || exit 0
+
+nft_rs=$(nft list ruleset 2>/dev/null || true)
+[ -n "$nft_rs" ] || exit 0
+
+nft_targets=$(printf '%s\n' "$nft_rs" | awk '
+    /^table[[:space:]]+/ { fam=$2; tbl=$3; gsub(/\{/,"",tbl); in_chn=0 }
+    /^[[:space:]]*chain[[:space:]]+/ { chn=$2; gsub(/\{/,"",chn); in_chn=1; is_in=0; has_drop=0 }
+    in_chn && /type[[:space:]]+filter[[:space:]]+hook[[:space:]]+input/ {
+        is_in=1
+        if ($0 ~ /policy[[:space:]]+(drop|reject)/) has_drop=1
+    }
+    in_chn && is_in && /(^|[[:space:]])(drop|reject)([[:space:];]|$)/ { has_drop=1 }
+    in_chn && /^[[:space:]]*\}/ {
+        if (is_in && has_drop && (fam == "inet" || fam == "ip" || fam == "ip6") && tbl != "" && tbl != "xray_hy2_hop" && tbl != "firewalld" && tbl !~ /^ufw/ && chn != "") {
+            print fam, tbl, chn
+        }
+        in_chn=0
+    }
+')
+[ -n "$nft_targets" ] || exit 0
+
+if [ "$ACTION" = "stop" ] || [ "$ACTION" = "flush" ]; then
+    while read -r proto seg; do
+        [[ "$proto" =~ ^(tcp|udp)$ ]] && [[ "$seg" =~ ^[0-9]+(-[0-9]+)?$ ]] || continue
+        while read -r fam tbl chn; do
+            [ -n "$fam" ] && [ -n "$tbl" ] && [ -n "$chn" ] || continue
+            handles=$(nft -a list chain "$fam" "$tbl" "$chn" 2>/dev/null | awk -v p="$proto" -v s="$seg" '
+                $0 ~ ("(^|[[:space:]])" p "[[:space:]]+dport[[:space:]]+" s "[[:space:]]+accept([[:space:];]|$)") {
+                    for (i = 1; i <= NF; i++) if ($i == "handle" && (i + 1) <= NF) print $(i + 1)
+                }
+            ' || true)
+            for h in $handles; do
+                nft delete rule "$fam" "$tbl" "$chn" handle "$h" >/dev/null 2>&1 || true
+            done
+        done <<< "$nft_targets"
+    done < "$CONF"
+    exit 0
+fi
+
+nft_ok=0
+nft_fail=0
+while read -r fam tbl chn; do
+    [ -n "$fam" ] && [ -n "$tbl" ] && [ -n "$chn" ] || continue
+    chain_txt=$(nft list chain "$fam" "$tbl" "$chn" 2>/dev/null || true)
+    while read -r proto seg; do
+        [[ "$proto" =~ ^(tcp|udp)$ ]] && [[ "$seg" =~ ^[0-9]+(-[0-9]+)?$ ]] || continue
+        if printf '%s\n' "$chain_txt" | grep -qE "(^|[[:space:]])${proto}[[:space:]]+dport[[:space:]]+${seg}[[:space:]]+accept([[:space:];]|$)"; then
+            nft_ok=1
+        elif nft insert rule "$fam" "$tbl" "$chn" "$proto" dport "$seg" accept >/dev/null 2>&1; then
+            nft_ok=1
+        else
+            nft_fail=1
+        fi
+    done < "$CONF"
+done <<< "$nft_targets"
+
+if [ "$nft_fail" -eq 1 ]; then
+    exit 2
+fi
+if [ "$nft_ok" -eq 1 ] && [ "${NFT_APPLY_VERBOSE:-0}" = "1" ]; then
+    echo "APPLIED"
+fi
+exit 0
+NFT_APPLY_EOF
+    chmod 755 "$_FW_NFT_SCRIPT"
+
+    if is_systemd && [ -w "$(dirname "$_FW_NFT_UNIT")" ]; then
+        cat > "$_FW_NFT_UNIT" << UNIT_EOF
+[Unit]
+Description=Xray & SSH Managed nftables Input Port Allowances
+After=network-pre.target nftables.service
+PartOf=nftables.service
+Before=xray.service
+
+[Service]
+Type=oneshot
+ExecStart=${_FW_NFT_SCRIPT} start
+ExecStop=${_FW_NFT_SCRIPT} stop
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable "$(basename "$_FW_NFT_UNIT")" >/dev/null 2>&1 || true
+    fi
+}
+
+_fw_common_nft_conf_upsert() {
+    local proto="$1" seg="$2"
+    _fw_common_resolve_nft_paths
+    mkdir -p "$(dirname "$_FW_NFT_CONF")"
+    local tmp_f
+    tmp_f=$(umask 077 && mktemp "${_FW_NFT_CONF}.XXXXXX")
+    {
+        [ -f "$_FW_NFT_CONF" ] && awk 'NF>=2 && ($1=="tcp" || $1=="udp") && $2 ~ /^[0-9]+(-[0-9]+)?$/ {print $1, $2}' "$_FW_NFT_CONF" 2>/dev/null || true
+        printf '%s %s\n' "$proto" "$seg"
+    } | awk '!seen[$1 " " $2]++' > "$tmp_f"
+    chmod 600 "$tmp_f"
+    mv -f "$tmp_f" "$_FW_NFT_CONF"
+}
+
+_fw_common_nft_conf_remove() {
+    local proto="$1" seg="$2"
+    _fw_common_resolve_nft_paths
+    [ -f "$_FW_NFT_CONF" ] || return 0
+    local tmp_f
+    tmp_f=$(umask 077 && mktemp "${_FW_NFT_CONF}.XXXXXX")
+    awk -v p="$proto" -v s="$seg" 'NF>=2 && !($1==p && $2==s) {print $1, $2}' "$_FW_NFT_CONF" 2>/dev/null > "$tmp_f" || true
+    chmod 600 "$tmp_f"
+    mv -f "$tmp_f" "$_FW_NFT_CONF"
+}
+
 open_firewall_port() {
-    local proto="$1"
-    local port="$2"
+    _fw_common_parse_args "${1:-}" "${2:-}" || return 1
+    local proto="$_FW_PROTO" seg seg_c line_num line6_num
+    local -a segs=("${_FW_SEGS[@]}")
+
     if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
+        for seg in "${segs[@]}"; do
+            ufw allow "${seg//-/:}/${proto}" >/dev/null 2>&1 || true
+        done
+        _fw_common_retrigger_hy2_hop
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        firewall-cmd --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 || true
+        for seg in "${segs[@]}"; do
+            firewall-cmd --add-port="${seg}/${proto}" --permanent >/dev/null 2>&1 || true
+        done
         firewall-cmd --reload >/dev/null 2>&1 || true
+        _fw_common_retrigger_hy2_hop
     else
         if command -v iptables >/dev/null 2>&1; then
             if iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-                if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
-                    local line_num
-                    line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="0.0.0.0/0" && $5=="0.0.0.0/0" {print $1; exit}')
-                    [ -z "$line_num" ] && line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
-                    if [ -n "$line_num" ]; then
-                        iptables -I INPUT "$line_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                    else
-                        iptables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                local v4_changed=0
+                for seg in "${segs[@]}"; do
+                    seg_c="${seg//-/:}"
+                    if ! iptables -C INPUT -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null; then
+                        line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="0.0.0.0/0" && ($5=="0.0.0.0" || $5=="0.0.0.0/0") {print $1; exit}')
+                        [ -z "$line_num" ] && line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
+                        if [ -n "$line_num" ]; then
+                            iptables -I INPUT "$line_num" -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null && v4_changed=1 || true
+                        else
+                            iptables -A INPUT -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null && v4_changed=1 || true
+                        fi
                     fi
+                done
+                if [ "$v4_changed" -eq 1 ]; then
                     if command -v netfilter-persistent >/dev/null 2>&1; then
                         netfilter-persistent save >/dev/null 2>&1 || true
                     elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then
@@ -1815,15 +2018,20 @@ open_firewall_port() {
         fi
         if command -v ip6tables >/dev/null 2>&1; then
             if ip6tables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-                if ! ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
-                    local line6_num
-                    line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="::/0" && $5=="::/0" {print $1; exit}')
-                    [ -z "$line6_num" ] && line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
-                    if [ -n "$line6_num" ]; then
-                        ip6tables -I INPUT "$line6_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
-                    else
-                        ip6tables -A INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+                local v6_changed=0
+                for seg in "${segs[@]}"; do
+                    seg_c="${seg//-/:}"
+                    if ! ip6tables -C INPUT -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null; then
+                        line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="::/0" && $5=="::/0" {print $1; exit}')
+                        [ -z "$line6_num" ] && line6_num=$(ip6tables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
+                        if [ -n "$line6_num" ]; then
+                            ip6tables -I INPUT "$line6_num" -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null && v6_changed=1 || true
+                        else
+                            ip6tables -A INPUT -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null && v6_changed=1 || true
+                        fi
                     fi
+                done
+                if [ "$v6_changed" -eq 1 ]; then
                     if command -v netfilter-persistent >/dev/null 2>&1; then
                         netfilter-persistent save >/dev/null 2>&1 || true
                     elif [ -d /etc/iptables ] && command -v ip6tables-save >/dev/null 2>&1; then
@@ -1831,6 +2039,108 @@ open_firewall_port() {
                     fi
                 fi
             fi
+        fi
+        # 独立于 iptables 评估并持久化 nftables 入站放行规则（防止双栈/多基链环境下 nft 主表拦截及重载/重启丢失）
+        if command -v nft >/dev/null 2>&1; then
+            for seg in "${segs[@]}"; do
+                _fw_common_nft_conf_upsert "$proto" "$seg"
+            done
+            _fw_common_ensure_nft_persistence
+            NFT_PORTS_CONF="$_FW_NFT_CONF" "$_FW_NFT_SCRIPT" start >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+close_firewall_port() {
+    _fw_common_parse_args "${1:-}" "${2:-}" || return 1
+    local proto="$_FW_PROTO" seg seg_c
+    local -a segs=("${_FW_SEGS[@]}")
+
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
+        for seg in "${segs[@]}"; do
+            ufw delete allow "${seg//-/:}/${proto}" >/dev/null 2>&1 || true
+        done
+        _fw_common_retrigger_hy2_hop
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        local changed=0
+        for seg in "${segs[@]}"; do
+            firewall-cmd --remove-port="${seg}/${proto}" --permanent >/dev/null 2>&1 && changed=1 || true
+        done
+        if [ "$changed" -eq 1 ]; then
+            firewall-cmd --reload >/dev/null 2>&1 || true
+            _fw_common_retrigger_hy2_hop
+        fi
+    else
+        if command -v iptables >/dev/null 2>&1; then
+            local v4_rm=0 _g4=0
+            for seg in "${segs[@]}"; do
+                seg_c="${seg//-/:}"
+                _g4=0
+                while [ "$_g4" -lt 16 ] && iptables -D INPUT -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null; do
+                    v4_rm=1
+                    _g4=$((_g4 + 1))
+                done
+            done
+            if [ "$v4_rm" -eq 1 ]; then
+                if command -v netfilter-persistent >/dev/null 2>&1; then
+                    netfilter-persistent save >/dev/null 2>&1 || true
+                elif [ -d /etc/iptables ] && command -v iptables-save >/dev/null 2>&1; then
+                    iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+                fi
+            fi
+        fi
+        if command -v ip6tables >/dev/null 2>&1; then
+            local v6_rm=0 _g6=0
+            for seg in "${segs[@]}"; do
+                seg_c="${seg//-/:}"
+                _g6=0
+                while [ "$_g6" -lt 16 ] && ip6tables -D INPUT -p "$proto" --dport "$seg_c" -j ACCEPT 2>/dev/null; do
+                    v6_rm=1
+                    _g6=$((_g6 + 1))
+                done
+            done
+            if [ "$v6_rm" -eq 1 ]; then
+                if command -v netfilter-persistent >/dev/null 2>&1; then
+                    netfilter-persistent save >/dev/null 2>&1 || true
+                elif [ -d /etc/iptables ] && command -v ip6tables-save >/dev/null 2>&1; then
+                    ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+                fi
+            fi
+        fi
+        if command -v nft >/dev/null 2>&1; then
+            local nft_rs nft_targets fam tbl chn handles h
+            nft_rs=$(nft list ruleset 2>/dev/null || true)
+            if [ -n "$nft_rs" ]; then
+                nft_targets=$(printf '%s\n' "$nft_rs" | awk '
+                    /^table[[:space:]]+/ { fam=$2; tbl=$3; gsub(/\{/,"",tbl); in_chn=0 }
+                    /^[[:space:]]*chain[[:space:]]+/ { chn=$2; gsub(/\{/,"",chn); in_chn=1; is_in=0 }
+                    in_chn && /type[[:space:]]+filter[[:space:]]+hook[[:space:]]+input/ { is_in=1 }
+                    in_chn && /^[[:space:]]*\}/ {
+                        if (is_in && (fam == "inet" || fam == "ip" || fam == "ip6") && tbl != "" && tbl != "xray_hy2_hop" && tbl != "firewalld" && tbl !~ /^ufw/ && chn != "") {
+                            print fam, tbl, chn
+                        }
+                        in_chn=0
+                    }
+                ')
+                if [ -n "$nft_targets" ]; then
+                    for seg in "${segs[@]}"; do
+                        while read -r fam tbl chn; do
+                            [ -n "$fam" ] && [ -n "$tbl" ] && [ -n "$chn" ] || continue
+                            handles=$(nft -a list chain "$fam" "$tbl" "$chn" 2>/dev/null | awk -v p="$proto" -v s="$seg" '
+                                $0 ~ ("(^|[[:space:]])" p "[[:space:]]+dport[[:space:]]+" s "[[:space:]]+accept([[:space:];]|$)") {
+                                    for (i = 1; i <= NF; i++) if ($i == "handle" && (i + 1) <= NF) print $(i + 1)
+                                }
+                            ' || true)
+                            for h in $handles; do
+                                nft delete rule "$fam" "$tbl" "$chn" handle "$h" >/dev/null 2>&1 || true
+                            done
+                        done <<< "$nft_targets"
+                    done
+                fi
+            fi
+            for seg in "${segs[@]}"; do
+                _fw_common_nft_conf_remove "$proto" "$seg"
+            done
         fi
     fi
 }
@@ -1881,18 +2191,7 @@ hy2_hop_teardown_common() {
         nft delete table inet xray_hy2_hop 2>/dev/null || true
     fi
     if [ -n "$prev_range" ]; then
-        local IFS=','
-        if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
-            for seg in $prev_range; do
-                ufw delete allow "${seg//-/:}/udp" >/dev/null 2>&1 || true
-            done
-        elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-            local changed=0
-            for seg in $prev_range; do
-                firewall-cmd --remove-port="${seg}/udp" --permanent >/dev/null 2>&1 && changed=1
-            done
-            [ "$changed" -eq 1 ] && firewall-cmd --reload >/dev/null 2>&1 || true
-        fi
+        close_firewall_port "$prev_range" udp || true
     fi
     rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
 }
@@ -1932,19 +2231,7 @@ hy2_hop_setup_common() {
         prev_rg=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
     fi
     if [ -n "$prev_rg" ] && [ "$prev_rg" != "$norm_range" ]; then
-        if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
-            for seg in $prev_rg; do ufw delete allow "${seg//-/:}/udp" >/dev/null 2>&1 || true; done
-        elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-            for seg in $prev_rg; do firewall-cmd --remove-port="${seg}/udp" --permanent >/dev/null 2>&1 || true; done
-            firewall-cmd --reload >/dev/null 2>&1 || true
-        fi
-    fi
-
-    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
-        for seg in $norm_range; do ufw allow "${seg//-/:}/udp" >/dev/null 2>&1 || true; done
-    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        for seg in $norm_range; do firewall-cmd --add-port="${seg}/udp" --permanent >/dev/null 2>&1 || true; done
-        firewall-cmd --reload >/dev/null 2>&1 || true
+        close_firewall_port "$prev_rg" udp || true
     fi
 
     mkdir -p "$(dirname "$HY2_HOP_CONF")"
@@ -2086,11 +2373,15 @@ HOP_SCRIPT
         return 1
     fi
 
+    open_firewall_port udp "$target_port" || true
+    open_firewall_port udp "$norm_range" || true
+
     if is_systemd; then
         cat > "$HY2_HOP_UNIT" << UNIT_EOF
 [Unit]
 Description=Xray Hysteria2 UDP Port Hopping Redirect Rules
 After=network-pre.target ufw.service firewalld.service netfilter-persistent.service iptables.service ip6tables.service nftables.service
+PartOf=firewalld.service nftables.service netfilter-persistent.service ufw.service
 Before=xray.service
 
 [Service]
