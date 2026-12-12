@@ -35,6 +35,8 @@ GEO_TIMER="/etc/systemd/system/xray-geo-update.timer"
 GEO_SERVICE="/etc/systemd/system/xray-geo-update.service"
 GEO_LOG="/var/log/xray-geo-update.log"
 GEO_CRON_TAG="# xray-xhttp-warp-geo-update"
+GEO_CRON_CONF="/etc/xray/geo-cron.conf"
+GEO_DEFAULT_HOUR="23"
 
 _NEEDS_ROOT=1
 if [ "$_CALLER_NAME" = "warp" ]; then
@@ -485,8 +487,9 @@ show_info() {
     hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
     if [ -n "$hy2_uri" ]; then
         hy2_port=$(get_inbound_field "hysteria2-in" "port")
+        hy2_get_current_cc_info
         echo -e "--------------------------------------------------"
-        echo -e "${GREEN}⚡ 附加节点：【Hysteria2 - UDP 加速 (${hy2_port:-18443}/udp)】${PLAIN}(默认 BBR 防断流/抗弱网丢包/共用分流规则)"
+        echo -e "${GREEN}⚡ 附加节点：【Hysteria2 - UDP 加速 (${hy2_port:-18443}/udp)】${PLAIN}(当前: ${CYAN}${_HY2_CUR_BADGE}${PLAIN} / 防断流抗丢包 / 共用分流规则)"
         echo -e "${YELLOW}${hy2_uri}${PLAIN}"
     fi
     echo -e "${BLUE}==================================================${PLAIN}"
@@ -1938,6 +1941,60 @@ hy2_build_share_uri() {
     fi
 }
 
+hy2_get_current_cc_info() {
+    _HY2_CUR_KEY="none"
+    _HY2_CUR_BADGE="未开启"
+    _HY2_CUR_DETAIL="未开启 Hysteria2 节点"
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 1
+    local hy2_json cc_mode bbr_prof brutal_up brutal_down up_num down_num
+    hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
+    [ -n "$hy2_json" ] || return 1
+
+    cc_mode=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty' 2>/dev/null || true)
+    bbr_prof=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty' 2>/dev/null || true)
+    brutal_up=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty' 2>/dev/null || true)
+    brutal_down=$(echo "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty' 2>/dev/null || true)
+    up_num=$(printf '%s' "$brutal_up" | grep -oE '[0-9]+' | head -n1 || true)
+    down_num=$(printf '%s' "$brutal_down" | grep -oE '[0-9]+' | head -n1 || true)
+
+    if [ "$cc_mode" = "reno" ]; then
+        _HY2_CUR_KEY="reno"
+        _HY2_CUR_BADGE="Reno"
+        _HY2_CUR_DETAIL="Reno 传统丢包退避 (极度保守)"
+    elif [ "$cc_mode" != "bbr" ] && { [ -n "$brutal_up" ] || [ -n "$brutal_down" ]; }; then
+        _HY2_CUR_KEY="brutal"
+        if [ -n "$up_num" ] && [ -n "$down_num" ]; then
+            _HY2_CUR_BADGE="Brutal ${up_num}/${down_num}Mbps"
+        else
+            _HY2_CUR_BADGE="Brutal ${brutal_up:-?}/${brutal_down:-?}"
+        fi
+        _HY2_CUR_DETAIL="Brutal 恒定发包 (上行 ${brutal_up:-默认} / 下行 ${brutal_down:-默认})"
+    elif [ "$cc_mode" = "bbr" ]; then
+        case "$bbr_prof" in
+            conservative)
+                _HY2_CUR_KEY="conservative"
+                _HY2_CUR_BADGE="BBR-conservative"
+                _HY2_CUR_DETAIL="BBR - conservative (保守稳健 / 超调抑制与队列排空)"
+                ;;
+            aggressive)
+                _HY2_CUR_KEY="aggressive"
+                _HY2_CUR_BADGE="BBR-aggressive"
+                _HY2_CUR_DETAIL="BBR - aggressive (激进抢占 / 3.0x 爬坡与 2.5x 窗口)"
+                ;;
+            *)
+                _HY2_CUR_KEY="standard"
+                _HY2_CUR_BADGE="BBR-standard"
+                _HY2_CUR_DETAIL="BBR - standard (默认综合均衡，防测速断流)"
+                ;;
+        esac
+    else
+        _HY2_CUR_KEY="default"
+        _HY2_CUR_BADGE="默认协商"
+        _HY2_CUR_DETAIL="默认协商 (未显式锁定 BBR，建议锁定 BBR-standard)"
+    fi
+    return 0
+}
+
 hy2_show_status() {
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG！${PLAIN}"; return 1; }
     if ! command -v jq >/dev/null 2>&1; then
@@ -2255,14 +2312,27 @@ hy2_enable() {
         esac
     elif [ "$auto_yes" -ne 1 ]; then
         local _cur_desc="BBR (${target_bbr_prof:-standard})"
+        local _m1="" _m2="" _m3="" _m4="" _mb=""
         [ "$target_cc" = "reno" ] && _cur_desc="Reno"
         [ "$target_cc" = "brutal" ] && _cur_desc="Brutal ${brutal_raw} Mbps"
+        if [ -n "$cur_hy2_json" ]; then
+            case "${target_cc}:${target_bbr_prof}" in
+                bbr:conservative) _m2=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+                bbr:aggressive)   _m3=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+                reno:*)           _m4=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+                brutal:*)         _mb=" ${YELLOW}👈 [当前方案: ${brutal_raw} Mbps]${PLAIN}" ;;
+                *)                _m1=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+            esac
+        fi
         echo -e "${CYAN}📌 选择 Hysteria2 服务端拥塞控制算法 / BBR 档位:${PLAIN}"
-        echo -e "   ${GREEN}1)${PLAIN} BBR - standard     ${GREEN}[默认推荐]${PLAIN} 综合吞吐与延迟最均衡，防测速后断流（常规 VPS 首选）"
-        echo -e "   ${GREEN}2)${PLAIN} BBR - conservative ${CYAN}[保守稳健]${PLAIN} 开启超调抑制与队列排空（晚高峰 QoS 敏感 / 限速小鸡推荐）"
-        echo -e "   ${GREEN}3)${PLAIN} BBR - aggressive   ${YELLOW}[激进抢占]${PLAIN} 3.0x 爬坡与 2.5x 窗口（高随机丢包且带宽宽裕线路适用）"
-        echo -e "   ${GREEN}4)${PLAIN} Reno 传统算法      ${CYAN}[极度保守]${PLAIN} 遇丢包立即减半降速（仅零丢包专线或兼容性排障适用）"
-        echo -e "   ${GREEN}*)${PLAIN} Brutal 恒定发包    直接输入 ${YELLOW}上行/下行${PLAIN} 数字（如 ${YELLOW}30/200${PLAIN}，须 ≤ 真实瓶颈 80%）"
+        if [ -n "$cur_hy2_json" ]; then
+            echo -e "   当前方案: ${GREEN}${_cur_desc}${PLAIN}"
+        fi
+        echo -e "   ${GREEN}1)${PLAIN} BBR - standard     ${GREEN}[默认推荐]${PLAIN} 综合吞吐与延迟最均衡，防测速后断流（常规 VPS 首选）${_m1}"
+        echo -e "   ${GREEN}2)${PLAIN} BBR - conservative ${CYAN}[保守稳健]${PLAIN} 开启超调抑制与队列排空（晚高峰 QoS 敏感 / 限速小鸡推荐）${_m2}"
+        echo -e "   ${GREEN}3)${PLAIN} BBR - aggressive   ${YELLOW}[激进抢占]${PLAIN} 3.0x 爬坡与 2.5x 窗口（高随机丢包且带宽宽裕线路适用）${_m3}"
+        echo -e "   ${GREEN}4)${PLAIN} Reno 传统算法      ${CYAN}[极度保守]${PLAIN} 遇丢包立即减半降速（仅零丢包专线或兼容性排障适用）${_m4}"
+        echo -e "   ${GREEN}*)${PLAIN} Brutal 恒定发包    直接输入 ${YELLOW}上行/下行${PLAIN} 数字（如 ${YELLOW}30/200${PLAIN}，须 ≤ 真实瓶颈 80%）${_mb}"
         local cc_in=""
         if [ -n "$cur_hy2_json" ]; then
             read_tty -p "请输入选项 [1-4 或 上行/下行，直接回车保持 ${_cur_desc}]: " cc_in || cc_in=""
@@ -2542,22 +2612,46 @@ hy2_set_cc() {
         return 1
     fi
 
+    hy2_get_current_cc_info || true
+    local prev_badge="${_HY2_CUR_BADGE}" prev_key="${_HY2_CUR_KEY}" prev_detail="${_HY2_CUR_DETAIL}"
+
     local arg1="${1:-}" arg2="${2:-}"
     if [ -z "$arg1" ]; then
+        local m1="" m2="" m3="" m4="" m5=""
+        case "$prev_key" in
+            standard)     m1=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+            conservative) m2=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+            aggressive)   m3=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+            brutal)       m4=" ${YELLOW}👈 [当前方案: ${prev_badge}]${PLAIN}" ;;
+            reno)         m5=" ${YELLOW}👈 [当前方案]${PLAIN}" ;;
+        esac
         echo ""
         echo -e "${CYAN}选择 Hysteria2 服务端拥塞控制算法 / BBR 档位:${PLAIN}"
-        echo -e "  ${GREEN}1.${PLAIN} BBR - standard     ${GREEN}[默认推荐]${PLAIN} 综合性能最均衡，高吞吐且不触发测速断流（常规 VPS 首选）"
-        echo -e "  ${GREEN}2.${PLAIN} BBR - conservative ${CYAN}[保守稳健]${PLAIN} 超调检测+队列排空，突发最小（晚高峰敏感线路 / 限速小鸡推荐）"
-        echo -e "  ${GREEN}3.${PLAIN} BBR - aggressive   ${YELLOW}[激进抢占]${PLAIN} 3.0x 爬坡与 2.5x 窗口，抗随机丢包强（大带宽宽裕线路适用）"
-        echo -e "  ${GREEN}4.${PLAIN} Brutal 恒定发包    ${YELLOW}[指定带宽]${PLAIN} 按固定 Mbps 发送，无视丢包（须填物理瓶颈 80%，虚高易断流）"
-        echo -e "  ${GREEN}5.${PLAIN} Reno 传统算法      ${CYAN}[极度保守]${PLAIN} 遇丢包立即窗口减半（仅零丢包专线或兼容性排障适用）"
+        echo -e "  当前方案: ${GREEN}${prev_detail}${PLAIN}"
+        echo -e "  ${GREEN}1.${PLAIN} BBR - standard     ${GREEN}[默认推荐]${PLAIN} 综合性能最均衡，高吞吐且不触发测速断流（常规 VPS 首选）${m1}"
+        echo -e "  ${GREEN}2.${PLAIN} BBR - conservative ${CYAN}[保守稳健]${PLAIN} 超调检测+队列排空，突发最小（晚高峰敏感线路 / 限速小鸡推荐）${m2}"
+        echo -e "  ${GREEN}3.${PLAIN} BBR - aggressive   ${YELLOW}[激进抢占]${PLAIN} 3.0x 爬坡与 2.5x 窗口，抗随机丢包强（大带宽宽裕线路适用）${m3}"
+        echo -e "  ${GREEN}4.${PLAIN} Brutal 恒定发包    ${YELLOW}[指定带宽]${PLAIN} 按固定 Mbps 发送，无视丢包（须填物理瓶颈 80%，虚高易断流）${m4}"
+        echo -e "  ${GREEN}5.${PLAIN} Reno 传统算法      ${CYAN}[极度保守]${PLAIN} 遇丢包立即窗口减半（仅零丢包专线或兼容性排障适用）${m5}"
         echo -e "  ${GREEN}0.${PLAIN} 取消返回"
         local sel=""
-        read_tty -p "请选择 [1-5，直接回车默认 1 (BBR-standard)，输入 0 取消]: " sel || return 0
+        if [ "$prev_key" = "default" ]; then
+            read_tty -p "请选择 [1-5，当前为默认协商，直接回车锁定 1 (BBR-standard)，输入 0 取消]: " sel || return 0
+        else
+            read_tty -p "请选择 [1-5，直接回车保持当前 (${prev_badge})，输入 0 取消]: " sel || return 0
+        fi
         sel=$(echo "$sel" | tr -d ' \t\r\n')
         case "$sel" in
             0) return 0 ;;
-            ""|1) arg1="standard" ;;
+            "")
+                if [ "$prev_key" = "default" ]; then
+                    arg1="standard"
+                else
+                    echo -e "${CYAN}ℹ️ 已保持当前拥塞控制方案: ${prev_detail}${PLAIN}"
+                    return 0
+                fi
+                ;;
+            1) arg1="standard" ;;
             2) arg1="conservative" ;;
             3) arg1="aggressive" ;;
             4)
@@ -2638,7 +2732,7 @@ hy2_set_cc() {
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
     restart_xray_only
-    echo -e "${GREEN}✅ Hysteria2 服务端拥塞控制已切换为: ${desc}${PLAIN}"
+    echo -e "${GREEN}✅ Hysteria2 服务端拥塞控制已切换: ${prev_badge} -> ${desc}${PLAIN}"
     hy2_show_status
 }
 
@@ -2719,8 +2813,8 @@ manage_hy2() {
             hy2_enable "$@"
             ;;
         cc|congestion|bbr|profile)
-            if [ "$sub" = "bbr" ]; then
-                hy2_set_cc "bbr" "${1:-standard}"
+            if [ "$sub" = "bbr" ] && [ $# -gt 0 ]; then
+                hy2_set_cc "bbr" "$1"
             else
                 hy2_set_cc "$@"
             fi
@@ -2737,8 +2831,11 @@ manage_hy2() {
                 hy2_show_status || true
                 echo ""
                 hy2_load_hop_meta
-                local _hop_badge="${YELLOW}[当前: 关]${PLAIN}"
+                local _hop_badge="${YELLOW}[当前: 关]${PLAIN}" _cc_badge="${YELLOW}[当前: 未开启]${PLAIN}"
                 [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ] && _hop_badge="${GREEN}[当前: ${HY2_HOP_RANGE}]${PLAIN}"
+                if hy2_get_current_cc_info; then
+                    _cc_badge="${GREEN}[当前: ${_HY2_CUR_BADGE}]${PLAIN}"
+                fi
                 echo -e "${CYAN}Hysteria2 协议节点管理:${PLAIN}"
                 echo -e "  ${GREEN}1.${PLAIN} 开启 / 修改 Hysteria2 完整节点配置 (端口 / 密码 / Salamander / 拥塞控制 / 端口跳跃)"
                 echo -e "  ${GREEN}2.${PLAIN} 关闭并移除 Hysteria2 节点"
@@ -2747,7 +2844,7 @@ manage_hy2() {
                 else
                     echo -e "  ${GREEN}3.${PLAIN} 开启 Hysteria2 独立 TLS ECH 加密 SNI ${YELLOW}[当前: 关]${PLAIN}"
                 fi
-                echo -e "  ${GREEN}4.${PLAIN} 切换拥塞控制算法与 BBR 档位 (BBR 三档: standard/conservative/aggressive | Brutal | Reno)"
+                echo -e "  ${GREEN}4.${PLAIN} 切换拥塞控制算法与 BBR 档位 (standard / conservative / aggressive / Brutal / Reno) ${_cc_badge}"
                 echo -e "  ${GREEN}5.${PLAIN} 管理 UDP 端口跳跃 (自动 PREROUTING 转发 + 订阅下发 &mport=) ${_hop_badge}"
                 echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
                 local c=""
@@ -5051,6 +5148,26 @@ manage_routes() {
     esac
 }
 
+save_geo_cron_state() {
+    local disabled="${1:-0}"
+    mkdir -p /etc/xray 2>/dev/null || true
+    cat > "$GEO_CRON_CONF" 2>/dev/null << EOF || true
+GEO_CRON_DISABLED="${disabled}"
+EOF
+    chmod 600 "$GEO_CRON_CONF" 2>/dev/null || true
+}
+
+is_geo_schedule_active() {
+    if is_systemd; then
+        [ -f "$GEO_TIMER" ] && systemctl is-enabled --quiet xray-geo-update.timer 2>/dev/null && return 0
+    else
+        if command -v crontab >/dev/null 2>&1; then
+            crontab -l 2>/dev/null | grep -qF "$GEO_CRON_TAG" && return 0
+        fi
+    fi
+    return 1
+}
+
 apply_geo_schedule() {
     local on_cal="$1"
     local cron_expr="$2"
@@ -5060,7 +5177,7 @@ apply_geo_schedule() {
         if command -v systemd-analyze >/dev/null 2>&1; then
             if ! systemd-analyze calendar "$on_cal" >/dev/null 2>&1; then
                 echo -e "${RED}❌ 无效的 Systemd OnCalendar 时间表达式: ${on_cal}${PLAIN}"
-                echo -e "${YELLOW}💡 示例: '*-*-* 04:00:00' (每天04:00) 或 'Mon *-*-* 04:00:00' (每周一04:00)${PLAIN}"
+                echo -e "${YELLOW}💡 示例: '*-*-* 23:00:00' (每天23:00) 或 'Mon *-*-* 23:00:00' (每周一23:00)${PLAIN}"
                 return 1
             fi
         fi
@@ -5088,11 +5205,12 @@ WantedBy=timers.target
 TIMER
         systemctl daemon-reload
         systemctl enable --now xray-geo-update.timer
+        save_geo_cron_state 0
         echo -e "${GREEN}✅ 已开启规则库定时自动更新: ${desc} (OnCalendar: ${on_cal})${PLAIN}"
         systemctl list-timers xray-geo-update.timer --no-pager 2>/dev/null || true
     else
         if [ -z "$cron_expr" ]; then
-            echo -e "${RED}❌ 容器环境仅支持标准 5 段 Cron 表达式 (如 '0 4 * * *' 或 '0 4 * * 1')！${PLAIN}"
+            echo -e "${RED}❌ 容器环境仅支持标准 5 段 Cron 表达式 (如 '0 23 * * *' 或 '0 23 * * 1')！${PLAIN}"
             return 1
         fi
         if ! command -v crontab >/dev/null 2>&1; then
@@ -5118,6 +5236,7 @@ TIMER
             echo "${cron_expr} /usr/local/bin/xm update-geo >> ${GEO_LOG} 2>&1 ${GEO_CRON_TAG}"
         } | crontab -
         pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1 || cron >/dev/null 2>&1 || crond >/dev/null 2>&1 || true
+        save_geo_cron_state 0
         echo -e "${GREEN}✅ 已设置规则库 Crontab 定时更新: ${desc} (${cron_expr})${PLAIN}"
         echo -e "  💡 请注意无 Systemd 容器内需确保 cron/crond 后台运行。"
     fi
@@ -5146,8 +5265,28 @@ disable_geo_schedule() {
             fi
         fi
     fi
-    [ "$quiet" != "1" ] && echo -e "${YELLOW}⏸️ 已关闭 geosite/geoip 规则库定时自动更新！${PLAIN}"
+    if [ "$quiet" != "1" ]; then
+        save_geo_cron_state 1
+        echo -e "${YELLOW}⏸️ 已关闭 geosite/geoip 规则库定时自动更新！${PLAIN}"
+    fi
     return 0
+}
+
+ensure_default_geo_schedule() {
+    if is_geo_schedule_active; then
+        echo -e "${CYAN}ℹ️ 已保留现有 geosite/geoip 定时更新计划: $(geo_cron_status_str)（如需修改请执行 xm geo-cron）${PLAIN}"
+        return 0
+    fi
+    local saved_dis=""
+    if [ -f "$GEO_CRON_CONF" ]; then
+        saved_dis=$(grep -E '^GEO_CRON_DISABLED=' "$GEO_CRON_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+    if [ "$saved_dis" = "1" ]; then
+        echo -e "${CYAN}ℹ️ 检测到已手动关闭 geosite/geoip 定时自动更新，保持关闭状态（如需开启请执行 xm geo-cron）${PLAIN}"
+        return 0
+    fi
+    echo -e "${CYAN}>>> 正在配置默认规则库自动更新（每天 ${GEO_DEFAULT_HOUR}:00 自动更新 geosite/geoip，可通过 xm geo-cron 修改）...${PLAIN}"
+    set_geo_schedule_cli daily "$GEO_DEFAULT_HOUR"
 }
 
 geo_status_view() {
@@ -5190,8 +5329,8 @@ set_geo_schedule_cli() {
         echo -e "${GREEN}      设置 geosite/geoip 规则库定时自动更新       ${PLAIN}"
         echo -e "      当前状态: ${CYAN}$(geo_cron_status_str)${PLAIN}"
         echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e " ${GREEN}1.${PLAIN} 每天自动更新 (默认 04:00)"
-        echo -e " ${GREEN}2.${PLAIN} 每周自动更新 (默认每周一 04:00) [推荐]"
+        echo -e " ${GREEN}1.${PLAIN} 每天自动更新 (默认 ${GEO_DEFAULT_HOUR}:00) [系统默认]"
+        echo -e " ${GREEN}2.${PLAIN} 每周自动更新 (默认每周一 ${GEO_DEFAULT_HOUR}:00)"
         echo -e " ${GREEN}3.${PLAIN} 每 N 天自动更新 (自定义天数 1-30 与小时)"
         echo -e " ${GREEN}4.${PLAIN} 自定义 Cron / OnCalendar 表达式"
         echo -e " ${RED}5.${PLAIN} 关闭定时自动更新"
@@ -5201,20 +5340,20 @@ set_geo_schedule_cli() {
         read_tty -p "请输入选项 [0-5]: " c || return 1
         case "$c" in
             1)
-                read_tty -p "请输入每日执行小时 [0-23, 默认 4]: " h || return 1
-                set_geo_schedule_cli daily "${h:-4}"
+                read_tty -p "请输入每日执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
+                set_geo_schedule_cli daily "${h:-$GEO_DEFAULT_HOUR}"
                 ;;
             2)
-                read_tty -p "请输入每周一执行小时 [0-23, 默认 4]: " h || return 1
-                set_geo_schedule_cli weekly "${h:-4}"
+                read_tty -p "请输入每周一执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
+                set_geo_schedule_cli weekly "${h:-$GEO_DEFAULT_HOUR}"
                 ;;
             3)
                 read_tty -p "请输入更新间隔天数 [1-30, 默认 3]: " d || return 1
-                read_tty -p "请输入执行小时 [0-23, 默认 4]: " h || return 1
-                set_geo_schedule_cli days "${d:-3}" "${h:-4}"
+                read_tty -p "请输入执行小时 [0-23, 默认 ${GEO_DEFAULT_HOUR}]: " h || return 1
+                set_geo_schedule_cli days "${d:-3}" "${h:-$GEO_DEFAULT_HOUR}"
                 ;;
             4)
-                echo -e "${YELLOW}示例: 5段Cron '0 4 * * *' / '30 3 * * 1'，或 Systemd OnCalendar '*-*-* 04:00:00'${PLAIN}"
+                echo -e "${YELLOW}示例: 5段Cron '0 23 * * *' / '30 3 * * 1'，或 Systemd OnCalendar '*-*-* 23:00:00'${PLAIN}"
                 read_tty -p "请输入表达式: " expr || return 1
                 set_geo_schedule_cli custom "$expr"
                 ;;
@@ -5227,6 +5366,9 @@ set_geo_schedule_cli() {
 
     local hh
     case "$mode" in
+        ensure-default|init-default)
+            ensure_default_geo_schedule
+            ;;
         status)
             geo_status_view
             ;;
@@ -5234,7 +5376,7 @@ set_geo_schedule_cli() {
             disable_geo_schedule
             ;;
         daily)
-            local hour="${arg2:-4}"
+            local hour="${arg2:-$GEO_DEFAULT_HOUR}"
             if [[ ! "$hour" =~ ^[0-9]+$ ]] || [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
                 echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
             fi
@@ -5242,7 +5384,7 @@ set_geo_schedule_cli() {
             apply_geo_schedule "*-*-* ${hh}:00:00" "0 ${hour} * * *" "每天 ${hh}:00"
             ;;
         weekly)
-            local hour="${arg2:-4}"
+            local hour="${arg2:-$GEO_DEFAULT_HOUR}"
             if [[ ! "$hour" =~ ^[0-9]+$ ]] || [ "$hour" -lt 0 ] || [ "$hour" -gt 23 ]; then
                 echo -e "${RED}❌ 小时必须是 0-23 之间的整数！${PLAIN}"; return 1
             fi
@@ -5251,7 +5393,7 @@ set_geo_schedule_cli() {
             ;;
         days)
             local days="${arg2:-3}"
-            local hour="${arg3:-4}"
+            local hour="${arg3:-$GEO_DEFAULT_HOUR}"
             if [[ ! "$days" =~ ^[0-9]+$ ]] || [ "$days" -lt 1 ] || [ "$days" -gt 30 ]; then
                 echo -e "${RED}❌ 天数必须是 1-30 之间的整数！${PLAIN}"; return 1
             fi
@@ -5276,7 +5418,7 @@ set_geo_schedule_cli() {
                     if converted=$(convert_cron_to_oncalendar "$expr"); then
                         apply_geo_schedule "$converted" "$expr" "自定义 (${expr})"
                     else
-                        echo -e "${RED}❌ Systemd 仅支持简单 5 段 Cron 自动转换，复杂周期请直接传 OnCalendar 表达式 (如 'Mon,Thu *-*-* 04:30:00')！${PLAIN}"
+                        echo -e "${RED}❌ Systemd 仅支持简单 5 段 Cron 自动转换，复杂周期请直接传 OnCalendar 表达式 (如 'Mon,Thu *-*-* 23:00:00')！${PLAIN}"
                         return 1
                     fi
                 else
@@ -5286,7 +5428,7 @@ set_geo_schedule_cli() {
                 if is_systemd; then
                     apply_geo_schedule "$expr" "" "自定义 (${expr})"
                 else
-                    echo -e "${RED}❌ 容器环境不支持 Systemd OnCalendar 格式，请输入 5 段 Cron (如 '0 4 * * *')！${PLAIN}"
+                    echo -e "${RED}❌ 容器环境不支持 Systemd OnCalendar 格式，请输入 5 段 Cron (如 '0 23 * * *')！${PLAIN}"
                     return 1
                 fi
             fi
@@ -5404,33 +5546,36 @@ apply_net_tuning() {
 }
 
 enable_bbr() {
-    echo -e "${CYAN}>>> 正在检查并开启系统 TCP BBR 加速与网络调优...${PLAIN}"
-    local current_cc new_cc
+    echo -e "${CYAN}>>> 正在检查并开启系统 TCP BBR + fq 加速与网络参数调优...${PLAIN}"
+    local current_cc current_qdisc new_cc new_qdisc
     current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-    if [ "$current_cc" = "bbr" ]; then
-        echo -e "${GREEN}✅ 系统已启用 BBR 加速！当前算法：${current_cc}${PLAIN}"
+    current_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+    if [ "$current_cc" = "bbr" ] && [ "$current_qdisc" = "fq" ] && [ -f /etc/sysctl.d/99-bbr.conf ]; then
+        echo -e "${GREEN}✅ 系统已启用 BBR + fq 加速！当前算法：${current_cc} (队列: ${current_qdisc})${PLAIN}"
         apply_net_tuning
         return 0
     fi
 
     modprobe tcp_bbr 2>/dev/null || true
-    mkdir -p /etc/sysctl.d
-    cat > /etc/sysctl.d/99-bbr.conf << 'BBRCONF'
+    mkdir -p /etc/sysctl.d 2>/dev/null || true
+    if cat > /etc/sysctl.d/99-bbr.conf 2>/dev/null << 'BBRCONF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 BBRCONF
-
-    if [ -f /etc/sysctl.conf ]; then
-        sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf 2>/dev/null || true
-        sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf 2>/dev/null || true
+    then
+        if [ -f /etc/sysctl.conf ]; then
+            sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf 2>/dev/null || true
+            sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf 2>/dev/null || true
+        fi
+        sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
     fi
-    sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || true
 
     new_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    new_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
     if [ "$new_cc" = "bbr" ]; then
-        echo -e "${GREEN}🎉 成功开启 TCP BBR 加速！当前算法：${new_cc}${PLAIN}"
+        echo -e "${GREEN}🎉 成功开启 TCP BBR 加速！当前算法：${new_cc} (队列: ${new_qdisc})${PLAIN}"
     else
-        echo -e "${YELLOW}⚠️ 已写入配置，如容器受宿主机限制，BBR 需宿主机开启。${PLAIN}"
+        echo -e "${YELLOW}⚠️ 已尝试写入配置，如容器受宿主机限制，BBR 需宿主机开启。${PLAIN}"
     fi
     apply_net_tuning
 }
@@ -7472,9 +7617,13 @@ menu() {
             echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${YELLOW}[未开启]${PLAIN}"
         fi
         echo -e " ${GREEN}9.${PLAIN} 升级 Xray 官方最新内核 (update-core)"
-        echo -e " ${GREEN}10.${PLAIN} 管理与定时更新 geosite/geoip 规则库 (geo / geo-cron)"
+        if is_geo_schedule_active; then
+            echo -e " ${GREEN}10.${PLAIN} 管理与定时更新 geosite/geoip 规则库 (geo / geo-cron) ${GREEN}[$(geo_cron_status_str)]${PLAIN}"
+        else
+            echo -e " ${GREEN}10.${PLAIN} 管理与定时更新 geosite/geoip 规则库 (geo / geo-cron) ${YELLOW}[未开启]${PLAIN}"
+        fi
         echo -e " ${GREEN}11.${PLAIN} 校验配置文件语法 (test)"
-        echo -e " ${GREEN}12.${PLAIN} 开启/检查系统 BBR 加速 (bbr)"
+        echo -e " ${GREEN}12.${PLAIN} 检查/重跑系统 BBR 与网络优化 (bbr) ${GREEN}[安装默认开启]${PLAIN}"
         echo -e " ${GREEN}13.${PLAIN} 切换 Xray 日志级别 (loglevel)"
         echo -e " ${GREEN}14.${PLAIN} SSL 证书申请/查看/续期 (cert)"
         if [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; then
@@ -7490,8 +7639,8 @@ menu() {
         echo -e " ${GREEN}17.${PLAIN} 一键保持当前参数重装同步最新配置 (reinstall)"
         echo -e " ${GREEN}18.${PLAIN} SSH 端口修改与仅密钥登录加固 (ssh)"
         echo -e " ${GREEN}19.${PLAIN} 管理分流路由与 WARP 多出口 (route)"
-        if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
-            echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启]${PLAIN}"
+        if hy2_get_current_cc_info; then
+            echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启 | ${_HY2_CUR_BADGE}]${PLAIN}"
         else
             echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${YELLOW}[未开启]${PLAIN}"
         fi

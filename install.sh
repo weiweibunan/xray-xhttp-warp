@@ -156,7 +156,7 @@ install_all() {
     preflight_xray_cert
 
     echo -e "\n${BLUE}==================================================${PLAIN}"
-    echo -e "${GREEN}>>> 步骤一：开启/检查系统 TCP BBR 加速...${PLAIN}"
+    echo -e "${GREEN}>>> 步骤一：默认开启系统 TCP BBR + fq 与网络参数优化...${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     enable_bbr
 
@@ -172,8 +172,9 @@ install_all() {
 
     echo -e "\n${GREEN}==================================================${PLAIN}"
     echo -e "${GREEN}🎉 全套系统已成功就绪！${PLAIN}"
-    echo -e "  - BBR 加速状态 : $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知')"
-    echo -e "  - WARP 管理命令: ${CYAN}xm warp${PLAIN} (测试: xm warp test | 仍兼容 warp 命令)"
+    echo -e "  - BBR 与网络优化: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '未知') + 16MB 缓冲/TFO 已默认开启"
+    echo -e "  - 规则库自动更新: 默认每天 23:00 自动更新 geosite/geoip (修改: ${CYAN}xm geo-cron${PLAIN})"
+    echo -e "  - WARP 管理命令 : ${CYAN}xm warp${PLAIN} (测试: xm warp test | 仍兼容 warp 命令)"
     echo -e "  - 综合管理控制台: ${CYAN}xm${PLAIN} (节点: xm info | 升级脚本: xm update-script)"
     echo -e "${GREEN}==================================================${PLAIN}"
 }
@@ -255,6 +256,17 @@ uninstall_all() {
     fi
 
     cleanup_autostart_hooks
+    if command -v crontab >/dev/null 2>&1; then
+        _EXIST_GEO_CRON=$(crontab -l 2>/dev/null || true)
+        if echo "$_EXIST_GEO_CRON" | grep -qF "# xray-xhttp-warp-geo-update"; then
+            _FILTERED_GEO_CRON=$(echo "$_EXIST_GEO_CRON" | grep -vF "# xray-xhttp-warp-geo-update" || true)
+            if [ -n "$_FILTERED_GEO_CRON" ]; then
+                printf '%s\n' "$_FILTERED_GEO_CRON" | crontab - 2>/dev/null || true
+            else
+                crontab -r 2>/dev/null || true
+            fi
+        fi
+    fi
     hy2_hop_teardown_common 2>/dev/null || true
     rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
           /etc/systemd/system/xray.service \
@@ -296,13 +308,13 @@ show_menu() {
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "${GREEN}          xray-xhttp-warp 全官方原生网关一键安装程序                ${PLAIN}"
         echo -e "${BLUE}====================================================================${PLAIN}"
-        echo -e " ${GREEN}1.${PLAIN} 一键全套安装 (证书 + BBR + WARP + 原生双栈 + 可选CF隧道) [原生VPS推荐]"
+        echo -e " ${GREEN}1.${PLAIN} 一键全套安装 (证书 + 默认BBR与网络优化 + WARP + 原生双栈 + 可选CF隧道) [原生VPS推荐]"
         echo -e " ${GREEN}2.${PLAIN} 容器/NAT穿透模式 (Cloudflare 隧道入栈 + 仅部署优选节点) [容器/无端口推荐]"
         echo -e " ${GREEN}3.${PLAIN} 一键保持当前参数重装升级 (同步最新脚本与配置结构) [已装升级推荐]"
         echo -e " ${GREEN}4.${PLAIN} 仅安装 Cloudflare 官方 WARP (SOCKS5 40000 端口)"
         echo -e " ${GREEN}5.${PLAIN} 仅安装 Xray (原生双栈 + 可选CF隧道 + AI 分流网关)"
         echo -e " ${GREEN}6.${PLAIN} 申请 / 管理 SSL 证书 (集成官方 acme.sh)"
-        echo -e " ${GREEN}7.${PLAIN} 开启/检查系统 TCP BBR 加速"
+        echo -e " ${GREEN}7.${PLAIN} 检查/重跑系统 TCP BBR 与网络参数优化 (安装默认已开启)"
         echo -e "--------------------------------------------------------------------"
         echo -e " ${RED}8.${PLAIN} 彻底卸载清理全套组件"
         echo -e " ${YELLOW}0.${PLAIN} 退出向导"

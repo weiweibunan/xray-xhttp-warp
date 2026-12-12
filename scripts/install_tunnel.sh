@@ -68,9 +68,10 @@ echo -e "  - AI 分流  : ${GREEN}OpenAI + Gemini -> Cloudflare WARP (WireGuard 
 echo -e "  - 运行环境 : $(is_systemd && echo "${GREEN}标准系统 (Systemd)${PLAIN}" || echo "${YELLOW}轻量容器/沙箱 (进程自守护)${PLAIN}")"
 echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
 
-log_ok "\n>>> [TUNNEL 1/6] 安装必要系统依赖..."
+log_ok "\n>>> [TUNNEL 1/6] 安装必要系统依赖与默认网络调优..."
 install_pkg curl unzip procps ca-certificates jq
 ensure_net_tools
+ensure_bbr_and_net_tuning
 
 if ! resolve_free_port tcp "$LOCAL_PORT" "本地隧道 TCP" "如 8080/18080"; then
     exit 1
@@ -565,8 +566,11 @@ WATCHDOG
     fi
 fi
 
-# 安装 xm 统一管理命令（含 warp 兼容入口）并展示节点信息
+# 安装 xm 统一管理命令（含 warp 兼容入口），默认配置每天 23:00 更新 geosite/geoip 并展示节点信息
 install_unified_xm_ctl "$SCRIPT_DIR"
+if [ -x /usr/local/bin/xm ]; then
+    /usr/local/bin/xm geo-cron ensure-default || true
+fi
 sleep 2
 if [ -x /usr/local/bin/xm ]; then
     /usr/local/bin/xm info

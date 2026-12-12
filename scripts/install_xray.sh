@@ -35,9 +35,10 @@ fi
 resolve_or_issue_xray_cert "$SCRIPT_DIR"
 CERT="$CERT_PATH"
 KEY="$KEY_PATH"
-log_ok ">>> [XRAY 1/5] 安装必要系统依赖..."
+log_ok ">>> [XRAY 1/5] 安装必要系统依赖与默认网络调优..."
 install_pkg curl unzip openssl jq ca-certificates
 ensure_net_tools
+ensure_bbr_and_net_tuning
 
 SOCKS_PORT=""
 if command -v warp-cli >/dev/null 2>&1; then
@@ -628,6 +629,11 @@ fi
 
 # 安装 xm 统一管理命令并建立全局软链接（含 warp 兼容入口）
 install_unified_xm_ctl "$SCRIPT_DIR"
+
+# 默认开启每天 23:00 自动更新 geosite/geoip（若用户已自定义或已手动关闭则保留原设置）
+if [ -x /usr/local/bin/xm ]; then
+    /usr/local/bin/xm geo-cron ensure-default || true
+fi
 
 # 打印节点信息
 if [ -x /usr/local/bin/xm ]; then

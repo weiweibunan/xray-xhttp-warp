@@ -137,17 +137,17 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm loglevel <级别>` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
 | `xm uuid [UUID]` | 更换或自定义指定用户 UUID（无参数时支持回车随机新建或输入旧 UUID 复用） |
 | `xm tunnel` | （原生 VPS 模式）可选开启、更新、查看或关闭附加 Cloudflare Tunnel 隧道 |
-| `xm hy2` | （原生 VPS 模式）可选开启、更新、查看或关闭 Hysteria2 协议节点（默认 `18443/udp` + **默认锁定 `BBR (standard)`** + **默认开启 `20000-20999` UDP 端口跳跃并下发 `&mport=`**；支持 `xm hy2 cc <standard\|conservative\|aggressive\|reno\|brutal UP/DOWN>` 与 `xm hy2 hop <on\|off\|20000-20999>` 一键切换） |
+| `xm hy2` | （原生 VPS 模式）可选开启、更新、查看或关闭 Hysteria2 协议节点（默认 `18443/udp` + **默认锁定 `BBR (standard)`** + **默认开启 `20000-20999` UDP 端口跳跃并下发 `&mport=`**；交互调整或执行 `xm hy2 cc` / `xm hy2 bbr` 时实时显示当前生效 BBR 方案，支持 `<standard\|conservative\|aggressive\|reno\|brutal UP/DOWN>` 与 `xm hy2 hop <on\|off\|20000-20999>` 一键切换） |
 | `xm ech` | TLS ECH (加密 SNI) 三开关独立管理（**默认全开**，订阅自动附带 `&ech=`；可随时按需控制直连 `xm ech direct on\|off`、Hy2 `xm ech hy2 on\|off`、优选 `xm ech cdn on\|off`，支持 `rotate` 轮换与 `test` 沙箱自检） |
 | `xm token` | 更新 Cloudflare Tunnel Token 密钥与域名（纯隧道模式 / 已开启附加隧道时） |
 | `xm cert` | 证书管理（`xm cert status` 查看、`xm cert issue` 申请/更换并应用、`xm cert renew` 强制续期） |
-| `xm bbr` | 一键开启/检查系统 TCP BBR + fq，并同步调优网络参数（`rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` ≥16MB 以满足 QUIC 缓冲需求、`tcp_fastopen=3`、`tcp_notsent_lowat=131072`；仅调高不调低，写入 `/etc/sysctl.d/99-xray-tune.conf`，受限容器自动跳过） |
+| `xm bbr` | 检查/重跑系统 TCP BBR + fq 与网络参数调优（**安装与重装时已默认自动开启**，无需再手动执行：`rmem_max`/`wmem_max`/`tcp_rmem`/`tcp_wmem` ≥16MB 以满足 QUIC 缓冲需求、`tcp_fastopen=3`、`tcp_notsent_lowat=131072`；仅调高不调低，写入 `/etc/sysctl.d/99-xray-tune.conf`，受限容器自动跳过） |
 | `xm ssh [端口]` | 修改 SSH 端口（默认 `38291`）、放行本机防火墙并开启仅密钥登录（无公钥时支持自动生成 Ed25519 密钥对或粘贴公钥） |
 | `xm route` | 管理 Xray 多模式分流与 WARP 三出口（`v6v4` IPv6优先回退IPv4 / `v6` 严格纯IPv6 / `v4` 纯IPv4 / `direct` / `block`，支持组合规则 `combo`、优先级 `move`、解析策略及 `xm route stack` 单双栈自适应校准） |
 | `xm update-core` | 比对版本并校验 SHA256 升级 Xray 官方最新核心（已安装 `cloudflared` 时同步检查升级） |
 | `xm update-cloudflared` | 单独比对版本并校验官方 SHA256 升级 `cloudflared` 隧道客户端 |
 | `xm update-geo` | 从 [Loyalsoldier/v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 校验 SHA256 增量升级 `geosite.dat` / `geoip.dat` |
-| `xm geo-cron` | 设置/查看/关闭规则库定时自动更新（`daily` / `weekly` / `days <N>` / `off`） |
+| `xm geo-cron` | 查看/修改/关闭规则库定时自动更新（**安装时已默认开启每天 `23:00` 自动更新**，需要其他时间或关闭时再通过 `daily [小时]` / `weekly` / `days <N>` / `off` 自行更改；重装时自动保留用户自定义计划） |
 | `xm update-script` | 从 GitHub 在线更新 `xm`（含 `warp` 兼容入口）管理脚本自身，不影响运行中配置 |
 | `xm reinstall [-y]` | 拉取最新全套脚本，保持当前 UUID、端口、证书、隧道、WARP、Hy2、ECH 与自定义路由参数不变，一键重建同步最新配置结构 |
 | `xm migrate [选项]` | 导出当前节点的完整明文在线重装/跨机迁移命令（完整保留 UUID、端口/路径、ECH 密钥对、Hy2 密码/混淆/跳跃及自定义分流规则 `--routing-b64`；默认带 `--reissue-cert` 弹出证书申请菜单后自动完成全部配置，支持 `--keep-cert` / `--no-routing` / `--oneline` / `--raw`） |
