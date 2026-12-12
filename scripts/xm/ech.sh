@@ -3,10 +3,23 @@
 
 # ==============================================================================
 # TLS ECH (Encrypted Client Hello) 独立开关与管理模块
-#   1) direct : 直连 XHTTP 节点服务端 (xhttp-cdn-443-in + xhttp-h3-in) echServerKeys
+#   1) direct : 直连 XHTTP 节点服务端 (xhttp-cdn-443-in / xhttp-direct-in + xhttp-h3-in) echServerKeys
 #   2) hy2    : Hysteria2 节点服务端 (hysteria2-in) 独立 echServerKeys
 #   3) cdn    : 优选节点客户端 ECH 订阅参数 (/etc/xray/ech.conf，不改动服务端)
 # ==============================================================================
+
+: "${RED:=\033[31m}"
+: "${GREEN:=\033[32m}"
+: "${YELLOW:=\033[33m}"
+: "${BLUE:=\033[34m}"
+: "${CYAN:=\033[36m}"
+: "${PLAIN:=\033[0m}"
+: "${XRAY_BIN:=/usr/local/bin/xray}"
+: "${XRAY_ASSET_DIR:=/usr/local/share/xray}"
+: "${CONFIG:=/etc/xray/config.json}"
+: "${ECH_CONF:=/etc/xray/ech.conf}"
+: "${ECH_DEFAULT_OUTER_SNI:=cloudflare-ech.com}"
+: "${ECH_DEFAULT_CF_CONFIG:=cloudflare-ech.com+https://dns.alidns.com/dns-query}"
 
 ech_uri_encode() {
     local raw="${1:-}"
@@ -70,14 +83,48 @@ ech_get_inbound_keys() {
     jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.echServerKeys // empty' "$CONFIG" 2>/dev/null | head -n1 || true
 }
 
+_ech_resolve_direct_tcp_tag() {
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo "xhttp-cdn-443-in"; return 0; }
+    local found=""
+    found=$(jq -r '(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .tag' "$CONFIG" 2>/dev/null | head -n1 || true)
+    echo "${found:-xhttp-cdn-443-in}"
+}
+
 ech_derive_config_list() {
-    local server_keys="$1"
-    [ -n "$server_keys" ] && [ -x "$XRAY_BIN" ] || return 1
-    local raw cfg
-    raw=$("$XRAY_BIN" tls ech -i "$server_keys" 2>/dev/null || true)
-    cfg=$(printf '%s\n' "$raw" | awk '/^ECH config list:/{f=1;next} /^ECH server keys:/{f=2;next} f==1 && NF{print; exit}' | tr -d ' \r\n')
-    [ -n "$cfg" ] || return 1
-    echo "$cfg"
+    local server_keys="${1:-}"
+    [ -n "$server_keys" ] || return 1
+    local raw="" cfg=""
+    if [ -x "$XRAY_BIN" ] || command -v "$XRAY_BIN" >/dev/null 2>&1; then
+        raw=$("$XRAY_BIN" tls ech -i "$server_keys" 2>/dev/null || true)
+        cfg=$(printf '%s\n' "$raw" | awk '/^ECH config list:/{f=1;next} /^ECH server keys:/{f=2;next} f==1 && NF{print; exit}' | tr -d ' \r\n')
+        if [ -n "$cfg" ]; then
+            echo "$cfg"
+            return 0
+        fi
+    fi
+    # 纯二进制无内核兜底：Xray echServerKeys 结构为 [2B sk_len][sk_bytes][ECHConfigList]
+    local skip_pos=""
+    skip_pos=$(printf '%s' "$server_keys" | base64 -d 2>/dev/null | LC_ALL=C od -An -vtu1 2>/dev/null | awk '
+        { for (i = 1; i <= NF; i++) b[++n] = $i + 0 }
+        END {
+            if (n < 46) exit 1
+            sk_len = b[1] * 256 + b[2]
+            off = 2 + sk_len
+            if (sk_len <= 0 || off + 12 > n) exit 1
+            list_len = b[off + 1] * 256 + b[off + 2]
+            if (off + 2 + list_len != n) exit 1
+            if (b[off + 3] != 254 || b[off + 4] != 13) exit 1
+            print off + 1
+        }
+    ' || true)
+    if [[ "$skip_pos" =~ ^[0-9]+$ ]] && [ "$skip_pos" -gt 2 ]; then
+        cfg=$(printf '%s' "$server_keys" | base64 -d 2>/dev/null | tail -c "+${skip_pos}" | base64 | tr -d ' \r\n')
+        if [ -n "$cfg" ]; then
+            echo "$cfg"
+            return 0
+        fi
+    fi
+    return 1
 }
 
 ech_validate_outer_sni() {
@@ -96,7 +143,10 @@ ech_generate_pair() {
         echo -e "${RED}❌ 外层公开 SNI 域名格式无效 (${req_sni})，请提供合法域名（如 cloudflare-ech.com）！${PLAIN}"
         return 1
     fi
-    [ -x "$XRAY_BIN" ] || { echo -e "${RED}❌ 未找到 Xray 内核 ($XRAY_BIN)！${PLAIN}"; return 1; }
+    if [ ! -x "$XRAY_BIN" ] && ! command -v "$XRAY_BIN" >/dev/null 2>&1; then
+        echo -e "${RED}❌ 未找到 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+        return 1
+    fi
     local raw cfg keys
     raw=$("$XRAY_BIN" tls ech --serverName "$outer_sni" 2>&1 || true)
     cfg=$(printf '%s\n' "$raw" | awk '/^ECH config list:/{f=1;next} /^ECH server keys:/{f=2;next} f==1 && NF{print; exit}' | tr -d ' \r\n')
@@ -112,8 +162,71 @@ ech_generate_pair() {
     return 0
 }
 
+# 生成保持相同外层 SNI (默认 cloudflare-ech.com) 但拥有不同 X25519 HPKE 公钥的错误 ECHConfigList (用于 RFC 9849 HPKE 负向密码学拦截测试)
+ech_generate_wrong_config_list() {
+    local active_cfg="${1:-}" req_sni="${2:-$ECH_DEFAULT_OUTER_SNI}" outer_sni="" _try
+    outer_sni=$(ech_validate_outer_sni "$req_sni" 2>/dev/null || echo "cloudflare-ech.com")
+    if [ -x "$XRAY_BIN" ] || command -v "$XRAY_BIN" >/dev/null 2>&1; then
+        for _try in 1 2 3; do
+            if ech_generate_pair "$outer_sni" >/dev/null 2>&1 && [ -n "${_ECH_GEN_CFG:-}" ] && [ "$_ECH_GEN_CFG" != "$active_cfg" ]; then
+                echo "$_ECH_GEN_CFG"
+                return 0
+            fi
+        done
+    fi
+    # 无 Xray 二进制时的单元测试兜底：构造标准 RFC 9849 (0xfe0d) DHKEM(X25519) 错公钥 ECHConfigList
+    local rand_bytes hex_stream wrong_b64=""
+    rand_bytes=$(head -c 33 /dev/urandom 2>/dev/null | LC_ALL=C od -An -vtu1 2>/dev/null | tr '\n' ' ' || true)
+    hex_stream=$(LC_ALL=C awk -v sni="$outer_sni" -v rb="$rand_bytes" '
+        BEGIN {
+            nr = split(rb, r, " ")
+            cid = (nr >= 1 ? ((r[1] + 17) % 256) : 77)
+            for (i = 1; i <= 32; i++) {
+                pk[i] = (nr >= i + 1 ? (r[i + 1] + 0) : ((i * 37 + 91) % 256))
+            }
+            pk[1] = int(pk[1] / 8) * 8
+            pk[32] = (pk[32] % 64) + 64
+            pn_len = length(sni)
+            # cipher_suites: HKDF-SHA256(0x0001)+AES-128-GCM(0x0001), HKDF-SHA256(0x0001)+ChaCha20Poly1305(0x0003) (8 bytes)
+            body_len = 1 + 2 + 2 + 32 + 2 + 8 + 1 + 1 + pn_len + 2
+            total_len = 4 + body_len
+            out[++k] = int(total_len / 256); out[++k] = total_len % 256
+            out[++k] = 254; out[++k] = 13
+            out[++k] = int(body_len / 256); out[++k] = body_len % 256
+            out[++k] = cid
+            out[++k] = 0; out[++k] = 32
+            out[++k] = 0; out[++k] = 32
+            for (i = 1; i <= 32; i++) out[++k] = pk[i]
+            out[++k] = 0; out[++k] = 8
+            out[++k] = 0; out[++k] = 1; out[++k] = 0; out[++k] = 1
+            out[++k] = 0; out[++k] = 1; out[++k] = 0; out[++k] = 3
+            out[++k] = 0
+            out[++k] = pn_len
+            for (i = 1; i <= pn_len; i++) {
+                ch = substr(sni, i, 1)
+                idx = index("abcdefghijklmnopqrstuvwxyz0123456789.-", ch)
+                if (idx >= 1 && idx <= 26) c = 96 + idx
+                else if (idx >= 27 && idx <= 36) c = 48 + (idx - 27)
+                else if (ch == ".") c = 46
+                else c = 45
+                out[++k] = c
+            }
+            out[++k] = 0; out[++k] = 0
+            for (i = 1; i <= k; i++) printf "\\x%02x", out[i]
+        }
+    ')
+    if [ -n "$hex_stream" ]; then
+        wrong_b64=$(printf '%b' "$hex_stream" | base64 | tr -d ' \r\n')
+        if [ -n "$wrong_b64" ] && [ "$wrong_b64" != "$active_cfg" ]; then
+            echo "$wrong_b64"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 ech_is_direct_enabled() {
-    [ -n "$(ech_get_inbound_keys "xhttp-cdn-443-in")" ] || [ -n "$(ech_get_inbound_keys "xhttp-h3-in")" ]
+    [ -n "$(ech_get_inbound_keys "$(_ech_resolve_direct_tcp_tag)")" ] || [ -n "$(ech_get_inbound_keys "xhttp-h3-in")" ]
 }
 
 ech_is_hy2_enabled() {
@@ -133,11 +246,11 @@ ech_apply_inbound_keys() {
                 echo -e "${YELLOW}ℹ️  当前处于容器/CF 隧道穿透模式（无公网直连 TLS 入站），请使用优选节点 ECH 开关 (xm ech cdn on)。${PLAIN}"
                 return 1
             fi
-            if ! jq -e '(.inbounds // []) | any(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-h3-in")' "$CONFIG" >/dev/null 2>&1; then
+            if ! jq -e '(.inbounds // []) | any(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in")' "$CONFIG" >/dev/null 2>&1; then
                 echo -e "${RED}❌ 未检测到直连 XHTTP 入站 (xhttp-cdn-443-in / xhttp-h3-in)！${PLAIN}"
                 return 1
             fi
-            tags_json='["xhttp-cdn-443-in", "xhttp-h3-in"]'
+            tags_json='["xhttp-cdn-443-in", "xhttp-direct-in", "xhttp-h3-in"]'
             mode_label="直连 XHTTP (TCP + H3)"
             ;;
         hy2)
@@ -308,9 +421,10 @@ ech_show_status() {
     load_tunnel_meta
     load_ech_meta
 
-    local tcp_k h3_k hy2_k has_hy2=0
+    local tcp_tag tcp_k h3_k hy2_k has_hy2=0
     local tcp_c="" h3_c="" hy2_c="" tcp_outer="" h3_outer="" hy2_outer=""
-    tcp_k=$(ech_get_inbound_keys "xhttp-cdn-443-in")
+    tcp_tag=$(_ech_resolve_direct_tcp_tag)
+    tcp_k=$(ech_get_inbound_keys "$tcp_tag")
     h3_k=$(ech_get_inbound_keys "xhttp-h3-in")
     hy2_k=$(ech_get_inbound_keys "hysteria2-in")
     if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
@@ -372,21 +486,165 @@ ech_show_status() {
     echo -e "${BLUE}==================================================${PLAIN}"
 }
 
+_ech_snapshot_tcp_listeners() {
+    local proc_net="${XM_PROC_NET_DIR:-/proc/net}"
+    if [ -r "${proc_net}/tcp" ] || [ -r "${proc_net}/tcp6" ]; then
+        LC_ALL=C awk '
+            function hex2dec(h,    i, c, v, n) {
+                h = toupper(h); n = 0
+                for (i = 1; i <= length(h); i++) {
+                    c = substr(h, i, 1)
+                    v = index("0123456789ABCDEF", c) - 1
+                    if (v >= 0) n = n * 16 + v
+                }
+                return n
+            }
+            toupper($4) == "0A" {
+                split($2, a, ":")
+                if (a[2] != "") printf ":%d \n", hex2dec(a[2])
+            }
+        ' "${proc_net}/tcp" "${proc_net}/tcp6" 2>/dev/null && return 0
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null || true
+        return 0
+    fi
+    if [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; then
+        netstat -tln 2>/dev/null || true
+    fi
+}
+
+ech_is_local_tcp_port_bound() {
+    local p="${1:-}" hex_p="" proc_net="${XM_PROC_NET_DIR:-/proc/net}"
+    [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || return 1
+    if [ -r "${proc_net}/tcp" ] || [ -r "${proc_net}/tcp6" ]; then
+        hex_p=$(printf '%04X' "$p")
+        LC_ALL=C awk -v hp=":${hex_p}$" 'toupper($4) == "0A" && toupper($2) ~ hp {found=1; exit} END{exit !found}' "${proc_net}/tcp" "${proc_net}/tcp6" 2>/dev/null && return 0
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | grep -qE ":${p}([[:space:]]|$)" && return 0
+    elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; then
+        netstat -tln 2>/dev/null | grep -qE ":${p}([[:space:]]|$)" && return 0
+    fi
+    return 1
+}
+
+_ech_is_local_tcp_port_bound() {
+    ech_is_local_tcp_port_bound "$@"
+}
+
 ech_pick_free_local_port() {
     local used=" ${1:-} " p listen=""
-    if command -v ss >/dev/null 2>&1; then
-        listen=$(ss -tln 2>/dev/null || true)
-    elif command -v netstat >/dev/null 2>&1; then
-        listen=$(netstat -tln 2>/dev/null || true)
-    fi
+    listen=$(_ech_snapshot_tcp_listeners || true)
     for p in $(seq 43101 43250); do
         [[ "$used" == *" ${p} "* ]] && continue
-        if ! printf '%s\n' "$listen" | grep -qE ":${p}[[:space:]]"; then
+        if ! printf '%s\n' "$listen" | grep -qE ":${p}([[:space:]]|$)"; then
             echo "$p"
             return 0
         fi
     done
     echo "43199"
+}
+
+_ech_detect_loopback_addr() {
+    if [ -n "${ECH_TEST_LOOP_ADDR:-}" ]; then
+        printf '%s\n' "$ECH_TEST_LOOP_ADDR"
+        return 0
+    fi
+    if command -v ip >/dev/null 2>&1 && ! ip -4 addr show dev lo 2>/dev/null | grep -q '127\.0\.0\.1' && ip -6 addr show dev lo 2>/dev/null | grep -q '::1'; then
+        printf '::1\n'
+        return 0
+    fi
+    printf '127.0.0.1\n'
+}
+
+_ech_format_host_for_url() {
+    local h="${1:-127.0.0.1}"
+    if declare -F format_host_for_url >/dev/null 2>&1; then
+        format_host_for_url "$h"
+        return 0
+    fi
+    if [[ "$h" == *:* ]] && [[ "$h" != \[*\] ]]; then
+        printf '[%s]\n' "$h"
+    else
+        printf '%s\n' "$h"
+    fi
+}
+
+_ech_get_inbound_field_safe() {
+    local tag="${1:-}" field="${2:-}"
+    if declare -F get_inbound_field >/dev/null 2>&1; then
+        get_inbound_field "$tag" "$field"
+        return 0
+    fi
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 0
+    case "$field" in
+        port) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .port // empty' "$CONFIG" 2>/dev/null | head -n1 ;;
+        path) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.xhttpSettings.path // empty' "$CONFIG" 2>/dev/null | head -n1 ;;
+        cert) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.certificates[0].certificateFile // empty' "$CONFIG" 2>/dev/null | head -n1 ;;
+        uuid) jq -r '(.inbounds // [])[] | (.settings.clients // [])[] | .id // empty' "$CONFIG" 2>/dev/null | grep -E '^[0-9a-fA-F-]{36}$' | head -n1 ;;
+    esac
+}
+
+_ech_extract_sni_safe() {
+    local cert_f="${1:-}"
+    [ -n "$cert_f" ] && [ -f "$cert_f" ] || return 0
+    if declare -F extract_sni_from_cert >/dev/null 2>&1; then
+        extract_sni_from_cert "$cert_f"
+        return 0
+    fi
+    command -v openssl >/dev/null 2>&1 || return 0
+    local san_raw san_list first_concrete first_any cn
+    san_raw=$(openssl x509 -in "$cert_f" -noout -ext subjectAltName 2>/dev/null || true)
+    if ! printf '%s\n' "$san_raw" | grep -qE 'DNS:|IP Address:'; then
+        san_raw=$(openssl x509 -in "$cert_f" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; print}' || true)
+    fi
+    san_list=$(printf '%s\n' "$san_raw" | tr -d '\r' | grep -oE '(DNS:[^,[:space:]]+|IP Address:[^,[:space:]]+)' | sed -E 's/^(DNS:|IP Address:)//' || true)
+    first_concrete=$(printf '%s\n' "$san_list" | grep -v '^\*\.' | head -n1 || true)
+    first_any=$(printf '%s\n' "$san_list" | head -n1 || true)
+    if [ -n "$first_concrete" ]; then
+        echo "$first_concrete"
+        return 0
+    fi
+    cn=$(openssl x509 -in "$cert_f" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*//p' | sed -E 's#[,/].*$##' | tr -d ' \r\n' || true)
+    if [ -n "$cn" ] && [[ "$cn" != \*.* ]]; then
+        echo "$cn"
+        return 0
+    fi
+    [ -n "$first_any" ] && echo "$first_any"
+}
+
+_ech_cert_is_trusted_domain_safe() {
+    local cert_f="${1:-}" sni="${2:-}"
+    [ -n "$cert_f" ] && [ -f "$cert_f" ] && [ -n "$sni" ] || return 1
+    if declare -F hy2_cert_is_trusted_domain >/dev/null 2>&1; then
+        hy2_cert_is_trusted_domain "$cert_f" "$sni"
+        return $?
+    fi
+    [[ "$sni" == \*.* ]] && return 1
+    [[ "$sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$sni" == *:* ]] && return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    local subj iss
+    subj=$(openssl x509 -in "$cert_f" -noout -subject 2>/dev/null || true)
+    iss=$(openssl x509 -in "$cert_f" -noout -issuer 2>/dev/null || true)
+    [ -n "$subj" ] && [ -n "$iss" ] && [ "${subj#*=}" != "${iss#*=}" ]
+}
+
+_ech_cert_der_sha256_safe() {
+    local cert_f="${1:-}"
+    [ -n "$cert_f" ] && [ -f "$cert_f" ] || return 1
+    if declare -F cert_compute_der_sha256 >/dev/null 2>&1; then
+        cert_compute_der_sha256 "$cert_f"
+        return $?
+    fi
+    command -v openssl >/dev/null 2>&1 || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        openssl x509 -in "$cert_f" -outform DER 2>/dev/null | sha256sum | awk '{print tolower($1)}'
+    elif command -v shasum >/dev/null 2>&1; then
+        openssl x509 -in "$cert_f" -outform DER 2>/dev/null | shasum -a 256 | awk '{print tolower($1)}'
+    else
+        openssl x509 -in "$cert_f" -outform DER 2>/dev/null | openssl dgst -sha256 | awk '{print tolower($NF)}'
+    fi
 }
 
 ech_build_doh_https_query_b64() {
@@ -493,17 +751,244 @@ ech_verify_doh_wire_response() {
     '
 }
 
-ech_test() {
-    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
-    load_tunnel_meta
-    load_ech_meta
+_ECH_TEST_SPECS=()
+_ECH_TEST_FIRST_PORT=0
+_ECH_TEST_LAST_PORT=0
+_ECH_TEST_LOOP_ADDR="127.0.0.1"
 
-    local tcp_k h3_k hy2_k any_enabled=0 overall_rc=0
-    tcp_k=$(ech_get_inbound_keys "xhttp-cdn-443-in")
+_ech_normalize_test_sni_and_pin() {
+    local _cert="${1:-}" _raw_sni="${2:-}"
+    _TEST_PIN=""
+    _TEST_SNI="$_raw_sni"
+    if [[ "$_TEST_SNI" == \*.* ]]; then
+        _TEST_SNI="www.${_TEST_SNI#\*.}"
+    fi
+    if [ -n "$_cert" ] && [ -f "$_cert" ]; then
+        if ! _ech_cert_is_trusted_domain_safe "$_cert" "$_raw_sni" || [[ "$_TEST_SNI" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$_TEST_SNI" == *:* ]] || [ -z "$_TEST_SNI" ]; then
+            _TEST_PIN=$(_ech_cert_der_sha256_safe "$_cert" || true)
+        fi
+    fi
+    if [ -z "$_TEST_SNI" ] || [[ "$_TEST_SNI" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$_TEST_SNI" == *:* ]]; then
+        _TEST_SNI="localhost"
+    fi
+}
+
+# 构建 RFC 9849 HPKE 正向 (echForceQuery:"full") + 无 ECH 向下兼容 + 负向错密钥 (同外层 SNI cloudflare-ech.com + echForceQuery:"full") 沙箱客户端配置
+ech_build_test_client_config() {
+    local out_cfg="${1:-}" override_wrong_ech="${2:-}" req_loop_addr="${3:-}"
+    [ -n "$out_cfg" ] && [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 1
+
+    _ECH_TEST_SPECS=()
+    _ECH_TEST_FIRST_PORT=0
+    _ECH_TEST_LAST_PORT=0
+    local loop_addr="$req_loop_addr"
+    [ -z "$loop_addr" ] && loop_addr=$(_ech_detect_loopback_addr)
+    _ECH_TEST_LOOP_ADDR="$loop_addr"
+
+    local tcp_tag tcp_k h3_k hy2_k uuid
+    tcp_tag=$(_ech_resolve_direct_tcp_tag)
+    tcp_k=$(ech_get_inbound_keys "$tcp_tag")
+    h3_k=$(ech_get_inbound_keys "xhttp-h3-in")
+    hy2_k=$(ech_get_inbound_keys "hysteria2-in")
+    uuid=$(_ech_get_inbound_field_safe "" "uuid")
+
+    if [ -z "$tcp_k" ] && [ -z "$h3_k" ] && [ -z "$hy2_k" ]; then
+        return 1
+    fi
+
+    local inbounds_json="[]" outbounds_json="[]" rules_json="[]" used_ports=""
+
+    if [ -n "$tcp_k" ] && [ -n "$uuid" ]; then
+        local tcp_cfg tcp_outer tcp_wrong tcp_cert tcp_sni tcp_pin tcp_port tcp_path tcp_mode p_ok p_compat p_bad
+        tcp_cfg=$(ech_derive_config_list "$tcp_k" 2>/dev/null || true)
+        [ -n "$tcp_cfg" ] || return 1
+        tcp_outer=$(ech_extract_public_name "$tcp_cfg" 2>/dev/null || echo "$ECH_DEFAULT_OUTER_SNI")
+        [ -z "$tcp_outer" ] && tcp_outer="$ECH_DEFAULT_OUTER_SNI"
+        if [ -n "$override_wrong_ech" ] && [ "$override_wrong_ech" != "$tcp_cfg" ]; then
+            tcp_wrong="$override_wrong_ech"
+        else
+            tcp_wrong=$(ech_generate_wrong_config_list "$tcp_cfg" "$tcp_outer" 2>/dev/null || true)
+        fi
+        tcp_cert=$(_ech_get_inbound_field_safe "$tcp_tag" "cert")
+        [ -z "$tcp_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && tcp_cert="/etc/xray/cert/cert.crt"
+        _ech_normalize_test_sni_and_pin "$tcp_cert" "$(_ech_extract_sni_safe "$tcp_cert")"
+        tcp_sni="$_TEST_SNI"; tcp_pin="$_TEST_PIN"
+        tcp_port=$(_ech_get_inbound_field_safe "$tcp_tag" "port")
+        tcp_path=$(_ech_get_inbound_field_safe "$tcp_tag" "path")
+        tcp_mode=$(jq -r --arg t "$tcp_tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.xhttpSettings.mode // "auto"' "$CONFIG" 2>/dev/null | head -n1 || echo "auto")
+        [ -z "$tcp_mode" ] && tcp_mode="auto"
+
+        p_ok=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_ok}"
+        p_compat=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_compat}"
+        [ "$_ECH_TEST_FIRST_PORT" -eq 0 ] && _ECH_TEST_FIRST_PORT="$p_ok"
+
+        inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_ok" '$arr + [{tag:"in-tcp-ech", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
+        outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg mode "$tcp_mode" --arg ech "$tcp_cfg" --arg pin "$tcp_pin" '
+            $arr + [{tag:"out-tcp-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+        ')
+        rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-ech"], outboundTag:"out-tcp-ech"}]')
+        _ECH_TEST_SPECS+=("expect_ok:${p_ok}:直连 XHTTP TCP (${tcp_port:-443}) + HPKE ECH (outer=${tcp_outer})")
+
+        inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_compat" '$arr + [{tag:"in-tcp-noech", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
+        outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg mode "$tcp_mode" --arg pin "$tcp_pin" '
+            $arr + [{tag:"out-tcp-noech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"]} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+        ')
+        rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-noech"], outboundTag:"out-tcp-noech"}]')
+        _ECH_TEST_SPECS+=("expect_ok:${p_compat}:直连 XHTTP TCP (${tcp_port:-443}) 无 ECH 向下兼容")
+
+        if [ -n "$tcp_wrong" ]; then
+            p_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_bad}"
+            inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_bad" '$arr + [{tag:"in-tcp-bad", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
+            outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg mode "$tcp_mode" --arg ech "$tcp_wrong" --arg pin "$tcp_pin" '
+                $arr + [{tag:"out-tcp-bad", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+            ')
+            rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-bad"], outboundTag:"out-tcp-bad"}]')
+            _ECH_TEST_SPECS+=("expect_fail:${p_bad}:直连 XHTTP TCP 错误 HPKE 密钥拦截 (outer=${tcp_outer}, echForceQuery=full)")
+        fi
+    fi
+
+    if [ -n "$h3_k" ] && [ -n "$uuid" ]; then
+        local h3_cfg h3_outer h3_wrong h3_cert h3_sni h3_pin h3_port h3_path h3_mode p_h3 p_h3_bad
+        h3_cfg=$(ech_derive_config_list "$h3_k" 2>/dev/null || true)
+        [ -n "$h3_cfg" ] || return 1
+        h3_outer=$(ech_extract_public_name "$h3_cfg" 2>/dev/null || echo "$ECH_DEFAULT_OUTER_SNI")
+        [ -z "$h3_outer" ] && h3_outer="$ECH_DEFAULT_OUTER_SNI"
+        if [ -n "$override_wrong_ech" ] && [ "$override_wrong_ech" != "$h3_cfg" ]; then
+            h3_wrong="$override_wrong_ech"
+        else
+            h3_wrong=$(ech_generate_wrong_config_list "$h3_cfg" "$h3_outer" 2>/dev/null || true)
+        fi
+        h3_cert=$(_ech_get_inbound_field_safe "xhttp-h3-in" "cert")
+        [ -z "$h3_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && h3_cert="/etc/xray/cert/cert.crt"
+        _ech_normalize_test_sni_and_pin "$h3_cert" "$(_ech_extract_sni_safe "$h3_cert")"
+        h3_sni="$_TEST_SNI"; h3_pin="$_TEST_PIN"
+        h3_port=$(_ech_get_inbound_field_safe "xhttp-h3-in" "port")
+        h3_path=$(_ech_get_inbound_field_safe "xhttp-h3-in" "path")
+        h3_mode=$(jq -r '(.inbounds // [])[] | select(.tag == "xhttp-h3-in") | .streamSettings.xhttpSettings.mode // "auto"' "$CONFIG" 2>/dev/null | head -n1 || echo "auto")
+        [ -z "$h3_mode" ] && h3_mode="auto"
+
+        p_h3=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_h3}"
+        [ "$_ECH_TEST_FIRST_PORT" -eq 0 ] && _ECH_TEST_FIRST_PORT="$p_h3"
+
+        inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_h3" '$arr + [{tag:"in-h3-ech", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
+        outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${h3_port:-443}" --arg uuid "$uuid" --arg sni "$h3_sni" --arg path "$h3_path" --arg mode "$h3_mode" --arg ech "$h3_cfg" --arg pin "$h3_pin" '
+            $arr + [{tag:"out-h3-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+        ')
+        rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-h3-ech"], outboundTag:"out-h3-ech"}]')
+        _ECH_TEST_SPECS+=("expect_ok:${p_h3}:直连 XHTTP H3 (${h3_port:-443}/udp) + HPKE ECH (outer=${h3_outer})")
+
+        if [ -n "$h3_wrong" ]; then
+            p_h3_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_h3_bad}"
+            inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_h3_bad" '$arr + [{tag:"in-h3-bad", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
+            outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${h3_port:-443}" --arg uuid "$uuid" --arg sni "$h3_sni" --arg path "$h3_path" --arg mode "$h3_mode" --arg ech "$h3_wrong" --arg pin "$h3_pin" '
+                $arr + [{tag:"out-h3-bad", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+            ')
+            rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-h3-bad"], outboundTag:"out-h3-bad"}]')
+            _ECH_TEST_SPECS+=("expect_fail:${p_h3_bad}:直连 XHTTP H3 错误 HPKE 密钥拦截 (outer=${h3_outer}, echForceQuery=full)")
+        fi
+    fi
+
+    if [ -n "$hy2_k" ]; then
+        local hy2_json hy2_cfg hy2_outer hy2_wrong hy2_port hy2_auth hy2_cert hy2_sni hy2_pin hy2_obfs hy2_qp hy2_fm_json="{}" p_hy2 p_hy2_bad
+        hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
+        if [ -n "$hy2_json" ]; then
+            hy2_cfg=$(ech_derive_config_list "$hy2_k" 2>/dev/null || true)
+            [ -n "$hy2_cfg" ] || return 1
+            hy2_outer=$(ech_extract_public_name "$hy2_cfg" 2>/dev/null || echo "$ECH_DEFAULT_OUTER_SNI")
+            [ -z "$hy2_outer" ] && hy2_outer="$ECH_DEFAULT_OUTER_SNI"
+            if [ -n "$override_wrong_ech" ] && [ "$override_wrong_ech" != "$hy2_cfg" ]; then
+                hy2_wrong="$override_wrong_ech"
+            else
+                hy2_wrong=$(ech_generate_wrong_config_list "$hy2_cfg" "$hy2_outer" 2>/dev/null || true)
+            fi
+            hy2_port=$(printf '%s' "$hy2_json" | jq -r '.port // empty')
+            hy2_auth=$(printf '%s' "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty')
+            hy2_cert=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // empty')
+            hy2_obfs=$(printf '%s' "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | head -n1)
+            hy2_qp=$(printf '%s' "$hy2_json" | jq -c '.streamSettings.finalmask.quicParams // {"congestion":"bbr","bbrProfile":"standard"}')
+            _ech_normalize_test_sni_and_pin "$hy2_cert" "$(_ech_extract_sni_safe "$hy2_cert")"
+            hy2_sni="$_TEST_SNI"; hy2_pin="$_TEST_PIN"
+            hy2_fm_json=$(jq -cn --argjson qp "$hy2_qp" '{quicParams:$qp}')
+            [ -n "$hy2_obfs" ] && hy2_fm_json=$(jq -cn --argjson fm "$hy2_fm_json" --arg pw "$hy2_obfs" '$fm + {udp:[{type:"salamander", settings:{password:$pw}}]}')
+
+            p_hy2=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_hy2}"
+            [ "$_ECH_TEST_FIRST_PORT" -eq 0 ] && _ECH_TEST_FIRST_PORT="$p_hy2"
+
+            inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_hy2" '$arr + [{tag:"in-hy2-ech", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
+            outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$hy2_cfg" --arg pin "$hy2_pin" --argjson fm "$hy2_fm_json" '
+                $arr + [{tag:"out-hy2-ech", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
+            ')
+            rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-hy2-ech"], outboundTag:"out-hy2-ech"}]')
+            _ECH_TEST_SPECS+=("expect_ok:${p_hy2}:Hysteria2 (${hy2_port:-18443}/udp) + HPKE ECH (outer=${hy2_outer})")
+
+            if [ -n "$hy2_wrong" ]; then
+                p_hy2_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_hy2_bad}"
+                inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_hy2_bad" '$arr + [{tag:"in-hy2-bad", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
+                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$hy2_wrong" --arg pin "$hy2_pin" --argjson fm "$hy2_fm_json" '
+                    $arr + [{tag:"out-hy2-bad", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
+                ')
+                rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-hy2-bad"], outboundTag:"out-hy2-bad"}]')
+                _ECH_TEST_SPECS+=("expect_fail:${p_hy2_bad}:Hysteria2 错误 HPKE 密钥拦截 (outer=${hy2_outer}, echForceQuery=full)")
+            fi
+        fi
+    fi
+
+    [ "${#_ECH_TEST_SPECS[@]}" -gt 0 ] || return 1
+    local _last_spec="${_ECH_TEST_SPECS[${#_ECH_TEST_SPECS[@]}-1]}" _last_rest=""
+    _last_rest="${_last_spec#*:}"
+    _ECH_TEST_LAST_PORT="${_last_rest%%:*}"
+    mkdir -p "$(dirname "$out_cfg")"
+    (
+        umask 077
+        jq -cn --argjson inbs "$inbounds_json" --argjson outs "$outbounds_json" --argjson rules "$rules_json" '
+            {log:{loglevel:"warning"}, inbounds:$inbs, outbounds:$outs, routing:{domainStrategy:"AsIs", rules:$rules}}
+        ' > "$out_cfg"
+    )
+    chmod 600 "$out_cfg" 2>/dev/null || true
+    return 0
+}
+
+ech_test() {
+    local build_only="" wrong_override=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            help|-h|--help)
+                ech_print_help
+                return 0
+                ;;
+            --build-only)
+                [ $# -ge 2 ] || { echo -e "${RED}❌ --build-only 缺少输出文件路径！${PLAIN}"; return 1; }
+                build_only="$2"
+                shift 2
+                ;;
+            --wrong-ech)
+                [ $# -ge 2 ] || { echo -e "${RED}❌ --wrong-ech 缺少参数！${PLAIN}"; return 1; }
+                wrong_override="$2"
+                shift 2
+                ;;
+            *)
+                echo -e "${RED}❌ 未知参数: $1（运行 'xm ech --help' 查看用法）${PLAIN}"
+                return 1
+                ;;
+        esac
+    done
+
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
+    if [ -n "$build_only" ]; then
+        ech_build_test_client_config "$build_only" "$wrong_override"
+        return $?
+    fi
+
+    declare -F load_tunnel_meta >/dev/null 2>&1 && load_tunnel_meta || : "${TUNNEL_MODE:=0}"
+    declare -F load_ech_meta >/dev/null 2>&1 && load_ech_meta || { : "${CF_ECH_ENABLED:=0}"; : "${CF_ECH_CONFIG:=$ECH_DEFAULT_CF_CONFIG}"; }
+
+    local tcp_tag tcp_k h3_k hy2_k any_enabled=0 overall_rc=0
+    tcp_tag=$(_ech_resolve_direct_tcp_tag)
+    tcp_k=$(ech_get_inbound_keys "$tcp_tag")
     h3_k=$(ech_get_inbound_keys "xhttp-h3-in")
     hy2_k=$(ech_get_inbound_keys "hysteria2-in")
 
-    if [ -n "$tcp_k" ] || [ -n "$h3_k" ] || [ -n "$hy2_k" ] || [ "$CF_ECH_ENABLED" = "1" ]; then
+    if [ -n "$tcp_k" ] || [ -n "$h3_k" ] || [ -n "$hy2_k" ] || [ "${CF_ECH_ENABLED:-0}" = "1" ]; then
         any_enabled=1
     fi
     if [ "$any_enabled" -eq 0 ]; then
@@ -512,192 +997,114 @@ ech_test() {
     fi
 
     if [ -n "$tcp_k" ] || [ -n "$h3_k" ] || [ -n "$hy2_k" ]; then
-        echo -e "${CYAN}>>> 正在启动临时沙箱客户端验证本地直连 / Hy2 ECH 握手与错密钥拦截...${PLAIN}"
+        if [ ! -x "$XRAY_BIN" ] && ! command -v "$XRAY_BIN" >/dev/null 2>&1; then
+            echo -e "${RED}❌ 未找到可执行 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+            return 1
+        fi
+        echo -e "${CYAN}>>> 正在启动临时沙箱客户端验证 RFC 9849 HPKE ECH 握手、延迟与错密钥密码学拦截...${PLAIN}"
         (
             set +e
-            tmp_dir=$(mktemp -d /tmp/xm-ech-test.XXXXXX)
-            tmp_cfg="${tmp_dir}/client.json"
-            tmp_log="${tmp_dir}/client.log"
-            tmp_pid=""
+            local tmp_dir="" tmp_cfg="" tmp_log="" tmp_pid="" _ech_cleaned=0
             _ech_test_cleanup() {
+                [ "$_ech_cleaned" -eq 1 ] && return 0
+                _ech_cleaned=1
                 if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
                     kill "$tmp_pid" 2>/dev/null || true
                     wait "$tmp_pid" 2>/dev/null || true
                 fi
-                rm -rf "$tmp_dir"
+                [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
             }
-            trap _ech_test_cleanup EXIT
+            trap '_ech_test_cleanup; exit 130' INT TERM
+            trap '_ech_test_cleanup' EXIT
 
-            local wrong_ech=""
-            ech_generate_pair "mismatch-ech.example" >/dev/null 2>&1 && wrong_ech="$_ECH_GEN_CFG"
+            tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/xm-ech-test.XXXXXX" 2>/dev/null || mktemp -d)
+            tmp_cfg="${tmp_dir}/client.json"
+            tmp_log="${tmp_dir}/client.log"
 
-            local inbounds_json="[]" outbounds_json="[]" rules_json="[]"
-            local test_specs=() first_port=0 used_ports=""
-            local uuid loop_addr="127.0.0.1"
-            if command -v ip >/dev/null 2>&1 && ! ip -4 addr show dev lo 2>/dev/null | grep -q '127\.0\.0\.1' && ip -6 addr show dev lo 2>/dev/null | grep -q '::1'; then
-                loop_addr="::1"
-            fi
-            uuid=$(get_inbound_field "" "uuid")
-
-            _ech_normalize_test_sni_and_pin() {
-                local _cert="$1" _raw_sni="$2"
-                _TEST_PIN=""
-                _TEST_SNI="$_raw_sni"
-                if [[ "$_TEST_SNI" == \*.* ]]; then
-                    _TEST_SNI="www.${_TEST_SNI#\*.}"
-                fi
-                if ! hy2_cert_is_trusted_domain "$_cert" "$_raw_sni" || [[ "$_TEST_SNI" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$_TEST_SNI" == *:* ]] || [ -z "$_TEST_SNI" ]; then
-                    _TEST_PIN=$(cert_compute_der_sha256 "$_cert" || true)
-                fi
-                if [ -z "$_TEST_SNI" ] || [[ "$_TEST_SNI" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$_TEST_SNI" == *:* ]]; then
-                    _TEST_SNI="localhost"
-                fi
-            }
-
-            if [ -n "$tcp_k" ] && [ -n "$uuid" ]; then
-                local tcp_cfg tcp_cert tcp_sni tcp_pin tcp_port tcp_path p_ok p_compat p_bad
-                tcp_cfg=$(ech_derive_config_list "$tcp_k" 2>/dev/null || true)
-                tcp_cert=$(get_inbound_field "xhttp-cdn-443-in" "cert")
-                [ -z "$tcp_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && tcp_cert="/etc/xray/cert/cert.crt"
-                _ech_normalize_test_sni_and_pin "$tcp_cert" "$(extract_sni_from_cert "$tcp_cert")"
-                tcp_sni="$_TEST_SNI"; tcp_pin="$_TEST_PIN"
-                tcp_port=$(get_inbound_field "xhttp-cdn-443-in" "port")
-                tcp_path=$(get_inbound_field "xhttp-cdn-443-in" "path")
-
-                p_ok=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_ok}"
-                p_compat=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_compat}"
-                [ "$first_port" -eq 0 ] && first_port="$p_ok"
-
-                inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_ok" '$arr + [{tag:"in-tcp-ech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg ech "$tcp_cfg" --arg pin "$tcp_pin" '
-                    $arr + [{tag:"out-tcp-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
-                ')
-                rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-ech"], outboundTag:"out-tcp-ech"}]')
-                test_specs+=("expect_ok:${p_ok}:直连 XHTTP TCP (${tcp_port:-443}) + 正确 ECH")
-
-                inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_compat" '$arr + [{tag:"in-tcp-noech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg pin "$tcp_pin" '
-                    $arr + [{tag:"out-tcp-noech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
-                ')
-                rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-noech"], outboundTag:"out-tcp-noech"}]')
-                test_specs+=("expect_ok:${p_compat}:直连 XHTTP TCP (${tcp_port:-443}) 无 ECH 向下兼容")
-
-                if [ -n "$wrong_ech" ]; then
-                    p_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_bad}"
-                    inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_bad" '$arr + [{tag:"in-tcp-bad", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                    outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg ech "$wrong_ech" --arg pin "$tcp_pin" '
-                        $arr + [{tag:"out-tcp-bad", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
-                    ')
-                    rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-bad"], outboundTag:"out-tcp-bad"}]')
-                    test_specs+=("expect_fail:${p_bad}:直连 XHTTP TCP 错误 ECH 严格拦截测试")
-                fi
-            fi
-
-            if [ -n "$h3_k" ] && [ -n "$uuid" ]; then
-                local h3_cfg h3_cert h3_sni h3_pin h3_port h3_path p_h3
-                h3_cfg=$(ech_derive_config_list "$h3_k" 2>/dev/null || true)
-                h3_cert=$(get_inbound_field "xhttp-h3-in" "cert")
-                [ -z "$h3_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && h3_cert="/etc/xray/cert/cert.crt"
-                _ech_normalize_test_sni_and_pin "$h3_cert" "$(extract_sni_from_cert "$h3_cert")"
-                h3_sni="$_TEST_SNI"; h3_pin="$_TEST_PIN"
-                h3_port=$(get_inbound_field "xhttp-h3-in" "port")
-                h3_path=$(get_inbound_field "xhttp-h3-in" "path")
-
-                p_h3=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_h3}"
-                [ "$first_port" -eq 0 ] && first_port="$p_h3"
-
-                inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_h3" '$arr + [{tag:"in-h3-ech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${h3_port:-8443}" --arg uuid "$uuid" --arg sni "$h3_sni" --arg path "$h3_path" --arg ech "$h3_cfg" --arg pin "$h3_pin" '
-                    $arr + [{tag:"out-h3-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
-                ')
-                rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-h3-ech"], outboundTag:"out-h3-ech"}]')
-                test_specs+=("expect_ok:${p_h3}:直连 XHTTP H3 (${h3_port:-8443}/udp) + 正确 ECH")
-            fi
-
-            if [ -n "$hy2_k" ]; then
-                local hy2_json hy2_cfg hy2_port hy2_auth hy2_cert hy2_sni hy2_pin hy2_obfs hy2_fm_json="{}" p_hy2 p_hy2_bad
-                hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
-                hy2_cfg=$(ech_derive_config_list "$hy2_k" 2>/dev/null || true)
-                hy2_port=$(echo "$hy2_json" | jq -r '.port // empty')
-                hy2_auth=$(echo "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty')
-                hy2_cert=$(echo "$hy2_json" | jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // empty')
-                hy2_obfs=$(echo "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | head -n1)
-                _ech_normalize_test_sni_and_pin "$hy2_cert" "$(extract_sni_from_cert "$hy2_cert")"
-                hy2_sni="$_TEST_SNI"; hy2_pin="$_TEST_PIN"
-                hy2_fm_json='{"quicParams":{"congestion":"bbr","bbrProfile":"standard"}}'
-                [ -n "$hy2_obfs" ] && hy2_fm_json=$(jq -cn --argjson fm "$hy2_fm_json" --arg pw "$hy2_obfs" '$fm + {udp:[{type:"salamander", settings:{password:$pw}}]}')
-
-                p_hy2=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_hy2}"
-                [ "$first_port" -eq 0 ] && first_port="$p_hy2"
-
-                inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_hy2" '$arr + [{tag:"in-hy2-ech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$hy2_cfg" --arg pin "$hy2_pin" --argjson fm "$hy2_fm_json" '
-                    $arr + [{tag:"out-hy2-ech", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
-                ')
-                rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-hy2-ech"], outboundTag:"out-hy2-ech"}]')
-                test_specs+=("expect_ok:${p_hy2}:Hysteria2 (${hy2_port:-18443}/udp) + 正确 ECH")
-
-                if [ -n "$wrong_ech" ]; then
-                    p_hy2_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_hy2_bad}"
-                    inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_hy2_bad" '$arr + [{tag:"in-hy2-bad", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                    outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$wrong_ech" --arg pin "$hy2_pin" --argjson fm "$hy2_fm_json" '
-                        $arr + [{tag:"out-hy2-bad", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
-                    ')
-                    rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-hy2-bad"], outboundTag:"out-hy2-bad"}]')
-                    test_specs+=("expect_fail:${p_hy2_bad}:Hysteria2 错误 ECH 严格拦截测试")
-                fi
-            fi
-            unset -f _ech_normalize_test_sni_and_pin 2>/dev/null || true
-
-            jq -cn --argjson inbs "$inbounds_json" --argjson outs "$outbounds_json" --argjson rules "$rules_json" '
-                {log:{loglevel:"warning"}, inbounds:$inbs, outbounds:$outs, routing:{domainStrategy:"AsIs", rules:$rules}}
-            ' > "$tmp_cfg"
-
-            if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-                echo -e "${RED}❌ 沙箱测试配置校验失败！${PLAIN}"
-                XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" || true
+            if ! ech_build_test_client_config "$tmp_cfg" "$wrong_override"; then
+                echo -e "${RED}❌ 沙箱 ECH 测试配置生成失败！${PLAIN}"
                 exit 1
             fi
 
-            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
+            if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -config "$tmp_cfg" >/dev/null 2>&1; then
+                echo -e "${RED}❌ 沙箱测试配置校验失败！${PLAIN}"
+                XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -config "$tmp_cfg" || true
+                exit 1
+            fi
+
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -config "$tmp_cfg" >"$tmp_log" 2>&1 &
             tmp_pid=$!
 
-            local ready=0 _i
-            for _i in $(seq 1 20); do
-                kill -0 "$tmp_pid" 2>/dev/null || break
-                if (command -v ss >/dev/null 2>&1 && ss -tln 2>/dev/null | grep -qE ":${first_port}[[:space:]]") || \
-                   (command -v netstat >/dev/null 2>&1 && netstat -tln 2>/dev/null | grep -qE ":${first_port}[[:space:]]"); then
-                    ready=1
-                    break
-                fi
-                sleep 0.15
-            done
+            local ready=0 _i can_check_port=0 proc_net="${XM_PROC_NET_DIR:-/proc/net}"
+            if [ -r "${proc_net}/tcp" ] || [ -r "${proc_net}/tcp6" ] || command -v ss >/dev/null 2>&1 || { [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; }; then
+                can_check_port=1
+            fi
+            if [ "$can_check_port" -eq 1 ] && [ "$_ECH_TEST_FIRST_PORT" -gt 0 ]; then
+                for _i in $(seq 1 25); do
+                    kill -0 "$tmp_pid" 2>/dev/null || break
+                    if ech_is_local_tcp_port_bound "$_ECH_TEST_FIRST_PORT" && { [ "${_ECH_TEST_LAST_PORT:-0}" -le 0 ] || ech_is_local_tcp_port_bound "$_ECH_TEST_LAST_PORT"; }; then
+                        ready=1
+                        break
+                    fi
+                    sleep 0.15
+                done
+            else
+                sleep 0.25
+                kill -0 "$tmp_pid" 2>/dev/null && ready=1
+            fi
             if [ "$ready" -ne 1 ] && ! kill -0 "$tmp_pid" 2>/dev/null; then
                 echo -e "${RED}❌ 沙箱进程启动失败，日志如下：${PLAIN}"
                 tail -n 20 "$tmp_log" 2>/dev/null || true
                 exit 1
             fi
 
-            local spec expect port label code fail=0
-            for spec in "${test_specs[@]}"; do
+            local proxy_host probe_url fallback_url active_probe_url
+            proxy_host=$(_ech_format_host_for_url "$_ECH_TEST_LOOP_ADDR")
+            probe_url="${ECH_TEST_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+            fallback_url="https://1.1.1.1/cdn-cgi/trace"
+            if [ "$_ECH_TEST_LOOP_ADDR" = "::1" ] || { command -v ip >/dev/null 2>&1 && ! ip -4 route show default 2>/dev/null | grep -q .; }; then
+                fallback_url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
+            fi
+            active_probe_url="$probe_url"
+
+            local spec expect rest port label res="" code="" t_sec="" rtt_ms="" fail=0
+            for spec in "${_ECH_TEST_SPECS[@]}"; do
                 expect="${spec%%:*}"
-                local rest="${spec#*:}"
+                rest="${spec#*:}"
                 port="${rest%%:*}"
                 label="${rest#*:}"
-                code=$(curl -sS -x "socks5h://127.0.0.1:${port}" -o /dev/null -w '%{http_code}' --connect-timeout 6 --max-time 10 "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || true)
-                [ -z "$code" ] && code="000"
                 if [ "$expect" = "expect_ok" ]; then
-                    if [ "$code" = "200" ]; then
-                        echo -e "  ${GREEN}✅ 通过${PLAIN} [${label}] (HTTP 200)"
+                    res=$(curl -sS -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$probe_url" 2>/dev/null || true)
+                    code="${res%% *}"
+                    t_sec="${res#* }"
+                    if [ "$code" != "200" ] && [ "$code" != "204" ] && [ -z "${ECH_TEST_URL:-}" ]; then
+                        res=$(curl -sS -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$fallback_url" 2>/dev/null || true)
+                        code="${res%% *}"
+                        t_sec="${res#* }"
+                        if [ "$code" = "200" ] || [ "$code" = "204" ]; then
+                            active_probe_url="$fallback_url"
+                        fi
+                    elif [ "$code" = "200" ] || [ "$code" = "204" ]; then
+                        active_probe_url="$probe_url"
+                    fi
+                    [ -z "$code" ] && code="000"
+                    rtt_ms=$(LC_ALL=C awk -v t="${t_sec:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }' 2>/dev/null || echo "?")
+                    if [ "$code" = "200" ] || [ "$code" = "204" ]; then
+                        echo -e "  ${GREEN}✅ 通过${PLAIN} [${label}] (HTTP ${code}, ${rtt_ms}ms)"
                     else
                         echo -e "  ${RED}❌ 失败${PLAIN} [${label}] (HTTP ${code})"
                         fail=1
                     fi
                 else
-                    if [ "$code" != "200" ]; then
-                        echo -e "  ${GREEN}✅ 通过${PLAIN} [${label}] (已按预期拒绝握手: HTTP ${code})"
+                    res=$(curl -sS -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 4 --max-time 6 "$active_probe_url" 2>/dev/null || true)
+                    code="${res%% *}"
+                    t_sec="${res#* }"
+                    [ -z "$code" ] && code="000"
+                    rtt_ms=$(LC_ALL=C awk -v t="${t_sec:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }' 2>/dev/null || echo "?")
+                    if [ "$code" != "200" ] && [ "$code" != "204" ]; then
+                        echo -e "  ${GREEN}✅ 通过${PLAIN} [${label}] (已按预期拒绝错密钥握手: HTTP ${code}, ${rtt_ms}ms)"
                     else
-                        echo -e "  ${RED}❌ 异常${PLAIN} [${label}] (错密钥竟仍连通: HTTP 200)"
+                        echo -e "  ${RED}❌ 异常${PLAIN} [${label}] (错 HPKE 密钥竟仍连通: HTTP ${code})"
                         fail=1
                     fi
                 fi
@@ -710,7 +1117,7 @@ ech_test() {
         ) || overall_rc=1
     fi
 
-    if [ "$CF_ECH_ENABLED" = "1" ]; then
+    if [ "${CF_ECH_ENABLED:-0}" = "1" ]; then
         echo -e "${CYAN}>>> 正在检测优选节点客户端 ECH 订阅参数 (${CF_ECH_CONFIG})...${PLAIN}"
         if [[ "$CF_ECH_CONFIG" == *"://"* ]]; then
             local q_dom="cloudflare-ech.com" doh_url="$CF_ECH_CONFIG"
@@ -719,9 +1126,9 @@ ech_test() {
                 doh_url="${CF_ECH_CONFIG#*+}"
             fi
             if [[ "$doh_url" == https://* ]]; then
-                local q_b64 resp_tmp resp_sz wire_res="" ech_sz=""
+                local q_b64 resp_tmp="" resp_sz wire_res="" ech_sz=""
                 q_b64=$(ech_build_doh_https_query_b64 "$q_dom")
-                resp_tmp=$(mktemp)
+                resp_tmp=$(mktemp "${TMPDIR:-/tmp}/xm-ech-doh.XXXXXX" 2>/dev/null || mktemp)
                 if curl -fsS --connect-timeout 5 --max-time 8 -H "Accept: application/dns-message" "${doh_url}?dns=${q_b64}" -o "$resp_tmp" 2>/dev/null; then
                     resp_sz=$(wc -c < "$resp_tmp" 2>/dev/null || echo 0)
                     if wire_res=$(ech_verify_doh_wire_response "$resp_tmp"); then
@@ -734,7 +1141,7 @@ ech_test() {
                 else
                     echo -e "  ${YELLOW}⚠️ 警告${PLAIN} [DoH HTTPS/ECH 记录查询] 当前 VPS 访问 ${doh_url} 失败（请在实际国内客户端侧验证 DoH 连通性）"
                 fi
-                rm -f "$resp_tmp"
+                rm -f "$resp_tmp" 2>/dev/null || true
             else
                 echo -e "  ${CYAN}ℹ️${PLAIN} 非 HTTPS DoH 地址 (${doh_url})，请直接在客户端侧联网验证。"
             fi
@@ -764,7 +1171,7 @@ ech_print_help() {
     echo "xm ech cdn set                交互选择优选节点 ECH DoH 源"
     echo "xm ech rotate [direct|hy2|all] [--sni]  轮换 ECH 密钥或修改外层 SNI"
     echo "xm ech all on|off [--sni]     快捷全开或全关三项 ECH"
-    echo "xm ech test                   沙箱自检已开启的 ECH 握手与兼容性"
+    echo "xm ech test [--build-only <文件>]  沙箱自检 RFC 9849 HPKE ECH 握手延迟与错密钥拦截"
     echo "=================================================="
 }
 
@@ -901,6 +1308,15 @@ ech_menu() {
 }
 
 manage_ech() {
+    local _earg
+    for _earg in "$@"; do
+        case "$_earg" in
+            help|-h|--help)
+                ech_print_help
+                return 0
+                ;;
+        esac
+    done
     local sub="${1:-}"
     [ $# -gt 0 ] && shift
     case "$sub" in
@@ -1001,7 +1417,7 @@ manage_ech() {
             esac
             ;;
         test|verify|check)
-            ech_test
+            ech_test "$@"
             ;;
         help|-h|--help)
             ech_print_help

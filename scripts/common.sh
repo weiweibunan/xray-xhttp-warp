@@ -3642,6 +3642,118 @@ is_bare_ip_literal() {
     return 1
 }
 
+# 校验 X.509 证书与私钥是否同时合法、未在 min_sec 秒内过期且公钥严格匹配
+is_cert_key_pair_usable() {
+    local cert_file="${1:-}"
+    local key_file="${2:-}"
+    local min_sec="${3:-0}"
+    [ -n "$cert_file" ] && [ -s "$cert_file" ] && [ -n "$key_file" ] && [ -s "$key_file" ] || return 1
+    [[ "$min_sec" =~ ^[0-9]+$ ]] || min_sec=0
+    if ! command -v openssl >/dev/null 2>&1; then
+        return 0
+    fi
+    openssl x509 -in "$cert_file" -noout -checkend "$min_sec" >/dev/null 2>&1 || return 1
+    local cert_pub="" key_pub=""
+    cert_pub=$(openssl x509 -in "$cert_file" -noout -pubkey 2>/dev/null | tr -d ' \t\r\n' || true)
+    key_pub=$( (openssl pkey -in "$key_file" -pubout 2>/dev/null || openssl ec -in "$key_file" -pubout 2>/dev/null || openssl rsa -in "$key_file" -pubout 2>/dev/null) | tr -d ' \t\r\n' || true)
+    [ -n "$cert_pub" ] && [ -n "$key_pub" ] && [ "$cert_pub" = "$key_pub" ]
+}
+
+# 使用独立临时 OpenSSL 配置文件生成自签名证书（彻底免疫损坏的宿主机 OPENSSL_CONF 与路径转义问题）
+generate_self_signed_xray_cert() {
+    local out_cert="$1"
+    local out_key="$2"
+    local host_or_cn="${3:-www.bing.com}"
+    local days="${4:-3650}"
+    [ -n "$out_cert" ] && [ -n "$out_key" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+    [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -gt 0 ] || days=3650
+
+    local cn="$host_or_cn" san_line=""
+    if is_bare_ip_literal "$host_or_cn"; then
+        cn="www.bing.com"
+        local clean_ip="${host_or_cn#[}"
+        clean_ip="${clean_ip%]}"
+        san_line="DNS:www.bing.com,IP:${clean_ip}"
+    else
+        san_line="DNS:${host_or_cn}"
+    fi
+
+    mkdir -p "$(dirname "$out_cert")" "$(dirname "$out_key")" 2>/dev/null || return 1
+    local tmp_cnf
+    tmp_cnf=$(mktemp)
+    cat > "$tmp_cnf" << EOF
+[req]
+distinguished_name = req_dn
+x509_extensions = v3_self
+prompt = no
+
+[req_dn]
+CN = ${cn}
+
+[v3_self]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = ${san_line}
+EOF
+
+    local ok=0
+    if ( umask 077 && OPENSSL_CONF="$tmp_cnf" openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -days "$days" -nodes -config "$tmp_cnf" -extensions v3_self \
+        -keyout "$out_key" -out "$out_cert" >/dev/null 2>&1 ) || \
+       ( umask 077 && OPENSSL_CONF="$tmp_cnf" openssl req -x509 -newkey rsa:2048 \
+        -days "$days" -nodes -config "$tmp_cnf" -extensions v3_self \
+        -keyout "$out_key" -out "$out_cert" >/dev/null 2>&1 ); then
+        ok=1
+    fi
+    rm -f "$tmp_cnf"
+    [ "$ok" -eq 1 ] || return 1
+    chmod 600 "$out_key" 2>/dev/null || true
+    chmod 644 "$out_cert" 2>/dev/null || true
+    is_cert_key_pair_usable "$out_cert" "$out_key" 0
+}
+
+write_cert_renew_systemd_units_common() {
+    local unit_dir="${1:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}}"
+    local acme_home="${ACME_HOME:-/root/.acme.sh}"
+    local acme_bin="${ACME_BIN:-${acme_home}/acme.sh}"
+    mkdir -p "$unit_dir" 2>/dev/null || return 1
+    local svc_path="${unit_dir%/}/xray-cert-renew.service"
+    local tmr_path="${unit_dir%/}/xray-cert-renew.timer"
+    local tmp_s="${svc_path}.tmp.$$" tmp_t="${tmr_path}.tmp.$$"
+
+    cat > "$tmp_s" << EOF
+[Unit]
+Description=Xray SSL and Short-Lived IP Certificate Auto-Renewal (acme.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '[ -x "${acme_bin}" ] && "${acme_bin}" --cron --home "${acme_home}" >/dev/null 2>&1 || true'
+EOF
+
+    cat > "$tmp_t" << 'EOF'
+[Unit]
+Description=6-Hour Renewal Timer for Xray SSL and Short-Lived IP Certificates
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+RandomizedDelaySec=900
+Persistent=true
+Unit=xray-cert-renew.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    chmod 644 "$tmp_s" "$tmp_t" 2>/dev/null || true
+    mv -f "$tmp_s" "$svc_path" || { rm -f "$tmp_s" "$tmp_t" 2>/dev/null || true; return 1; }
+    mv -f "$tmp_t" "$tmr_path" || { rm -f "$tmp_t" 2>/dev/null || true; return 1; }
+    return 0
+}
+
 # 检测 X.509 证书是否包含至少一个非 IP 的 DNS: SAN（或无 SAN 扩展时具有非 IP 域名 CN）。
 # 域名证书返回 0（可安全开启 rejectUnknownSni: true），裸 IP 证书返回 1（需设 rejectUnknownSni: false）。
 cert_has_dns_san() {
@@ -4200,6 +4312,21 @@ install_unified_xm_ctl() {
     for _m in "${XM_MODULE_LIST[@]}"; do
         install -m 644 "${stage_mod_dir}/${_m}.sh" "${target_mod_dir}/${_m}.sh"
     done
+
+    local _aux _aux_mode
+    for _aux in common.sh install_cert.sh; do
+        [ "$_aux" = "install_cert.sh" ] && _aux_mode="755" || _aux_mode="644"
+        if [ -n "$caller_dir" ] && [ -f "${caller_dir}/${_aux}" ]; then
+            cp -f "${caller_dir}/${_aux}" "${stage_mod_dir}/${_aux}"
+        elif [ -n "$caller_dir" ] && [ -f "${caller_dir}/scripts/${_aux}" ]; then
+            cp -f "${caller_dir}/scripts/${_aux}" "${stage_mod_dir}/${_aux}"
+        else
+            fetch_to_file "${stage_mod_dir}/${_aux}" "${REPO_URL}/scripts/${_aux}" 2>/dev/null || true
+        fi
+        if [ -s "${stage_mod_dir}/${_aux}" ] && bash -n "${stage_mod_dir}/${_aux}" 2>/dev/null; then
+            install -m "$_aux_mode" "${stage_mod_dir}/${_aux}" "${target_mod_dir}/${_aux}"
+        fi
+    done
     rm -rf "$stage_mod_dir"
 
     install_ctl_script "xm_ctl.sh" "/usr/local/bin/xm" "/usr/bin/xm" "$caller_dir" || return 1
@@ -4256,6 +4383,7 @@ resolve_or_issue_xray_cert() {
     local caller_dir="${1:-}"
     local cert="${CERT_PATH:-}"
     local key="${KEY_PATH:-}"
+    local acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
 
     if [ "${MIGRATE_REISSUE_CERT:-0}" = "1" ] && [ "${_CERT_REISSUED_DONE:-0}" != "1" ]; then
         cert=""
@@ -4263,8 +4391,26 @@ resolve_or_issue_xray_cert() {
     fi
 
     if [ -n "$cert" ] && [ -n "$key" ] && [ -f "$cert" ] && [ -f "$key" ]; then
-        export CERT_PATH="$cert" KEY_PATH="$key"
-        return 0
+        if is_cert_key_pair_usable "$cert" "$key" 0; then
+            export CERT_PATH="$cert" KEY_PATH="$key"
+            return 0
+        fi
+        if [ -x "$acme_bin" ]; then
+            log_warn "⚠️ 检测到指定证书已过期或公私钥不匹配，正在尝试通过 acme.sh 自动续期..."
+            "$acme_bin" --cron --force >/dev/null 2>&1 || true
+            if is_cert_key_pair_usable "$cert" "$key" 0; then
+                export CERT_PATH="$cert" KEY_PATH="$key"
+                log_ok "✅ 证书已自动续期并通过校验: ${CERT_PATH}"
+                return 0
+            fi
+        fi
+        if [ ! -t 0 ] && ! ( : </dev/tty ) 2>/dev/null; then
+            log_err "❌ 指定的 TLS 证书已过期或与私钥不匹配 (${cert})，已拒绝部署损坏证书！"
+            return 1
+        fi
+        log_warn "⚠️ 指定的 TLS 证书已过期或与私钥不匹配 (${cert})，请重新申请或重新指定。"
+        cert=""
+        key=""
     fi
 
     local default_cert="/etc/xray/cert/cert.crt"
@@ -4279,11 +4425,28 @@ resolve_or_issue_xray_cert() {
         [ -z "$cfg_cert" ] && cfg_cert="$default_cert"
         [ -z "$cfg_key" ] && cfg_key="$default_key"
         if [ -f "$cfg_cert" ] && [ -f "$cfg_key" ]; then
-            if ! command -v openssl >/dev/null 2>&1 || openssl x509 -in "$cfg_cert" -noout >/dev/null 2>&1; then
+            if is_cert_key_pair_usable "$cfg_cert" "$cfg_key" 0; then
                 export CERT_PATH="$cfg_cert" KEY_PATH="$cfg_key"
-                log_ok "✅ [一键重装] 自动复用现有 TLS 证书: ${CERT_PATH}"
+                log_ok "✅ [一键重装] 自动复用现有有效 TLS 证书: ${CERT_PATH}"
                 return 0
             fi
+            if [ -x "$acme_bin" ]; then
+                log_warn "⚠️ [一键重装] 检测到现有证书已过期或异常，正在尝试 acme.sh --cron --force 自动续期..."
+                "$acme_bin" --cron --force >/dev/null 2>&1 || true
+                if is_cert_key_pair_usable "$cfg_cert" "$cfg_key" 0; then
+                    export CERT_PATH="$cfg_cert" KEY_PATH="$cfg_key"
+                    log_ok "✅ [一键重装] 已自动续期并复用现有 TLS 证书: ${CERT_PATH}"
+                    return 0
+                fi
+            fi
+            if [ ! -t 0 ] && ! ( : </dev/tty ) 2>/dev/null; then
+                log_err "❌ [一键重装] 现有 TLS 证书已过期或公私钥不匹配 (${cfg_cert})，且无交互终端无法重签，已中止以防覆盖损坏证书！"
+                return 1
+            fi
+            log_warn "⚠️ [一键重装] 现有 TLS 证书已过期或公私钥不匹配 (${cfg_cert})，请选择重新申请或指定新证书。"
+        elif [ ! -t 0 ] && ! ( : </dev/tty ) 2>/dev/null; then
+            log_err "❌ [一键重装] 未检测到有效 TLS 证书文件 (${cfg_cert}) 且当前无交互终端！"
+            return 1
         fi
     fi
 
@@ -4292,10 +4455,18 @@ resolve_or_issue_xray_cert() {
         if [ "${MIGRATE_REISSUE_CERT:-0}" = "1" ] && [ "${_CERT_REISSUED_DONE:-0}" != "1" ]; then
             log_info ">>> [迁移安装] 已启用 --reissue-cert，即将打开 SSL 证书申请菜单（签发完成后其余节点配置将自动完成）..."
             _auto_issue_once=1
-        elif [ -f "$default_cert" ] && [ -f "$default_key" ] && { ! command -v openssl >/dev/null 2>&1 || openssl x509 -in "$default_cert" -noout >/dev/null 2>&1; }; then
-            export CERT_PATH="$default_cert" KEY_PATH="$default_key"
-            log_ok "✅ [迁移安装] 自动复用本机已有 TLS 证书: ${CERT_PATH}"
-            return 0
+        elif [ -f "$default_cert" ] && [ -f "$default_key" ]; then
+            if ! is_cert_key_pair_usable "$default_cert" "$default_key" 0 && [ -x "$acme_bin" ]; then
+                "$acme_bin" --cron --force >/dev/null 2>&1 || true
+            fi
+            if is_cert_key_pair_usable "$default_cert" "$default_key" 0; then
+                export CERT_PATH="$default_cert" KEY_PATH="$default_key"
+                log_ok "✅ [迁移安装] 自动复用本机已有有效 TLS 证书: ${CERT_PATH}"
+                return 0
+            else
+                log_warn "⚠️ [迁移安装] 本机已有证书已过期或公私钥不匹配，即将打开 SSL 证书申请菜单..."
+                _auto_issue_once=1
+            fi
         else
             log_info ">>> [迁移安装] 本机尚未检测到有效 TLS 证书，即将打开 SSL 证书申请菜单（签发完成后其余节点配置将自动完成）..."
             _auto_issue_once=1
@@ -4359,20 +4530,22 @@ resolve_or_issue_xray_cert() {
 
         case "$action" in
             use_saved)
-                if command -v openssl >/dev/null 2>&1 && ! openssl x509 -in "$default_cert" -noout >/dev/null 2>&1; then
-                    log_warn "⚠️ 现有证书文件格式无效，请选择 2 重新申请或 3 手动指定！"
+                if ! is_cert_key_pair_usable "$default_cert" "$default_key" 0; then
+                    log_warn "⚠️ 现有证书文件已过期、格式无效或与私钥不匹配，请选择 2 重新申请或 3 手动指定！"
                     continue
                 fi
                 export CERT_PATH="$default_cert" KEY_PATH="$default_key"
-                log_ok "✅ 已选择使用已有证书: ${default_cert}"
+                log_ok "✅ 已选择使用已有有效证书: ${default_cert}"
                 return 0
                 ;;
             issue)
-                local cert_script="" tmp_dir=""
+                local cert_script="" tmp_dir="" cached_lib="${XM_LIB_DIR:-/usr/local/lib/xm}"
                 if [ -n "$caller_dir" ] && [ -f "${caller_dir}/install_cert.sh" ]; then
                     cert_script="${caller_dir}/install_cert.sh"
                 elif [ -n "$caller_dir" ] && [ -f "${caller_dir}/scripts/install_cert.sh" ]; then
                     cert_script="${caller_dir}/scripts/install_cert.sh"
+                elif [ -f "${cached_lib}/install_cert.sh" ] && [ -f "${cached_lib}/common.sh" ]; then
+                    cert_script="${cached_lib}/install_cert.sh"
                 else
                     tmp_dir=$(mktemp -d)
                     if ! fetch_to_file "${tmp_dir}/common.sh" "${REPO_URL}/scripts/common.sh" || \
@@ -4384,19 +4557,23 @@ resolve_or_issue_xray_cert() {
                     chmod +x "${tmp_dir}/install_cert.sh"
                     cert_script="${tmp_dir}/install_cert.sh"
                 fi
-                if bash "$cert_script" issue && [ -f "$default_cert" ] && [ -f "$default_key" ]; then
+                if bash "$cert_script" issue && is_cert_key_pair_usable "$default_cert" "$default_key" 0; then
                     [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
                     export _CERT_REISSUED_DONE=1 CERT_PATH="$default_cert" KEY_PATH="$default_key"
                     return 0
                 fi
                 [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
-                log_warn "⚠️ 证书尚未就绪，请重试或选择其他方式。"
+                log_warn "⚠️ 证书尚未就绪或未通过校验，请重试或选择其他方式。"
                 ;;
             manual)
                 local input_cert input_key
                 read_tty -p "请输入证书公钥路径 (cert.crt / fullchain.pem): " input_cert
                 read_tty -p "请输入证书私钥路径 (private.key / privkey.pem): " input_key
                 if [ -f "$input_cert" ] && [ -f "$input_key" ]; then
+                    if ! is_cert_key_pair_usable "$input_cert" "$input_key" 0; then
+                        log_err "❌ 指定的证书已过期、格式无效或与私钥公钥不匹配，请重新指定！"
+                        continue
+                    fi
                     export CERT_PATH="$input_cert" KEY_PATH="$input_key"
                     return 0
                 fi

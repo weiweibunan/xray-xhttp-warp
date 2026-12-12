@@ -486,16 +486,24 @@ uninstall_xray() {
         systemctl stop xray-nft-ports.service 2>/dev/null || true
         systemctl disable xray-nft-ports.service 2>/dev/null || true
         rm -f /etc/systemd/system/xray-nft-ports.service
+        systemctl stop xray-cert-renew.timer xray-cert-renew.service 2>/dev/null || true
+        systemctl disable xray-cert-renew.timer xray-cert-renew.service 2>/dev/null || true
+        rm -f /etc/systemd/system/xray-cert-renew.timer /etc/systemd/system/xray-cert-renew.service
         if [ "$_cf_unit_managed" -eq 1 ]; then
             systemctl stop cloudflared 2>/dev/null || true
             systemctl disable cloudflared 2>/dev/null || true
             rm -f /etc/systemd/system/cloudflared.service
         fi
         systemctl daemon-reload
-    elif [ "$_cf_init_managed" -eq 1 ]; then
-        command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop 2>/dev/null || true
-        command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default 2>/dev/null || true
-        rm -f /etc/init.d/cloudflared
+    else
+        command -v rc-service >/dev/null 2>&1 && [ -x /etc/init.d/xray ] && rc-service xray stop 2>/dev/null || true
+        command -v rc-update >/dev/null 2>&1 && [ -x /etc/init.d/xray ] && rc-update del xray default 2>/dev/null || true
+        rm -f /etc/init.d/xray /run/xray.pid 2>/dev/null || true
+        if [ "$_cf_init_managed" -eq 1 ]; then
+            command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop 2>/dev/null || true
+            command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default 2>/dev/null || true
+            rm -f /etc/init.d/cloudflared
+        fi
     fi
     cleanup_autostart_hooks
     rm -f /etc/xray/.cf_maint.lock /etc/xray/nft_ports* 2>/dev/null || true
@@ -565,6 +573,18 @@ uninstall_xray() {
             rmdir /etc/xray 2>/dev/null || true
             [ -x /root/.acme.sh/acme.sh ] && /root/.acme.sh/acme.sh --uninstall >/dev/null 2>&1 || true
             rm -rf /root/.acme.sh
+            if command -v crontab >/dev/null 2>&1; then
+                local _c_ex _c_fl
+                _c_ex=$(crontab -l 2>/dev/null || true)
+                if printf '%s\n' "$_c_ex" | grep -qF "# xray-cert-renew"; then
+                    _c_fl=$(printf '%s\n' "$_c_ex" | grep -vF "# xray-cert-renew" || true)
+                    if [ -n "$_c_fl" ]; then
+                        printf '%s\n' "$_c_fl" | crontab - 2>/dev/null || true
+                    else
+                        crontab -r 2>/dev/null || true
+                    fi
+                fi
+            fi
             echo -e "${YELLOW}🗑️ 已一并卸载清理 SSL 证书与 acme.sh。${PLAIN}"
         elif [ "$auto_yes" -ne 1 ]; then
             echo -e "${CYAN}ℹ️ 已保留 SSL 证书 (/etc/xray/cert) 与 acme.sh 续期配置（下次安装可直接复用）。${PLAIN}"
@@ -624,6 +644,14 @@ update_xm_script() {
     mkdir -p "$target_mod_dir" /usr/local/bin
     for _m in "${mod_list[@]}"; do
         install -m 644 "${tmp_dir}/xm/${_m}.sh" "${target_mod_dir}/${_m}.sh"
+    done
+    local _aux _aux_mode
+    for _aux in common.sh install_cert.sh; do
+        [ "$_aux" = "install_cert.sh" ] && _aux_mode="755" || _aux_mode="644"
+        if curl -fsSL --connect-timeout 15 --retry 2 "${repo_url}/scripts/${_aux}${_cb}" -o "${tmp_dir}/${_aux}" 2>/dev/null && \
+           [ -s "${tmp_dir}/${_aux}" ] && bash -n "${tmp_dir}/${_aux}" 2>/dev/null; then
+            install -m "$_aux_mode" "${tmp_dir}/${_aux}" "${target_mod_dir}/${_aux}"
+        fi
     done
     install -m 755 "${tmp_dir}/xm_ctl.sh" /usr/local/bin/xm
     rm -rf "$tmp_dir"
@@ -1178,60 +1206,265 @@ export_migrate_command() {
     echo -e "${BLUE}====================================================================${PLAIN}"
 }
 
+_system_is_bare_ip_literal() {
+    local h="${1:-}"
+    h="${h#[}"
+    h="${h%]}"
+    [ -n "$h" ] || return 1
+    if [[ "$h" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        return 0
+    fi
+    [[ "$h" == *:* ]]
+}
+
+_system_cert_has_dns_san() {
+    local cert_file="${1:-}"
+    [ -n "$cert_file" ] && [ -f "$cert_file" ] || return 1
+    command -v openssl >/dev/null 2>&1 || return 1
+
+    local san_ext="" dns_tokens="" token="" dval="" has_ip=0 has_dns=0
+    san_ext=$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null | tr '\r\n' ' ' || true)
+    if ! printf '%s\n' "$san_ext" | grep -qiE 'Subject Alternative Name|DNS:|IP Address:|IP:'; then
+        san_ext=$(openssl x509 -in "$cert_file" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; print}' | tr '\r\n' ' ' || true)
+    fi
+    if printf '%s\n' "$san_ext" | grep -qiE 'Subject Alternative Name|DNS:|IP Address:|IP:'; then
+        if printf '%s\n' "$san_ext" | grep -qiE 'IP Address:|(^|[[:space:],])IP:'; then
+            has_ip=1
+        fi
+        dns_tokens=$(printf '%s\n' "$san_ext" | grep -oE 'DNS:[^,[:space:]]+' || true)
+        while IFS= read -r token; do
+            [ -n "$token" ] || continue
+            dval="${token#DNS:}"
+            dval="${dval//[[:space:],]/}"
+            if [ -n "$dval" ] && ! _system_is_bare_ip_literal "$dval"; then
+                has_dns=1
+                break
+            fi
+        done <<< "$dns_tokens"
+
+        if [ "$has_ip" -eq 1 ]; then
+            local _iss="" _sub=""
+            _iss=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//' | tr -d ' \t\r\n' || true)
+            _sub=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//' | tr -d ' \t\r\n' || true)
+            if [ -z "$_iss" ] || [ "$_iss" = "$_sub" ]; then
+                return 1
+            fi
+        fi
+        [ "$has_dns" -eq 1 ] && return 0
+        return 1
+    fi
+
+    local subj="" cn=""
+    subj=$(openssl x509 -in "$cert_file" -noout -subject -nameopt RFC2253 2>/dev/null || openssl x509 -in "$cert_file" -noout -subject 2>/dev/null || true)
+    cn=$(printf '%s\n' "$subj" | sed 's/^subject=[[:space:]]*//' | sed -nE 's/.*(^|[,/[:space:]])CN[[:space:]]*=[[:space:]]*([^,/\r\n]+).*/\2/p' | head -n1 | tr -d ' \t\r\n"'\''' || true)
+    if [ -n "$cn" ] && ! _system_is_bare_ip_literal "$cn"; then
+        return 0
+    fi
+    return 1
+}
+
+_system_is_cert_key_usable() {
+    local cert_f="$1" key_f="$2" min_sec="${3:-0}"
+    [ -n "$cert_f" ] && [ -s "$cert_f" ] && [ -n "$key_f" ] && [ -s "$key_f" ] || return 1
+    [[ "$min_sec" =~ ^[0-9]+$ ]] || min_sec=0
+    command -v openssl >/dev/null 2>&1 || return 0
+    openssl x509 -in "$cert_f" -noout -checkend "$min_sec" >/dev/null 2>&1 || return 1
+    _doctor_check_cert_key_match "$cert_f" "$key_f"
+}
+
+_system_ensure_cert_renew_timer() {
+    local unit_dir="${1:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}}"
+    local acme_home="${ACME_HOME:-/root/.acme.sh}"
+    local acme_bin="${ACME_BIN:-${acme_home}/acme.sh}"
+    if is_systemd || [ -n "${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ] || [ "$#" -ge 1 ]; then
+        mkdir -p "$unit_dir" 2>/dev/null || return 1
+        local svc_p="${unit_dir%/}/xray-cert-renew.service"
+        local tmr_p="${unit_dir%/}/xray-cert-renew.timer"
+        cat > "$svc_p" << EOF
+[Unit]
+Description=Xray SSL and Short-Lived IP Certificate Auto-Renewal (acme.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '[ -x "${acme_bin}" ] && "${acme_bin}" --cron --home "${acme_home}" >/dev/null 2>&1 || true'
+EOF
+        cat > "$tmr_p" << 'EOF'
+[Unit]
+Description=6-Hour Renewal Timer for Xray SSL and Short-Lived IP Certificates
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+RandomizedDelaySec=900
+Persistent=true
+Unit=xray-cert-renew.service
+
+[Install]
+WantedBy=timers.target
+EOF
+        chmod 644 "$svc_p" "$tmr_p" 2>/dev/null || true
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable --now xray-cert-renew.timer >/dev/null 2>&1 || \
+                systemctl enable xray-cert-renew.timer >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+    if command -v crontab >/dev/null 2>&1 && [ -x "$acme_bin" ]; then
+        local cur_c="" c_line="15 */6 * * * \"${acme_bin}\" --cron --home \"${acme_home}\" > /dev/null 2>&1 # xray-cert-renew"
+        cur_c=$(crontab -l 2>/dev/null | grep -vF '# xray-cert-renew' || true)
+        if [ -n "$cur_c" ]; then
+            printf '%s\n%s\n' "$cur_c" "$c_line" | crontab - 2>/dev/null || true
+        else
+            printf '%s\n' "$c_line" | crontab - 2>/dev/null || true
+        fi
+    fi
+    return 0
+}
+
 cert_show_status() {
-    local active_cert="" etc_dir
+    local active_cert="" active_key="" etc_dir
     etc_dir=$(_xm_etc_dir)
-    [ -f "$CONFIG" ] && active_cert=$(get_inbound_field "xhttp-cdn-443-in" "cert")
+    if [ -f "$CONFIG" ] && declare -F get_inbound_field >/dev/null 2>&1; then
+        active_cert=$(get_inbound_field "xhttp-cdn-443-in" "cert" 2>/dev/null || true)
+    fi
     [ -z "$active_cert" ] && [ -f "${etc_dir}/cert/cert.crt" ] && active_cert="${etc_dir}/cert/cert.crt"
     [ -z "$active_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && active_cert="/etc/xray/cert/cert.crt"
+    active_key=$(_doctor_resolve_key_file "$active_cert")
 
     echo -e "${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}              SSL 证书状态检查                    ${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     if [ -n "$active_cert" ] && [ -f "$active_cert" ]; then
+        local subj_str san_str s_raw e_raw s_ep="" e_ep="" now_ep=0 is_short=0 exp_badge="" match_badge="" sni_badge=""
+        subj_str=$(openssl x509 -in "$active_cert" -noout -subject 2>/dev/null || echo '未知')
+        san_str=$(openssl x509 -in "$active_cert" -noout -ext subjectAltName 2>/dev/null | tr '\n' ' ' | sed 's/X509v3 Subject Alternative Name://; s/No extensions in certificate/无 SAN 扩展/' || true)
+        s_raw=$(openssl x509 -in "$active_cert" -noout -startdate 2>/dev/null | cut -d= -f2 || true)
+        e_raw=$(openssl x509 -in "$active_cert" -noout -enddate 2>/dev/null | cut -d= -f2 || true)
+        now_ep=$(date +%s 2>/dev/null || echo 0)
+        s_ep=$(_doctor_asn1_date_to_epoch "$s_raw" || true)
+        e_ep=$(_doctor_asn1_date_to_epoch "$e_raw" || true)
+        if [ -n "$s_ep" ] && [ -n "$e_ep" ] && [ $((e_ep - s_ep)) -le 864000 ]; then
+            is_short=1
+        elif ! _system_cert_has_dns_san "$active_cert"; then
+            is_short=1
+        fi
+
+        if ! openssl x509 -in "$active_cert" -noout -checkend 0 >/dev/null 2>&1; then
+            exp_badge="${RED}${e_raw:-未知} (❌ 已过期 EXPIRED)${PLAIN}"
+        elif [ -n "$e_ep" ] && [ "$now_ep" -gt 0 ]; then
+            local rem=$((e_ep - now_ep))
+            local d=$((rem / 86400)) h=$(( (rem % 86400) / 3600 ))
+            if { [ "$is_short" -eq 1 ] && [ "$rem" -lt 172800 ]; } || { [ "$is_short" -eq 0 ] && [ "$rem" -lt 1209600 ]; }; then
+                exp_badge="${YELLOW}${e_raw} (⚠️ 仅剩 ${d} 天 ${h} 小时，即将到期)${PLAIN}"
+            else
+                exp_badge="${GREEN}${e_raw} (剩余 ${d} 天 ${h} 小时)${PLAIN}"
+            fi
+        else
+            exp_badge="${GREEN}${e_raw:-未知}${PLAIN}"
+        fi
+
+        if [ -n "$active_key" ] && [ -f "$active_key" ]; then
+            if _doctor_check_cert_key_match "$active_cert" "$active_key"; then
+                match_badge="${GREEN}✅ 匹配 (${active_key})${PLAIN}"
+            else
+                match_badge="${RED}❌ 公私钥不匹配 (${active_key})${PLAIN}"
+            fi
+        else
+            match_badge="${YELLOW}⚠️ 未找到私钥文件${PLAIN}"
+        fi
+
+        if _system_cert_has_dns_san "$active_cert"; then
+            sni_badge="${GREEN}域名证书 (rejectUnknownSni=true 防扫描保护)${PLAIN}"
+        else
+            sni_badge="${CYAN}裸 IP 短期证书 (rejectUnknownSni=false 直连兼容)${PLAIN}"
+        fi
+
+        local timer_badge="${YELLOW}未配置${PLAIN}"
+        local u_dir="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+        if is_systemd && systemctl is-active --quiet xray-cert-renew.timer 2>/dev/null; then
+            timer_badge="${GREEN}xray-cert-renew.timer 运行中 (每 6 小时自动巡检)${PLAIN}"
+        elif [ -f "${u_dir%/}/xray-cert-renew.timer" ]; then
+            timer_badge="${CYAN}xray-cert-renew.timer 已部署${PLAIN}"
+        elif command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -qE 'acme\.sh.*--cron'; then
+            timer_badge="${GREEN}cron 定时续期已配置${PLAIN}"
+        fi
+
         echo -e "  当前证书路径 : ${CYAN}${active_cert}${PLAIN}"
-        echo -e "  证书主题     : $(openssl x509 -in "$active_cert" -noout -subject 2>/dev/null || echo '未知')"
-        echo -e "  SAN 扩展域名 : $(openssl x509 -in "$active_cert" -noout -ext subjectAltName 2>/dev/null | tr '\n' ' ' | sed 's/X509v3 Subject Alternative Name://')"
-        echo -e "  过期时间     : ${GREEN}$(openssl x509 -in "$active_cert" -noout -enddate 2>/dev/null | cut -d= -f2)${PLAIN}"
+        echo -e "  证书类型模式 : ${sni_badge}"
+        echo -e "  公私钥校验   : ${match_badge}"
+        echo -e "  证书主题     : ${subj_str}"
+        echo -e "  SAN 扩展域名 : ${san_str}"
+        echo -e "  过期时间     : ${exp_badge}"
+        echo -e "  自动续期守护 : ${timer_badge}"
     else
         echo -e "  ${YELLOW}⚠️ 当前未检测到已安装证书。${PLAIN}"
     fi
-    if [ -x /root/.acme.sh/acme.sh ]; then
+    local acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
+    if [ -x "$acme_bin" ]; then
         echo -e "\n${CYAN}>>> acme.sh 托管列表：${PLAIN}"
-        /root/.acme.sh/acme.sh --list
+        "$acme_bin" --list
     fi
     echo -e "${BLUE}==================================================${PLAIN}"
 }
 
 cert_apply_to_config() {
-    local new_cert="/etc/xray/cert/cert.crt"
-    local new_key="/etc/xray/cert/private.key"
-    load_tunnel_meta
-    [ "$TUNNEL_MODE" = "1" ] && return 0
-    [ -f "$CONFIG" ] && [ -f "$new_cert" ] && [ -f "$new_key" ] || return 0
+    local etc_dir
+    etc_dir=$(_xm_etc_dir)
+    local new_cert="${1:-${etc_dir}/cert/cert.crt}"
+    local new_key="${2:-${etc_dir}/cert/private.key}"
+    local no_reload="${3:-0}"
+    [ ! -f "$new_cert" ] && [ -z "${1:-}" ] && [ -f "/etc/xray/cert/cert.crt" ] && new_cert="/etc/xray/cert/cert.crt"
+    [ ! -f "$new_key" ] && [ -z "${2:-}" ] && [ -f "/etc/xray/cert/private.key" ] && new_key="/etc/xray/cert/private.key"
+
+    if declare -F load_tunnel_meta >/dev/null 2>&1; then
+        load_tunnel_meta
+    fi
+    [ "${TUNNEL_MODE:-0}" = "1" ] && return 0
+    [ -f "$CONFIG" ] && [ -f "$new_cert" ] && [ -f "$new_key" ] || return 1
+
+    if ! _system_is_cert_key_usable "$new_cert" "$new_key" 0; then
+        echo -e "${RED}❌ 拒绝应用证书 (${new_cert})：证书已过期、格式损坏或与私钥不匹配！${PLAIN}" >&2
+        return 1
+    fi
+
+    local has_dns_san="false"
+    if _system_cert_has_dns_san "$new_cert"; then
+        has_dns_san="true"
+    fi
 
     local tmp_dir tmp_cfg
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
     if command -v jq >/dev/null 2>&1; then
-        jq --arg c "$new_cert" --arg k "$new_key" '
+        if jq --arg c "$new_cert" --arg k "$new_key" --argjson has_dns "$has_dns_san" '
             .inbounds |= map(
-                if (.streamSettings.tlsSettings.certificates? | length) > 0 then
-                    .streamSettings.tlsSettings.certificates[0].certificateFile = $c |
-                    .streamSettings.tlsSettings.certificates[0].keyFile = $k
+                if ((.streamSettings.security // "") == "tls") or ((.streamSettings.tlsSettings.certificates? | length) > 0) then
+                    (if (.streamSettings.tlsSettings.certificates? | length) > 0 then
+                        .streamSettings.tlsSettings.certificates[0].certificateFile = $c
+                        | .streamSettings.tlsSettings.certificates[0].keyFile = $k
+                     else . end)
+                    | (if (.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in" or .tag == "hysteria2-in" or ((.streamSettings.security // "") == "tls")) then
+                        .streamSettings.tlsSettings.rejectUnknownSni = $has_dns
+                        | .streamSettings.tlsSettings.minVersion = (if (.tag == "xhttp-h3-in" or .tag == "hysteria2-in" or ((.streamSettings.tlsSettings.alpn // []) == ["h3"])) then "1.3" else (.streamSettings.tlsSettings.minVersion // "1.2") end)
+                       else . end)
                 else . end
             )
-        ' "$CONFIG" > "$tmp_cfg"
-        if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-            chmod 600 "$tmp_cfg"
+        ' "$CONFIG" > "$tmp_cfg" 2>/dev/null && \
+           { [ ! -x "${XRAY_BIN:-}" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; }; then
+            chmod 600 "$tmp_cfg" 2>/dev/null || true
             mv -f "$tmp_cfg" "$CONFIG"
             rm -rf "$tmp_dir"
-            restart_xray_only
-            show_info
+            if [ "$no_reload" != "1" ]; then
+                declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only
+                declare -F show_info >/dev/null 2>&1 && show_info
+            fi
             return 0
         fi
     fi
     rm -rf "$tmp_dir"
+    return 1
 }
 
 _cert_run_subcommand() {
@@ -1246,26 +1479,34 @@ _cert_run_subcommand() {
                 echo -e "${RED}❌ 未检测到 acme.sh，请先使用 xm cert issue 申请证书！${PLAIN}"
                 return 1
             fi
+            _system_ensure_cert_renew_timer >/dev/null 2>&1 || true
             "$acme_bin" --cron --force
-            if is_systemd && systemctl is-active --quiet xray; then
-                restart_xray_only
-            elif is_proc_alive xray; then
-                restart_xray_only
+            if { is_systemd && systemctl is-active --quiet xray 2>/dev/null; } || { declare -F is_proc_alive >/dev/null 2>&1 && is_proc_alive xray; }; then
+                declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only
             fi
             ;;
         issue|standalone|dns|ip)
-            local tmp_dir _cb="?_ts=$(date +%s)"
-            tmp_dir=$(mktemp -d)
-            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/common.sh${_cb}" -o "${tmp_dir}/common.sh" || \
-               ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/install_cert.sh${_cb}" -o "${tmp_dir}/install_cert.sh"; then
-                rm -rf "$tmp_dir"
-                echo -e "${RED}❌ 下载证书申请模块失败！${PLAIN}"
-                return 1
+            local cached_lib="${XM_LIB_DIR:-/usr/local/lib/xm}"
+            local self_dir="${_XM_SELF_REAL_DIR:-}"
+            local cert_runner="" tmp_dir="" rc=0
+            if [ -f "${cached_lib}/install_cert.sh" ] && [ -f "${cached_lib}/common.sh" ]; then
+                cert_runner="${cached_lib}/install_cert.sh"
+            elif [ -n "$self_dir" ] && [ -f "${self_dir}/install_cert.sh" ] && [ -f "${self_dir}/common.sh" ]; then
+                cert_runner="${self_dir}/install_cert.sh"
+            else
+                local _cb="?_ts=$(date +%s)"
+                tmp_dir=$(mktemp -d)
+                if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/common.sh${_cb}" -o "${tmp_dir}/common.sh" || \
+                   ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/install_cert.sh${_cb}" -o "${tmp_dir}/install_cert.sh"; then
+                    rm -rf "$tmp_dir"
+                    echo -e "${RED}❌ 下载证书申请模块失败！${PLAIN}"
+                    return 1
+                fi
+                chmod +x "${tmp_dir}/install_cert.sh"
+                cert_runner="${tmp_dir}/install_cert.sh"
             fi
-            chmod +x "${tmp_dir}/install_cert.sh"
-            bash "${tmp_dir}/install_cert.sh" "$sub"
-            local rc=$?
-            rm -rf "$tmp_dir"
+            bash "$cert_runner" "$sub" || rc=$?
+            [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
             [ "$rc" -eq 0 ] && cert_apply_to_config
             return "$rc"
             ;;
@@ -1406,7 +1647,7 @@ _doctor_check_cert_key_match() {
     [ -f "$cert_f" ] && [ -f "$key_f" ] || return 1
     command -v openssl >/dev/null 2>&1 || return 0
     c_pub=$(openssl x509 -in "$cert_f" -noout -pubkey 2>/dev/null | tr -d ' \t\r\n' || true)
-    k_pub=$(openssl pkey -in "$key_f" -pubout 2>/dev/null | tr -d ' \t\r\n' || true)
+    k_pub=$( (openssl pkey -in "$key_f" -pubout 2>/dev/null || openssl ec -in "$key_f" -pubout 2>/dev/null || openssl rsa -in "$key_f" -pubout 2>/dev/null) | tr -d ' \t\r\n' || true)
     [ -n "$c_pub" ] && [ -n "$k_pub" ] && [ "$c_pub" = "$k_pub" ]
 }
 
@@ -1736,6 +1977,24 @@ manage_doctor() {
                 fi
             fi
 
+            local timer_missing4=0 u_dir4="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+            if [ -x "${ACME_BIN:-/root/.acme.sh/acme.sh}" ]; then
+                if is_systemd || [ -n "${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
+                    if [ ! -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
+                        timer_missing4=1
+                    elif is_systemd && ! systemctl is-active --quiet xray-cert-renew.timer 2>/dev/null; then
+                        timer_missing4=1
+                    fi
+                fi
+            fi
+
+            if [ "$do_fix" -eq 1 ] && [ "$timer_missing4" -eq 1 ]; then
+                if _system_ensure_cert_renew_timer "$u_dir4" >/dev/null 2>&1; then
+                    timer_missing4=0
+                    fx4="true"
+                fi
+            fi
+
             if [ "$do_fix" -eq 1 ] && [ "$need_renew4" -gt 0 ] && [ -x "${ACME_BIN:-/root/.acme.sh/acme.sh}" ]; then
                 "${ACME_BIN:-/root/.acme.sh/acme.sh}" --cron --force >/dev/null 2>&1 || true
                 if openssl x509 -in "$cert4" -noout -checkend 172800 >/dev/null 2>&1; then
@@ -1765,6 +2024,11 @@ manage_doctor() {
                     det4="SSL 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<14天])"
                 fi
                 hint4="请运行 xm cert renew 检查自动续期状态"
+            elif [ "$timer_missing4" -eq 1 ] && [ "$is_short4" -eq 1 ]; then
+                local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
+                st4="warn"
+                det4="短期 IP 证书有效 (剩余 ${d4} 天 ${h4} 小时)，但尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)"
+                hint4="请执行 xm doctor --fix 自动部署并启用 6 小时周期续期定时器"
             else
                 local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
                 st4="ok"
