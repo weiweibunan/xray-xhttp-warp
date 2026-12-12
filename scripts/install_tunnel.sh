@@ -131,16 +131,19 @@ try_load_cached_warp() {
 save_cached_warp() {
     local cid="$1"
     mkdir -p /etc/xray
-    jq -n \
-        --arg sk "$WARP_SECRET_KEY" \
-        --arg v4 "$WARP_IPV4" \
-        --arg v6 "$WARP_IPV6" \
-        --arg pk "$WARP_PUBKEY" \
-        --arg ep4 "$WARP_EP_V4" \
-        --arg ep6 "$WARP_EP_V6" \
-        --arg cid "$cid" \
-        '{secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid}' \
-        > "$WARP_CACHE_FILE"
+    (
+        umask 077
+        jq -n \
+            --arg sk "$WARP_SECRET_KEY" \
+            --arg v4 "$WARP_IPV4" \
+            --arg v6 "$WARP_IPV6" \
+            --arg pk "$WARP_PUBKEY" \
+            --arg ep4 "$WARP_EP_V4" \
+            --arg ep6 "$WARP_EP_V6" \
+            --arg cid "$cid" \
+            '{secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid}' \
+            > "$WARP_CACHE_FILE"
+    )
     chmod 600 "$WARP_CACHE_FILE"
 }
 
@@ -471,20 +474,22 @@ else
 fi
 hy2_hop_teardown_common 2>/dev/null || true
 
-# 保存隧道元数据与环境变量密钥文件（600 权限，避免命令行明文泄漏 Token）
-cat > "$TUNNEL_CONF" << EOF
+# 保存隧道元数据与环境变量密钥文件（umask 077 + 600 权限，避免创建瞬间泄漏 Token）
+(
+    umask 077
+    cat > "$TUNNEL_CONF" << EOF
 CF_TUNNEL_DOMAIN="${CF_DOMAIN}"
 CF_LOCAL_PORT="${LOCAL_PORT}"
 TUNNEL_MODE="1"
 CF_TUNNEL_ENABLED="1"
 WARP_ENABLED="${WARP_ENABLED_FLAG}"
 EOF
-chmod 600 "$TUNNEL_CONF"
-
-cat > "$TUNNEL_ENV" << EOF
+    cat > "$TUNNEL_ENV" << EOF
 TUNNEL_TOKEN=${CF_TOKEN}
 EOF
-chmod 600 "$TUNNEL_ENV"
+)
+chmod 600 "$TUNNEL_CONF" "$TUNNEL_ENV"
+rm -f /etc/xray/.stopped
 
 log_ok ">>> [TUNNEL 6/6] 启动并守护服务 (自动适配环境)..."
 if is_systemd; then
@@ -536,11 +541,20 @@ else
 
     cat > /etc/xray/container-watchdog.sh << 'WATCHDOG'
 #!/bin/sh
-if [ "$(id -u)" -eq 0 ] && [ -f /etc/xray/tunnel.conf ] && [ -r /etc/xray/tunnel.env ]; then
-    if ! ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "xray"{f=1} END{exit !f}'; then
+is_alive() {
+    if ps -eo stat=,comm= >/dev/null 2>&1; then
+        ps -eo stat=,comm= 2>/dev/null | awk -v t="$1" '$1 !~ /^Z/ && $2 == t {f=1} END{exit !f}'
+    elif command -v pgrep >/dev/null 2>&1; then
+        pgrep -x "$1" >/dev/null 2>&1
+    else
+        ps 2>/dev/null | grep -v grep | grep -q "[ /]$1"
+    fi
+}
+if [ "$(id -u)" -eq 0 ] && [ ! -f /etc/xray/.stopped ] && [ -f /etc/xray/tunnel.conf ] && [ -r /etc/xray/tunnel.env ]; then
+    if ! is_alive xray; then
         XRAY_LOCATION_ASSET=/usr/local/share/xray nohup /usr/local/bin/xray run -c /etc/xray/config.json >/var/log/xray.log 2>&1 &
     fi
-    if ! ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "cloudflared"{f=1} END{exit !f}'; then
+    if ! is_alive cloudflared; then
         ( set -a; . /etc/xray/tunnel.env; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
     fi
 fi

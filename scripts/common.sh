@@ -103,12 +103,16 @@ select_warp_wg_endpoint() {
     read -r v4 v6 <<< "$(detect_host_ip_stack)"
 
     if [ -n "$saved" ]; then
-        local saved_is_v6=0 custom_port=""
+        local saved_is_v6=0 saved_is_v4=0 custom_port=""
         [[ "$saved" == \[* ]] && saved_is_v6=1
+        [[ "$saved" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]] && saved_is_v4=1
         custom_port="${saved##*:}"
         [[ "$custom_port" =~ ^[0-9]+$ ]] || custom_port="2408"
 
-        if [ "$saved_is_v6" -eq 1 ]; then
+        if [ "$saved_is_v6" -eq 0 ] && [ "$saved_is_v4" -eq 0 ]; then
+            printf '%s' "$saved"
+            return 0
+        elif [ "$saved_is_v6" -eq 1 ]; then
             if [ "$v6" -eq 1 ]; then
                 printf '%s' "$saved"
                 return 0
@@ -401,7 +405,7 @@ load_saved_tunnel_params() {
     fi
     [ -z "$LOCAL_PORT" ] && LOCAL_PORT="$default_port"
 
-    [[ "$CF_TOKEN" =~ ^[A-Za-z0-9+/=_-]+$ ]] || return 1
+    [[ "$CF_TOKEN" =~ ^[A-Za-z0-9+/=._-]+$ ]] || return 1
     [[ "$CF_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || return 1
     [[ "$LOCAL_PORT" =~ ^[0-9]+$ ]] && [ "$LOCAL_PORT" -ge 1 ] && [ "$LOCAL_PORT" -le 65535 ] || return 1
     return 0
@@ -432,7 +436,7 @@ prompt_tunnel_params() {
         CF_TOKEN=$(echo "$input_token" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
         if [ -z "$CF_TOKEN" ]; then
             log_err "❌ Token 不能为空，请从 Cloudflare Zero Trust 控制台复制！"
-        elif [[ ! "$CF_TOKEN" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then
+        elif [[ ! "$CF_TOKEN" =~ ^[A-Za-z0-9+/=._-]+$ ]]; then
             log_err "❌ Token 格式非法（请仅输入纯 Token，不要包含 cloudflared 命令、引号或空白字符），请重新检查！"
         else
             break
@@ -733,7 +737,7 @@ resolve_free_port() {
 open_firewall_port() {
     local proto="$1"
     local port="$2"
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
         ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
     elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
         firewall-cmd --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 || true
@@ -827,7 +831,7 @@ hy2_hop_teardown_common() {
     fi
     if [ -n "$prev_range" ]; then
         local IFS=','
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
             for seg in $prev_range; do
                 ufw delete allow "${seg//-/:}/udp" >/dev/null 2>&1 || true
             done
@@ -845,12 +849,15 @@ hy2_hop_teardown_common() {
 hy2_hop_disable_common() {
     hy2_hop_teardown_common
     mkdir -p "$(dirname "$HY2_HOP_CONF")"
-    cat > "$HY2_HOP_CONF" << EOF
+    (
+        umask 077
+        cat > "$HY2_HOP_CONF" << EOF
 HY2_HOP_ENABLED="0"
 HY2_HOP_DISABLED="1"
 HY2_HOP_RANGE=""
 HY2_HOP_TARGET=""
 EOF
+    )
     chmod 600 "$HY2_HOP_CONF"
 }
 
@@ -874,7 +881,7 @@ hy2_hop_setup_common() {
         prev_rg=$(grep -E '^HY2_HOP_RANGE=' "$HY2_HOP_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
     fi
     if [ -n "$prev_rg" ] && [ "$prev_rg" != "$norm_range" ]; then
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
             for seg in $prev_rg; do ufw delete allow "${seg//-/:}/udp" >/dev/null 2>&1 || true; done
         elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
             for seg in $prev_rg; do firewall-cmd --remove-port="${seg}/udp" --permanent >/dev/null 2>&1 || true; done
@@ -882,13 +889,23 @@ hy2_hop_setup_common() {
         fi
     fi
 
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
+        for seg in $norm_range; do ufw allow "${seg//-/:}/udp" >/dev/null 2>&1 || true; done
+    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        for seg in $norm_range; do firewall-cmd --add-port="${seg}/udp" --permanent >/dev/null 2>&1 || true; done
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+
     mkdir -p "$(dirname "$HY2_HOP_CONF")"
-    cat > "$HY2_HOP_CONF" << EOF
+    (
+        umask 077
+        cat > "$HY2_HOP_CONF" << EOF
 HY2_HOP_ENABLED="1"
 HY2_HOP_DISABLED="0"
 HY2_HOP_RANGE="${norm_range}"
 HY2_HOP_TARGET="${target_port}"
 EOF
+    )
     chmod 600 "$HY2_HOP_CONF"
 
     cat > "$HY2_HOP_SCRIPT" << 'HOP_SCRIPT'
@@ -911,6 +928,32 @@ clear_rules() {
     if command -v nft >/dev/null 2>&1; then
         nft delete table inet xray_hy2_hop 2>/dev/null || true
     fi
+}
+
+apply_xtables_family() {
+    local b="$1"
+    [ "$b" = "ip6tables" ] && [ ! -f /proc/net/if_inet6 ] && return 1
+    command -v "$b" >/dev/null 2>&1 || return 1
+    "$b" -t nat -L PREROUTING >/dev/null 2>&1 || return 1
+    "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
+    "$b" -t nat -F XRAY_HY2_HOP
+    local IFS=',' seg
+    local -a SEGS=()
+    read -r -a SEGS <<< "$RG"
+    for seg in "${SEGS[@]}"; do
+        "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "${seg//-/:}" -j REDIRECT --to-ports "$TG" || return 1
+    done
+    "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || return 1
+    if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+        "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
+        "$b" -F XRAY_HY2_HOP_IN
+        "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
+        for seg in "${SEGS[@]}"; do
+            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
+        done
+        "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
+    fi
+    return 0
 }
 
 if [ "$ACTION" = "stop" ]; then
@@ -936,36 +979,16 @@ NEED_V4=0
 NEED_V6=0
 if command -v ip >/dev/null 2>&1; then
     ip -4 addr show scope global 2>/dev/null | grep -q 'inet ' && NEED_V4=1
-    [ -f /proc/net/if_inet6 ] && ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 ' && NEED_V6=1
+    # 仅将公网全局单播 IPv6 (2000::/3) 计为必须启用 IPv6 NAT，排除 Docker/Tailscale 的 fd00::/fc00:: ULA 地址
+    [ -s /proc/net/if_inet6 ] && ip -6 addr show scope global 2>/dev/null | grep -qiE 'inet6 [23][0-9a-f]{0,3}:' && NEED_V6=1
 fi
 [ "$NEED_V4" -eq 0 ] && [ "$NEED_V6" -eq 0 ] && NEED_V4=1
 
 modprobe iptable_nat 2>/dev/null || true
-[ -f /proc/net/if_inet6 ] && modprobe ip6table_nat 2>/dev/null || true
+[ -s /proc/net/if_inet6 ] && modprobe ip6table_nat 2>/dev/null || true
 
-for b in iptables ip6tables; do
-    [ "$b" = "ip6tables" ] && [ ! -f /proc/net/if_inet6 ] && continue
-    command -v "$b" >/dev/null 2>&1 || continue
-    "$b" -t nat -L PREROUTING >/dev/null 2>&1 || continue
-    "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
-    "$b" -t nat -F XRAY_HY2_HOP
-    IFS=',' read -r -a SEGS <<< "$RG"
-    for seg in "${SEGS[@]}"; do
-        "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "${seg//-/:}" -j REDIRECT --to-ports "$TG" || continue 2
-    done
-    "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || continue
-    [ "$b" = "iptables" ] && APPLIED_V4=1
-    [ "$b" = "ip6tables" ] && APPLIED_V6=1
-    if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-        "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
-        "$b" -F XRAY_HY2_HOP_IN
-        "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
-        for seg in "${SEGS[@]}"; do
-            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
-        done
-        "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
-    fi
-done
+apply_xtables_family iptables && APPLIED_V4=1
+apply_xtables_family ip6tables && APPLIED_V6=1
 
 if { [ "$APPLIED_V4" -eq 1 ] || [ "$APPLIED_V6" -eq 1 ]; } && \
    { [ "$NEED_V4" -eq 0 ] || [ "$APPLIED_V4" -eq 1 ]; } && \
@@ -981,7 +1004,8 @@ table inet xray_hy2_hop {
     }
     chain input {
         type filter hook input priority -10; policy accept;
-        udp dport { ${TG}, ${RG} } accept
+        udp dport ${TG} accept
+        udp dport { ${RG} } accept
     }
 }
 NFT_EOF
@@ -990,7 +1014,17 @@ NFT_EOF
     fi
 fi
 
-[ "$APPLIED" -eq 1 ] || exit 1
+# 若 nft 不可用但单协议栈 iptables 已能工作，回退保留可用的单栈转发而非彻底放弃
+if [ "$APPLIED" -ne 1 ]; then
+    clear_rules
+    apply_xtables_family iptables && APPLIED=1
+    apply_xtables_family ip6tables && APPLIED=1
+fi
+
+if [ "$APPLIED" -ne 1 ]; then
+    clear_rules
+    exit 1
+fi
 exit 0
 HOP_SCRIPT
     chmod 700 "$HY2_HOP_SCRIPT"
@@ -1001,18 +1035,11 @@ HOP_SCRIPT
         return 1
     fi
 
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        for seg in $norm_range; do ufw allow "${seg//-/:}/udp" >/dev/null 2>&1 || true; done
-    elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        for seg in $norm_range; do firewall-cmd --add-port="${seg}/udp" --permanent >/dev/null 2>&1 || true; done
-        firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
-
     if is_systemd; then
         cat > "$HY2_HOP_UNIT" << UNIT_EOF
 [Unit]
 Description=Xray Hysteria2 UDP Port Hopping Redirect Rules
-After=network-pre.target
+After=network-pre.target ufw.service firewalld.service netfilter-persistent.service iptables.service ip6tables.service nftables.service
 Before=xray.service
 
 [Service]
@@ -1354,7 +1381,7 @@ parse_install_cli_args() {
             --cf-token)
                 val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
                 val=$(printf '%s' "$val" | tr -d ' \t\r\n"'\''')
-                if [ -z "$val" ] || [[ ! "$val" =~ ^[A-Za-z0-9._=-]+$ ]]; then
+                if [ -z "$val" ] || [[ ! "$val" =~ ^[A-Za-z0-9+/=._-]+$ ]]; then
                     log_err "❌ --cf-token 格式无效！"
                     exit 1
                 fi
@@ -1446,12 +1473,15 @@ write_migrated_ech_conf() {
     elif [ "${MIGRATE_HY2_ECH:-}" = "on" ] || [ -n "${MIGRATE_HY2_ECH_KEYS:-}" ]; then
         hy2_dis="0"
     fi
-    cat > "$ECH_CONF" << EOF
+    (
+        umask 077
+        cat > "$ECH_CONF" << EOF
 CF_ECH_ENABLED="${cf_en}"
 CF_ECH_CONFIG="${cf_cfg}"
 DIRECT_ECH_DISABLED="${dir_dis}"
 HY2_ECH_DISABLED="${hy2_dis}"
 EOF
+    )
     chmod 600 "$ECH_CONF"
 }
 
@@ -1470,12 +1500,15 @@ is_ech_explicitly_disabled() {
 ensure_default_ech_conf() {
     mkdir -p "$(dirname "$ECH_CONF")"
     if [ ! -f "$ECH_CONF" ]; then
-        cat > "$ECH_CONF" << EOF
+        (
+            umask 077
+            cat > "$ECH_CONF" << EOF
 CF_ECH_ENABLED="1"
 CF_ECH_CONFIG="${ECH_DEFAULT_CF_CONFIG}"
 DIRECT_ECH_DISABLED="0"
 HY2_ECH_DISABLED="0"
 EOF
+        )
         chmod 600 "$ECH_CONF"
     fi
 }
@@ -1676,7 +1709,7 @@ merge_preserved_xray_state() {
             ([($old.inbounds // [])[] | select(.tag == "hysteria2-in")][0] // null) as $hy2
             | if ($hy2 != null) and (($hy2.port // 0) != $h3p) then
                 ($hy2
-                  | (if ($ncert != "" and $nkey != "" and ((.streamSettings.tlsSettings.certificates[0].certificateFile // "") == "/etc/xray/cert/cert.crt")) then
+                  | (if ($ncert != "" and $nkey != "" and ((.streamSettings.tlsSettings.certificates[0].certificateFile // "") != "/etc/xray/cert/hy2_self.crt")) then
                       .streamSettings.tlsSettings.certificates[0].certificateFile = $ncert
                       | .streamSettings.tlsSettings.certificates[0].keyFile = $nkey
                     else . end)
@@ -1692,10 +1725,15 @@ merge_preserved_xray_state() {
           else . end
         | if ($old.routing? != null) then
             .routing.domainStrategy = ($old.routing.domainStrategy // "AsIs")
+            | (if ($old.routing.balancers? != null) then .routing.balancers = $old.routing.balancers else . end)
             | .routing.rules = (
                 [($old.routing.rules // [])[]
+                  | ({"type": "field"} + .)
                   | (if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
-                  | select(.outboundTag as $ot | ($valid_outs | index($ot)) != null)
+                  | select(
+                      (((.outboundTag // "") == "") and ((.balancerTag // "") != ""))
+                      or (((.outboundTag // "") as $ot | ($valid_outs | index($ot))) != null)
+                    )
                 ]
               )
             | if (.routing.domainStrategy == "IPIfNonMatch") and ((.outbounds[0].tag // "") == "direct") then
@@ -1786,11 +1824,22 @@ adapt_xray_config_to_host_stack() {
               else
                 .streamSettings = ((.streamSettings // {}) | .sockopt = ((.sockopt // {}) + {"domainStrategy": $direct_ds}))
               end
+            elif .protocol == "wireguard" and ((.settings.peers // []) | length > 0) then
+              (.settings.peers[0].endpoint // "") as $ep
+              | ($ep | startswith("[")) as $ep_v6
+              | ($ep | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+$")) as $ep_v4
+              | (($ep | split(":") | last) // "2408") as $p_raw
+              | (if ($p_raw | test("^[0-9]+$")) then $p_raw else "2408" end) as $p
+              | if ($ep_v6 and $hv6 == 0 and $hv4 == 1) then
+                  .settings.peers[0].endpoint = ("162.159.192.1:" + $p)
+                elif ($ep_v4 and $hv4 == 0 and $hv6 == 1) then
+                  .settings.peers[0].endpoint = ("[2606:4700:d0::a29f:c001]:" + $p)
+                else . end
             else . end
           )
         | (([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))] | length) > 0) as $had_prev_auto
         | .routing.rules = [(.routing.rules // [])[] | select(((.ruleTag // "") | startswith("auto-ipstack-")) | not)]
-        | (if ($had_prev_auto and ($hv4 == 1) and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([(.routing.rules // [])[] | select((.ip // null) != null and .ip != ["geoip:private"])] | length == 0)) then
+        | (if ($had_prev_auto and ($hv4 == 1 and $hv6 == 1) and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([(.routing.rules // [])[] | select((.ip // null) != null and .ip != ["geoip:private"])] | length == 0)) then
              .routing.domainStrategy = "AsIs"
            else . end)
         | if ($hv4 == 0 and $hv6 == 1 and $has_w4) then
@@ -1800,9 +1849,8 @@ adapt_xray_config_to_host_stack() {
                   ([$r.ip[] | select(is_pure_v4_cidr)]) as $v4s
                   | ([$r.ip[] | select(is_pure_v4_cidr | not)]) as $rest
                   | if ($v4s | length) == 0 then . + [$r]
-                    elif (($rest | length) == 0) and (($r.domain // null) == null) then . + [($r | .outboundTag = "warp-ipv4-out")]
-                    elif ($rest | length) > 0 then . + [($r | .ip = $rest), ($r | del(.domain) | .outboundTag = "warp-ipv4-out" | .ip = $v4s)]
-                    else . + [$r] end
+                    elif ($rest | length) == 0 then . + [($r | .outboundTag = "warp-ipv4-out")]
+                    else . + [($r | .ip = $rest), ($r | .outboundTag = "warp-ipv4-out" | .ip = $v4s)] end
                 else . + [$r] end
               )
             )
@@ -1813,9 +1861,8 @@ adapt_xray_config_to_host_stack() {
                   ([$r.ip[] | select(is_pure_v6_cidr)]) as $v6s
                   | ([$r.ip[] | select(is_pure_v6_cidr | not)]) as $rest
                   | if ($v6s | length) == 0 then . + [$r]
-                    elif (($rest | length) == 0) and (($r.domain // null) == null) then . + [($r | .outboundTag = "warp-ipv6-out")]
-                    elif ($rest | length) > 0 then . + [($r | .ip = $rest), ($r | del(.domain) | .outboundTag = "warp-ipv6-out" | .ip = $v6s)]
-                    else . + [$r] end
+                    elif ($rest | length) == 0 then . + [($r | .outboundTag = "warp-ipv6-out")]
+                    else . + [($r | .ip = $rest), ($r | .outboundTag = "warp-ipv6-out" | .ip = $v6s)] end
                 else . + [$r] end
               )
             )
@@ -1830,16 +1877,12 @@ adapt_xray_config_to_host_stack() {
                 {"type":"field","ruleTag":"auto-ipstack-warp","outboundTag":"warp-ipv4-out","ip":["0.0.0.0/0"]}
               ]
           elif ($hv4 == 1 and $hv6 == 0 and $has_w6) then
-            (.routing.rules | map(select(is_direct_catchall | not))) as $core_rules
-            | ($core_rules + [
+            (if ((.routing.domainStrategy // "AsIs") == "AsIs") then .routing.domainStrategy = "IPIfNonMatch" else . end)
+            | .routing.rules |= map(select(is_direct_catchall | not))
+            | .routing.rules += [
                 {"type":"field","ruleTag":"auto-ipstack-direct","outboundTag":"direct","ip":["0.0.0.0/0"]},
                 {"type":"field","ruleTag":"auto-ipstack-warp","outboundTag":"warp-ipv6-out","ip":["::/0"]}
-              ]) as $with_stack
-            | .routing.rules = (
-                if ((.routing.domainStrategy // "AsIs") == "AsIs") and ((.outbounds[0].tag // "") == "direct") then
-                  $with_stack + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
-                else $with_stack end
-              )
+              ]
           else
             if ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ((.outbounds[0].tag // "") == "direct") then
               .routing.rules |= map(select(is_direct_catchall | not))

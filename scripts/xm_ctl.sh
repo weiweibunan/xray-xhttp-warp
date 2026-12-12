@@ -38,16 +38,29 @@ GEO_CRON_TAG="# xray-xhttp-warp-geo-update"
 GEO_CRON_CONF="/etc/xray/geo-cron.conf"
 GEO_DEFAULT_HOUR="23"
 
+is_systemd() {
+    [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
+}
+
 _NEEDS_ROOT=1
+_can_unpriv_warp_cli() {
+    command -v warp-cli >/dev/null 2>&1 || return 1
+    [ -e "$WARP_CACHE_FILE" ] && return 1
+    if [ -e "$TUNNEL_CONF" ]; then
+        [ -r "$TUNNEL_CONF" ] || return 1
+        grep -qE '^TUNNEL_MODE=["'\'']?1' "$TUNNEL_CONF" 2>/dev/null && return 1
+    fi
+    is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null
+}
 if [ "$_CALLER_NAME" = "warp" ]; then
     case "${1:-}" in
-        help|-h|--help) _NEEDS_ROOT=0 ;;
-        ""|status|info|test|logs) command -v warp-cli >/dev/null 2>&1 && _NEEDS_ROOT=0 ;;
+        ""|help|-h|--help) _NEEDS_ROOT=0 ;;
+        status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
     esac
 elif [ "${1:-}" = "warp" ]; then
     case "${2:-}" in
         help|-h|--help) _NEEDS_ROOT=0 ;;
-        status|info|test|logs) command -v warp-cli >/dev/null 2>&1 && _NEEDS_ROOT=0 ;;
+        status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
     esac
 elif [ "${1:-}" = "migrate" ] || [ "${1:-}" = "export" ]; then
     case "${2:-}" in
@@ -75,10 +88,6 @@ read_tty() {
     else
         read "$@"
     fi
-}
-
-is_systemd() {
-    [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
 }
 
 is_proc_alive() {
@@ -388,7 +397,7 @@ show_info() {
     fi
 
     # ---------------- 标准原生 VPS 模式 ----------------
-    local cert_file ip sni node_addr path_h3 path_xc port_h3 port_xc
+    local cert_file ip sni sni_eff dir_sni_qs="" cdn_sni="" node_addr path_h3 path_xc port_h3 port_xc
     cert_file=$(get_inbound_field "xhttp-cdn-443-in" "cert")
     if [ -z "$cert_file" ]; then
         [ -f "/etc/xray/cert/cert.crt" ] && cert_file="/etc/xray/cert/cert.crt"
@@ -400,10 +409,21 @@ show_info() {
         sni="$ip"
         node_addr=$(format_host_for_url "$ip")
     elif [[ "$sni" == \*.* ]]; then
-        echo -e "${YELLOW}⚠️ 检测到通配符证书 (${sni})，直连地址将使用服务器 IP，请按需在客户端调整 SNI/Host 为真实子域。${PLAIN}"
+        sni_eff="www.${sni#\*.}"
+        echo -e "${YELLOW}⚠️ 检测到泛域名证书 (${sni})，直连地址使用服务器 IP，分享链接 SNI/Host 已默认填充为 ${sni_eff}（可按需改为实际解析子域）。${PLAIN}"
         node_addr=$(format_host_for_url "$ip")
     else
         node_addr=$(format_host_for_url "$sni")
+    fi
+    sni_eff="${sni_eff:-$sni}"
+    if [[ "$sni_eff" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$sni_eff" == *:* ]]; then
+        dir_sni_qs=""
+        cdn_sni=$(format_host_for_url "$sni_eff")
+    else
+        local sni_enc
+        sni_enc=$(ech_uri_encode "$sni_eff")
+        dir_sni_qs="&sni=${sni_enc}&host=${sni_enc}"
+        cdn_sni="$sni_enc"
     fi
 
     path_h3=$(get_inbound_field "xhttp-h3-in" "path")
@@ -415,6 +435,10 @@ show_info() {
     [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
     [ -z "$port_h3" ] && port_h3=8443
     [ -z "$port_xc" ] && port_xc=443
+
+    local path_h3_enc path_xc_enc
+    path_h3_enc=$(ech_uri_encode "$path_h3" | sed 's/%2F/\//gi')
+    path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
 
     local path_xt port_xt
     path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
@@ -467,20 +491,23 @@ show_info() {
     echo -e "  分流出站配置  : ${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out | 其余 -> direct${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
     echo -e "${GREEN}🌐 节点 1：【VLESS - XHTTP - CDN 优选节点】${PLAIN}(防封/CDN加速)"
-    echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify${PLAIN}"
+    echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify${PLAIN}"
     echo -e "--------------------------------------------------"
     echo -e "${GREEN}🛡️ 节点 2：【VLESS - XHTTP - TCP ${port_xc} 直连】${PLAIN}(无 CDN 延迟损耗)"
-    echo -e "${YELLOW}vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}${PLAIN}"
+    echo -e "${YELLOW}vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls${dir_sni_qs}&type=xhttp&path=${path_xc_enc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}${PLAIN}"
     echo -e "--------------------------------------------------"
     echo -e "${GREEN}🚀 节点 3：【VLESS - XHTTP - H3 ${port_h3} 直连】${PLAIN}(QUIC/UDP 抗丢包)"
-    echo -e "${YELLOW}vless://${uuid}@${node_addr}:${port_h3}?encryption=none&security=tls&sni=${sni}&host=${sni}&alpn=h3&type=xhttp&path=${path_h3}&mode=auto${direct_h3_ech_qs}#XHTTP-H3-Direct-${port_h3}${PLAIN}"
+    echo -e "${YELLOW}vless://${uuid}@${node_addr}:${port_h3}?encryption=none&security=tls${dir_sni_qs}&alpn=h3&type=xhttp&path=${path_h3_enc}&mode=auto${direct_h3_ech_qs}#XHTTP-H3-Direct-${port_h3}${PLAIN}"
     if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ -n "$path_xt" ]; then
         [ -z "$path_xt" ] && path_xt="/${uuid}-xt"
         [ -z "$port_xt" ] && port_xt="${CF_LOCAL_PORT:-8080}"
-        local tun_dom="${CF_TUNNEL_DOMAIN:-${sni}}"
+        local tun_dom="${CF_TUNNEL_DOMAIN:-${sni_eff}}"
+        local path_xt_enc tun_dom_enc
+        path_xt_enc=$(ech_uri_encode "$path_xt" | sed 's/%2F/\//gi')
+        tun_dom_enc=$(ech_uri_encode "$tun_dom")
         echo -e "--------------------------------------------------"
         echo -e "${GREEN}☁️  节点 4：【VLESS - XHTTP - Cloudflare Tunnel 优选】${PLAIN}(免端口/内网回源)"
-        echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${tun_dom}&host=${tun_dom}&type=xhttp&path=${path_xt}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选${PLAIN}"
+        echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${tun_dom_enc}&host=${tun_dom_enc}&type=xhttp&path=${path_xt_enc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选${PLAIN}"
         echo -e "  💡 Zero Trust Public Hostname (${CYAN}${tun_dom}${PLAIN}) 请指向: ${GREEN}HTTP -> 127.0.0.1:${port_xt}${PLAIN}"
     fi
     local hy2_uri hy2_port
@@ -509,19 +536,21 @@ collect_share_uris() {
     fi
 
     if [ "$TUNNEL_MODE" = "1" ]; then
-        local path_xc domain
+        local path_xc path_xc_enc domain domain_enc
         path_xc=$(get_inbound_field "xhttp-tunnel-in" "path")
         [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
+        path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
         if [ -n "$CF_TUNNEL_DOMAIN" ]; then
             domain="$CF_TUNNEL_DOMAIN"
         else
             domain=$(fetch_public_ip)
         fi
-        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${domain}&host=${domain}&type=xhttp&path=${path_xc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
+        domain_enc=$(ech_uri_encode "$domain")
+        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${domain_enc}&host=${domain_enc}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
         return 0
     fi
 
-    local cert_file ip sni node_addr path_h3 path_xc port_h3 port_xc path_xt
+    local cert_file ip sni sni_eff="" dir_sni_qs="" cdn_sni="" node_addr path_h3 path_xc port_h3 port_xc path_xt
     cert_file=$(get_inbound_field "xhttp-cdn-443-in" "cert")
     [ -z "$cert_file" ] && [ -f "/etc/xray/cert/cert.crt" ] && cert_file="/etc/xray/cert/cert.crt"
     ip=$(fetch_public_ip)
@@ -530,9 +559,20 @@ collect_share_uris() {
         sni="$ip"
         node_addr=$(format_host_for_url "$ip")
     elif [[ "$sni" == \*.* ]]; then
+        sni_eff="www.${sni#\*.}"
         node_addr=$(format_host_for_url "$ip")
     else
         node_addr=$(format_host_for_url "$sni")
+    fi
+    sni_eff="${sni_eff:-$sni}"
+    if [[ "$sni_eff" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$sni_eff" == *:* ]]; then
+        dir_sni_qs=""
+        cdn_sni=$(format_host_for_url "$sni_eff")
+    else
+        local sni_enc
+        sni_enc=$(ech_uri_encode "$sni_eff")
+        dir_sni_qs="&sni=${sni_enc}&host=${sni_enc}"
+        cdn_sni="$sni_enc"
     fi
 
     path_h3=$(get_inbound_field "xhttp-h3-in" "path"); [ -z "$path_h3" ] && path_h3="/${uuid}-xu"
@@ -540,6 +580,10 @@ collect_share_uris() {
     port_h3=$(get_inbound_field "xhttp-h3-in" "port"); [ -z "$port_h3" ] && port_h3=8443
     port_xc=$(get_inbound_field "xhttp-cdn-443-in" "port"); [ -z "$port_xc" ] && port_xc=443
     path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
+
+    local path_h3_enc path_xc_enc
+    path_h3_enc=$(ech_uri_encode "$path_h3" | sed 's/%2F/\//gi')
+    path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
 
     local tcp_ech_keys h3_ech_keys tcp_ech_cfg="" h3_ech_cfg="" direct_tcp_ech_qs="" direct_h3_ech_qs=""
     tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
@@ -557,13 +601,15 @@ collect_share_uris() {
         [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
     fi
 
-    echo "vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify"
-    echo "vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls&sni=${sni}&host=${sni}&type=xhttp&path=${path_xc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}"
-    echo "vless://${uuid}@${node_addr}:${port_h3}?encryption=none&security=tls&sni=${sni}&host=${sni}&alpn=h3&type=xhttp&path=${path_h3}&mode=auto${direct_h3_ech_qs}#XHTTP-H3-Direct-${port_h3}"
+    echo "vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify"
+    echo "vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls${dir_sni_qs}&type=xhttp&path=${path_xc_enc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}"
+    echo "vless://${uuid}@${node_addr}:${port_h3}?encryption=none&security=tls${dir_sni_qs}&alpn=h3&type=xhttp&path=${path_h3_enc}&mode=auto${direct_h3_ech_qs}#XHTTP-H3-Direct-${port_h3}"
     if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ -n "$path_xt" ]; then
         [ -z "$path_xt" ] && path_xt="/${uuid}-xt"
-        local tun_dom="${CF_TUNNEL_DOMAIN:-${sni}}"
-        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${tun_dom}&host=${tun_dom}&type=xhttp&path=${path_xt}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
+        local tun_dom="${CF_TUNNEL_DOMAIN:-${sni_eff}}" path_xt_enc tun_dom_enc
+        path_xt_enc=$(ech_uri_encode "$path_xt" | sed 's/%2F/\//gi')
+        tun_dom_enc=$(ech_uri_encode "$tun_dom")
+        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${tun_dom_enc}&host=${tun_dom_enc}&type=xhttp&path=${path_xt_enc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
     fi
     local hy2_uri
     hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
@@ -641,6 +687,7 @@ stop_proc_graceful() {
 
 start_xray() {
     load_tunnel_meta
+    rm -f /etc/xray/.stopped 2>/dev/null || true
     if is_systemd; then
         systemctl reset-failed xray >/dev/null 2>&1 || true
         if ! systemctl start xray; then
@@ -689,6 +736,8 @@ stop_xray() {
         systemctl stop xray 2>/dev/null || true
         is_tunnel_active && systemctl stop cloudflared 2>/dev/null || true
     else
+        mkdir -p /etc/xray 2>/dev/null || true
+        : > /etc/xray/.stopped 2>/dev/null || true
         stop_proc_graceful xray
         stop_proc_graceful cloudflared
     fi
@@ -701,6 +750,7 @@ restart_xray_only() {
         XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
         return 1
     fi
+    rm -f /etc/xray/.stopped 2>/dev/null || true
     if is_systemd; then
         systemctl reset-failed xray >/dev/null 2>&1 || true
         if ! systemctl restart xray || ! { sleep 1; systemctl is-active --quiet xray; }; then
@@ -728,6 +778,7 @@ restart_xray() {
         return 1
     fi
     load_tunnel_meta
+    rm -f /etc/xray/.stopped 2>/dev/null || true
     if is_systemd; then
         systemctl reset-failed xray >/dev/null 2>&1 || true
         if ! systemctl restart xray || ! { sleep 1; systemctl is-active --quiet xray; }; then
@@ -1086,14 +1137,17 @@ upgrade_cloudflared() {
 }
 
 is_tcp_port_occupied_by_other() {
-    local port="$1" line=""
+    local port="$1" own_port="${2:-}" line=""
     if command -v ss >/dev/null 2>&1; then
         line=$(ss -tlnp 2>/dev/null | grep -E ":${port}[[:space:]]" || true)
     elif command -v netstat >/dev/null 2>&1; then
         line=$(netstat -tlnp 2>/dev/null | grep -E ":${port}[[:space:]]" || true)
     fi
     [ -z "$line" ] && return 1
-    echo "$line" | grep -qE '"xray"|[0-9]+/xray' && return 1
+    if [ -n "$own_port" ] && [ "$port" = "$own_port" ]; then
+        line=$(printf '%s\n' "$line" | grep -vE '"xray"|[0-9]+/xray' || true)
+        [ -z "$line" ] && return 1
+    fi
     echo "$line"
     return 0
 }
@@ -1115,7 +1169,7 @@ prompt_tunnel_fields() {
         _INPUT_CF_TOKEN=$(echo "$input_token" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
         if [ -z "$_INPUT_CF_TOKEN" ]; then
             echo -e "${RED}❌ Token 不能为空，请从 Cloudflare Zero Trust 控制台复制！${PLAIN}"
-        elif [[ ! "$_INPUT_CF_TOKEN" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then
+        elif [[ ! "$_INPUT_CF_TOKEN" =~ ^[A-Za-z0-9+/=._-]+$ ]]; then
             echo -e "${RED}❌ Token 格式非法（请仅输入纯 Token，不要包含 cloudflared 命令、引号或空白字符），请重新检查！${PLAIN}"
         else
             break
@@ -1152,7 +1206,7 @@ prompt_tunnel_fields() {
                 echo -e "${RED}❌ 本地隧道端口 (${input_port}) 不能与原生入站端口 (${port_xc}/${port_h3}) 冲突！${PLAIN}"
                 continue
             fi
-            conflict=$(is_tcp_port_occupied_by_other "$input_port" || true)
+            conflict=$(is_tcp_port_occupied_by_other "$input_port" "$default_port" || true)
             if [ -n "$conflict" ]; then
                 echo -e "${RED}❌ TCP 端口 ${input_port} 已被其他进程占用: ${conflict}${PLAIN}"
                 continue
@@ -1364,7 +1418,7 @@ manage_native_tunnel() {
                 systemctl daemon-reload
                 systemctl enable cloudflared 2>/dev/null || true
             fi
-            restart_xray
+            restart_xray || return 1
             echo -e "${GREEN}✅ 标准 VPS 的 Cloudflare Tunnel 附加隧道已开启/更新！${PLAIN}"
             show_info
             ;;
@@ -1372,6 +1426,10 @@ manage_native_tunnel() {
             if [ "$CF_TUNNEL_ENABLED" != "1" ] && [ "$has_xt" != "1" ] && [ ! -f "$TUNNEL_ENV" ]; then
                 echo -e "${YELLOW}💡 当前标准 VPS 未开启 Cloudflare Tunnel 附加隧道，无需关闭。${PLAIN}"
                 return 0
+            fi
+            if ! command -v jq >/dev/null 2>&1; then
+                echo -e "${RED}❌ 当前系统缺少 jq，无法安全修改 $CONFIG 移除隧道入站！${PLAIN}"
+                return 1
             fi
             if [ "$flag" != "--yes" ]; then
                 local confirm=""
@@ -1382,6 +1440,19 @@ manage_native_tunnel() {
                 fi
             fi
 
+            local tmp_dir tmp_cfg
+            tmp_dir=$(mktemp -d)
+            tmp_cfg="${tmp_dir}/config.json"
+            jq '.inbounds = ((.inbounds // []) | map(select(.tag != "xhttp-tunnel-in")))' "$CONFIG" > "$tmp_cfg"
+            if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+                echo -e "${RED}❌ 移除隧道入站后配置校验失败，已保留原配置与隧道服务！${PLAIN}"
+                rm -rf "$tmp_dir"
+                return 1
+            fi
+            chmod 600 "$tmp_cfg"
+            mv -f "$tmp_cfg" "$CONFIG"
+            rm -rf "$tmp_dir"
+
             if is_systemd; then
                 systemctl stop cloudflared 2>/dev/null || true
                 systemctl disable cloudflared 2>/dev/null || true
@@ -1391,24 +1462,8 @@ manage_native_tunnel() {
                 stop_proc_graceful cloudflared
             fi
 
-            if command -v jq >/dev/null 2>&1; then
-                local tmp_dir tmp_cfg
-                tmp_dir=$(mktemp -d)
-                tmp_cfg="${tmp_dir}/config.json"
-                jq '.inbounds = ((.inbounds // []) | map(select(.tag != "xhttp-tunnel-in")))' "$CONFIG" > "$tmp_cfg"
-                if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-                    chmod 600 "$tmp_cfg"
-                    mv -f "$tmp_cfg" "$CONFIG"
-                else
-                    echo -e "${RED}❌ 移除隧道入站后配置校验失败，已保留原配置！${PLAIN}"
-                    rm -rf "$tmp_dir"
-                    return 1
-                fi
-                rm -rf "$tmp_dir"
-            fi
-
             rm -f "$TUNNEL_CONF" "$TUNNEL_ENV" /var/log/cloudflared.log
-            restart_xray
+            restart_xray || return 1
             echo -e "${GREEN}✅ 已关闭并移除 Cloudflare Tunnel 附加隧道，恢复纯标准原生 VPS 模式！${PLAIN}"
             show_info
             ;;
@@ -1449,8 +1504,9 @@ hy2_check_udp_port_conflict() {
         return 1
     fi
     [ -z "$line" ] && return 1
-    if echo "$line" | grep -qE '"xray"|[0-9]+/xray' && [ -n "$cur_hy2_port" ] && [ "$port" = "$cur_hy2_port" ]; then
-        return 1
+    if [ -n "$cur_hy2_port" ] && [ "$port" = "$cur_hy2_port" ]; then
+        line=$(printf '%s\n' "$line" | grep -vE '"xray"|[0-9]+/xray' || true)
+        [ -z "$line" ] && return 1
     fi
     echo "$line"
     return 0
@@ -1475,14 +1531,30 @@ hy2_pick_default_port() {
     return 0
 }
 
+cert_compute_der_sha256() {
+    local cert_file="${1:-}" tmp_der pin=""
+    [ -n "$cert_file" ] && [ -f "$cert_file" ] && command -v openssl >/dev/null 2>&1 || return 1
+    tmp_der=$(mktemp)
+    if openssl x509 -in "$cert_file" -outform der -out "$tmp_der" 2>/dev/null; then
+        pin=$(compute_sha256 "$tmp_der")
+    fi
+    rm -f "$tmp_der"
+    [ -n "$pin" ] || return 1
+    printf '%s' "$pin"
+}
+
 hy2_cert_is_trusted_domain() {
     local cert_file="$1" sni="${2:-}" issuer="" subj=""
     [ -f "$cert_file" ] || return 1
     [ -n "$sni" ] || return 1
     [[ "$sni" == \*.* ]] && return 1
+    [[ "$sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && return 1
+    [[ "$sni" == *:* ]] && return 1
+    command -v openssl >/dev/null 2>&1 || return 1
     issuer=$(openssl x509 -in "$cert_file" -noout -issuer 2>/dev/null | sed 's/^issuer=//' || true)
     subj=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=//' || true)
-    [ -n "$issuer" ] && [ "$issuer" = "$subj" ] && return 1
+    [ -z "$issuer" ] && return 1
+    [ "$issuer" = "$subj" ] && return 1
     return 0
 }
 
@@ -1638,7 +1710,7 @@ hy2_remove_firewall_hop_range() {
     local old_range="${1:-}"
     [ -n "$old_range" ] || return 0
     local IFS=',' seg seg_colon
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
         for seg in $old_range; do
             seg_colon="${seg//-/:}"
             ufw delete allow "${seg_colon}/udp" >/dev/null 2>&1 || true
@@ -1694,6 +1766,33 @@ clear_rules() {
     fi
 }
 
+apply_xtables_family() {
+    local b="$1"
+    [ "$b" = "ip6tables" ] && [ ! -f /proc/net/if_inet6 ] && return 1
+    command -v "$b" >/dev/null 2>&1 || return 1
+    "$b" -t nat -L PREROUTING >/dev/null 2>&1 || return 1
+    "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
+    "$b" -t nat -F XRAY_HY2_HOP
+    local IFS=',' seg seg_c
+    local -a SEGS=()
+    read -r -a SEGS <<< "$RG"
+    for seg in "${SEGS[@]}"; do
+        seg_c="${seg//-/:}"
+        "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "$seg_c" -j REDIRECT --to-ports "$TG" || return 1
+    done
+    "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || return 1
+    if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
+        "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
+        "$b" -F XRAY_HY2_HOP_IN
+        "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
+        for seg in "${SEGS[@]}"; do
+            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
+        done
+        "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
+    fi
+    return 0
+}
+
 if [ "$ACTION" = "stop" ]; then
     clear_rules
     exit 0
@@ -1717,37 +1816,15 @@ NEED_V4=0
 NEED_V6=0
 if command -v ip >/dev/null 2>&1; then
     ip -4 addr show scope global 2>/dev/null | grep -q 'inet ' && NEED_V4=1
-    [ -f /proc/net/if_inet6 ] && ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 ' && NEED_V6=1
+    [ -s /proc/net/if_inet6 ] && ip -6 addr show scope global 2>/dev/null | grep -qiE 'inet6 [23][0-9a-f]{0,3}:' && NEED_V6=1
 fi
 [ "$NEED_V4" -eq 0 ] && [ "$NEED_V6" -eq 0 ] && NEED_V4=1
 
 modprobe iptable_nat 2>/dev/null || true
-[ -f /proc/net/if_inet6 ] && modprobe ip6table_nat 2>/dev/null || true
+[ -s /proc/net/if_inet6 ] && modprobe ip6table_nat 2>/dev/null || true
 
-for b in iptables ip6tables; do
-    [ "$b" = "ip6tables" ] && [ ! -f /proc/net/if_inet6 ] && continue
-    command -v "$b" >/dev/null 2>&1 || continue
-    "$b" -t nat -L PREROUTING >/dev/null 2>&1 || continue
-    "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
-    "$b" -t nat -F XRAY_HY2_HOP
-    IFS=',' read -r -a SEGS <<< "$RG"
-    for seg in "${SEGS[@]}"; do
-        seg_c="${seg//-/:}"
-        "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "$seg_c" -j REDIRECT --to-ports "$TG" || continue 2
-    done
-    "$b" -t nat -I PREROUTING 1 -p udp -j XRAY_HY2_HOP || continue
-    [ "$b" = "iptables" ] && APPLIED_V4=1
-    [ "$b" = "ip6tables" ] && APPLIED_V6=1
-    if "$b" -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
-        "$b" -N XRAY_HY2_HOP_IN 2>/dev/null || true
-        "$b" -F XRAY_HY2_HOP_IN
-        "$b" -A XRAY_HY2_HOP_IN -p udp --dport "$TG" -j ACCEPT 2>/dev/null || true
-        for seg in "${SEGS[@]}"; do
-            "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
-        done
-        "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
-    fi
-done
+apply_xtables_family iptables && APPLIED_V4=1
+apply_xtables_family ip6tables && APPLIED_V6=1
 
 if { [ "$APPLIED_V4" -eq 1 ] || [ "$APPLIED_V6" -eq 1 ]; } && \
    { [ "$NEED_V4" -eq 0 ] || [ "$APPLIED_V4" -eq 1 ]; } && \
@@ -1763,7 +1840,8 @@ table inet xray_hy2_hop {
     }
     chain input {
         type filter hook input priority -10; policy accept;
-        udp dport { ${TG}, ${RG} } accept
+        udp dport ${TG} accept
+        udp dport { ${RG} } accept
     }
 }
 NFT_EOF
@@ -1772,7 +1850,16 @@ NFT_EOF
     fi
 fi
 
-[ "$APPLIED" -eq 1 ] || exit 1
+if [ "$APPLIED" -ne 1 ]; then
+    clear_rules
+    apply_xtables_family iptables && APPLIED=1
+    apply_xtables_family ip6tables && APPLIED=1
+fi
+
+if [ "$APPLIED" -ne 1 ]; then
+    clear_rules
+    exit 1
+fi
 exit 0
 HOP_SCRIPT
     chmod 700 "$HY2_HOP_SCRIPT"
@@ -1823,36 +1910,8 @@ hy2_hop_setup() {
         hy2_remove_firewall_hop_range "$prev_rg"
     fi
 
-    mkdir -p "$(dirname "$HY2_HOP_CONF")"
-    cat > "$HY2_HOP_CONF" << EOF
-HY2_HOP_ENABLED="1"
-HY2_HOP_DISABLED="0"
-HY2_HOP_RANGE="${norm_range}"
-HY2_HOP_TARGET="${target_port}"
-EOF
-    chmod 600 "$HY2_HOP_CONF"
-    hy2_write_hop_apply_script
-
-    if ! "$HY2_HOP_SCRIPT" start; then
-        if [ "$prev_en" = "1" ] && [ -n "$prev_rg" ] && [ -n "$prev_tg" ]; then
-            cat > "$HY2_HOP_CONF" << EOF
-HY2_HOP_ENABLED="1"
-HY2_HOP_DISABLED="0"
-HY2_HOP_RANGE="${prev_rg}"
-HY2_HOP_TARGET="${prev_tg}"
-EOF
-            chmod 600 "$HY2_HOP_CONF"
-            "$HY2_HOP_SCRIPT" start >/dev/null 2>&1 || true
-        else
-            rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
-        fi
-        echo -e "${RED}❌ 当前系统内核不支持 iptables/nftables NAT PREROUTING REDIRECT（常见于受限容器），无法开启服务端端口段转发！${PLAIN}"
-        echo -e "${YELLOW}💡 替代方案: 在客户端 v2rayN 节点的“跳跃端口”填入 ${target_port}-${target_port}，即可免服务端转发开启本地源端口自动跳跃。${PLAIN}"
-        return 1
-    fi
-
     local IFS=',' seg seg_colon
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
         for seg in $norm_range; do
             seg_colon="${seg//-/:}"
             ufw allow "${seg_colon}/udp" >/dev/null 2>&1 || true
@@ -1864,11 +1923,46 @@ EOF
         firewall-cmd --reload >/dev/null 2>&1 || true
     fi
 
+    mkdir -p "$(dirname "$HY2_HOP_CONF")"
+    (
+        umask 077
+        cat > "$HY2_HOP_CONF" << EOF
+HY2_HOP_ENABLED="1"
+HY2_HOP_DISABLED="0"
+HY2_HOP_RANGE="${norm_range}"
+HY2_HOP_TARGET="${target_port}"
+EOF
+    )
+    chmod 600 "$HY2_HOP_CONF"
+    hy2_write_hop_apply_script
+
+    if ! "$HY2_HOP_SCRIPT" start; then
+        hy2_remove_firewall_hop_range "$norm_range"
+        if [ "$prev_en" = "1" ] && [ -n "$prev_rg" ] && [ -n "$prev_tg" ]; then
+            (
+                umask 077
+                cat > "$HY2_HOP_CONF" << EOF
+HY2_HOP_ENABLED="1"
+HY2_HOP_DISABLED="0"
+HY2_HOP_RANGE="${prev_rg}"
+HY2_HOP_TARGET="${prev_tg}"
+EOF
+            )
+            chmod 600 "$HY2_HOP_CONF"
+            "$HY2_HOP_SCRIPT" start >/dev/null 2>&1 || true
+        else
+            rm -f "$HY2_HOP_CONF" "$HY2_HOP_SCRIPT"
+        fi
+        echo -e "${RED}❌ 当前系统内核不支持 iptables/nftables NAT PREROUTING REDIRECT（常见于受限容器），无法开启服务端端口段转发！${PLAIN}"
+        echo -e "${YELLOW}💡 替代方案: 在客户端 v2rayN 节点的“跳跃端口”填入 ${target_port}-${target_port}，即可免服务端转发开启本地源端口自动跳跃。${PLAIN}"
+        return 1
+    fi
+
     if is_systemd; then
         cat > "$HY2_HOP_UNIT" << UNIT_EOF
 [Unit]
 Description=Xray Hysteria2 UDP Port Hopping Redirect Rules
-After=network-pre.target
+After=network-pre.target ufw.service firewalld.service netfilter-persistent.service iptables.service ip6tables.service nftables.service
 Before=xray.service
 
 [Service]
@@ -1902,22 +1996,29 @@ hy2_build_share_uri() {
 
     ip="${ip_arg:-$(fetch_public_ip)}"
     sni=$(extract_sni_from_cert "$cert_file")
+    local pin_sha256=""
     if hy2_cert_is_trusted_domain "$cert_file" "$sni"; then
         host_addr=$(format_host_for_url "$sni")
         sni_qs="$sni"
         insecure_flag=0
     else
         host_addr=$(format_host_for_url "$ip")
-        if [ -n "$sni" ] && [[ "$sni" != \*.* ]]; then
+        if [[ "$sni" == \*.* ]]; then
+            sni_qs="www.${sni#\*.}"
+        elif [ -n "$sni" ] && [[ ! "$sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && [[ "$sni" != *:* ]]; then
             sni_qs="$sni"
         else
             sni_qs=""
         fi
         insecure_flag=1
+        pin_sha256=$(cert_compute_der_sha256 "$cert_file" || true)
     fi
 
     [ -n "$sni_qs" ] && qs="${qs:+${qs}&}sni=$(hy2_uri_encode "$sni_qs")"
-    [ "$insecure_flag" -eq 1 ] && qs="${qs:+${qs}&}insecure=1"
+    if [ "$insecure_flag" -eq 1 ]; then
+        qs="${qs:+${qs}&}insecure=1"
+        [ -n "$pin_sha256" ] && qs="${qs:+${qs}&}pinSHA256=${pin_sha256}"
+    fi
     local hy2_ech_keys hy2_ech_cfg=""
     hy2_ech_keys=$(echo "$hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty')
     if [ -n "$hy2_ech_keys" ]; then
@@ -3309,19 +3410,34 @@ ech_test() {
 
             local inbounds_json="[]" outbounds_json="[]" rules_json="[]"
             local test_specs=() first_port=0 used_ports=""
-            local uuid
+            local uuid loop_addr="127.0.0.1"
+            if command -v ip >/dev/null 2>&1 && ! ip -4 addr show dev lo 2>/dev/null | grep -q '127\.0\.0\.1' && ip -6 addr show dev lo 2>/dev/null | grep -q '::1'; then
+                loop_addr="::1"
+            fi
             uuid=$(get_inbound_field "" "uuid")
 
+            _ech_normalize_test_sni_and_pin() {
+                local _cert="$1" _raw_sni="$2"
+                _TEST_PIN=""
+                _TEST_SNI="$_raw_sni"
+                if [[ "$_TEST_SNI" == \*.* ]]; then
+                    _TEST_SNI="www.${_TEST_SNI#\*.}"
+                fi
+                if ! hy2_cert_is_trusted_domain "$_cert" "$_raw_sni" || [[ "$_TEST_SNI" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$_TEST_SNI" == *:* ]] || [ -z "$_TEST_SNI" ]; then
+                    _TEST_PIN=$(cert_compute_der_sha256 "$_cert" || true)
+                fi
+                if [ -z "$_TEST_SNI" ] || [[ "$_TEST_SNI" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$_TEST_SNI" == *:* ]]; then
+                    _TEST_SNI="localhost"
+                fi
+            }
+
             if [ -n "$tcp_k" ] && [ -n "$uuid" ]; then
-                local tcp_cfg tcp_cert tcp_sni tcp_port tcp_path tcp_insec="false" p_ok p_compat p_bad
+                local tcp_cfg tcp_cert tcp_sni tcp_pin tcp_port tcp_path p_ok p_compat p_bad
                 tcp_cfg=$(ech_derive_config_list "$tcp_k" 2>/dev/null || true)
                 tcp_cert=$(get_inbound_field "xhttp-cdn-443-in" "cert")
                 [ -z "$tcp_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && tcp_cert="/etc/xray/cert/cert.crt"
-                tcp_sni=$(extract_sni_from_cert "$tcp_cert")
-                if ! hy2_cert_is_trusted_domain "$tcp_cert" "$tcp_sni" || [[ "$tcp_sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$tcp_sni" == *:* ]]; then
-                    tcp_insec="true"
-                fi
-                [ -z "$tcp_sni" ] && tcp_sni="localhost"
+                _ech_normalize_test_sni_and_pin "$tcp_cert" "$(extract_sni_from_cert "$tcp_cert")"
+                tcp_sni="$_TEST_SNI"; tcp_pin="$_TEST_PIN"
                 tcp_port=$(get_inbound_field "xhttp-cdn-443-in" "port")
                 tcp_path=$(get_inbound_field "xhttp-cdn-443-in" "path")
 
@@ -3330,15 +3446,15 @@ ech_test() {
                 [ "$first_port" -eq 0 ] && first_port="$p_ok"
 
                 inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_ok" '$arr + [{tag:"in-tcp-ech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg ech "$tcp_cfg" --argjson insec "$tcp_insec" '
-                    $arr + [{tag:"out-tcp-ech", protocol:"vless", settings:{vnext:[{address:"127.0.0.1", port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:{serverName:$sni, allowInsecure:$insec, echConfigList:$ech}, xhttpSettings:{mode:"auto", path:$path}}}]
+                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg ech "$tcp_cfg" --arg pin "$tcp_pin" '
+                    $arr + [{tag:"out-tcp-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
                 ')
                 rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-ech"], outboundTag:"out-tcp-ech"}]')
                 test_specs+=("expect_ok:${p_ok}:直连 XHTTP TCP (${tcp_port:-443}) + 正确 ECH")
 
                 inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_compat" '$arr + [{tag:"in-tcp-noech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --argjson insec "$tcp_insec" '
-                    $arr + [{tag:"out-tcp-noech", protocol:"vless", settings:{vnext:[{address:"127.0.0.1", port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:{serverName:$sni, allowInsecure:$insec}, xhttpSettings:{mode:"auto", path:$path}}}]
+                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg pin "$tcp_pin" '
+                    $arr + [{tag:"out-tcp-noech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
                 ')
                 rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-noech"], outboundTag:"out-tcp-noech"}]')
                 test_specs+=("expect_ok:${p_compat}:直连 XHTTP TCP (${tcp_port:-443}) 无 ECH 向下兼容")
@@ -3346,8 +3462,8 @@ ech_test() {
                 if [ -n "$wrong_ech" ]; then
                     p_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_bad}"
                     inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_bad" '$arr + [{tag:"in-tcp-bad", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                    outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg ech "$wrong_ech" --argjson insec "$tcp_insec" '
-                        $arr + [{tag:"out-tcp-bad", protocol:"vless", settings:{vnext:[{address:"127.0.0.1", port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:{serverName:$sni, allowInsecure:$insec, echConfigList:$ech}, xhttpSettings:{mode:"auto", path:$path}}}]
+                    outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg ech "$wrong_ech" --arg pin "$tcp_pin" '
+                        $arr + [{tag:"out-tcp-bad", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
                     ')
                     rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-bad"], outboundTag:"out-tcp-bad"}]')
                     test_specs+=("expect_fail:${p_bad}:直连 XHTTP TCP 错误 ECH 严格拦截测试")
@@ -3355,15 +3471,12 @@ ech_test() {
             fi
 
             if [ -n "$h3_k" ] && [ -n "$uuid" ]; then
-                local h3_cfg h3_cert h3_sni h3_port h3_path h3_insec="false" p_h3
+                local h3_cfg h3_cert h3_sni h3_pin h3_port h3_path p_h3
                 h3_cfg=$(ech_derive_config_list "$h3_k" 2>/dev/null || true)
                 h3_cert=$(get_inbound_field "xhttp-h3-in" "cert")
                 [ -z "$h3_cert" ] && [ -f "/etc/xray/cert/cert.crt" ] && h3_cert="/etc/xray/cert/cert.crt"
-                h3_sni=$(extract_sni_from_cert "$h3_cert")
-                if ! hy2_cert_is_trusted_domain "$h3_cert" "$h3_sni" || [[ "$h3_sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$h3_sni" == *:* ]]; then
-                    h3_insec="true"
-                fi
-                [ -z "$h3_sni" ] && h3_sni="localhost"
+                _ech_normalize_test_sni_and_pin "$h3_cert" "$(extract_sni_from_cert "$h3_cert")"
+                h3_sni="$_TEST_SNI"; h3_pin="$_TEST_PIN"
                 h3_port=$(get_inbound_field "xhttp-h3-in" "port")
                 h3_path=$(get_inbound_field "xhttp-h3-in" "path")
 
@@ -3371,26 +3484,23 @@ ech_test() {
                 [ "$first_port" -eq 0 ] && first_port="$p_h3"
 
                 inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_h3" '$arr + [{tag:"in-h3-ech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --argjson port "${h3_port:-8443}" --arg uuid "$uuid" --arg sni "$h3_sni" --arg path "$h3_path" --arg ech "$h3_cfg" --argjson insec "$h3_insec" '
-                    $arr + [{tag:"out-h3-ech", protocol:"vless", settings:{vnext:[{address:"127.0.0.1", port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:{serverName:$sni, alpn:["h3"], allowInsecure:$insec, echConfigList:$ech}, xhttpSettings:{mode:"auto", path:$path}}}]
+                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${h3_port:-8443}" --arg uuid "$uuid" --arg sni "$h3_sni" --arg path "$h3_path" --arg ech "$h3_cfg" --arg pin "$h3_pin" '
+                    $arr + [{tag:"out-h3-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:"auto", path:$path}}}]
                 ')
                 rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-h3-ech"], outboundTag:"out-h3-ech"}]')
                 test_specs+=("expect_ok:${p_h3}:直连 XHTTP H3 (${h3_port:-8443}/udp) + 正确 ECH")
             fi
 
             if [ -n "$hy2_k" ]; then
-                local hy2_json hy2_cfg hy2_port hy2_auth hy2_cert hy2_sni hy2_obfs hy2_insec="false" hy2_fm_json="{}" p_hy2 p_hy2_bad
+                local hy2_json hy2_cfg hy2_port hy2_auth hy2_cert hy2_sni hy2_pin hy2_obfs hy2_fm_json="{}" p_hy2 p_hy2_bad
                 hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
                 hy2_cfg=$(ech_derive_config_list "$hy2_k" 2>/dev/null || true)
                 hy2_port=$(echo "$hy2_json" | jq -r '.port // empty')
                 hy2_auth=$(echo "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty')
                 hy2_cert=$(echo "$hy2_json" | jq -r '.streamSettings.tlsSettings.certificates[0].certificateFile // empty')
                 hy2_obfs=$(echo "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | head -n1)
-                hy2_sni=$(extract_sni_from_cert "$hy2_cert")
-                if ! hy2_cert_is_trusted_domain "$hy2_cert" "$hy2_sni" || [[ "$hy2_sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$hy2_sni" == *:* ]]; then
-                    hy2_insec="true"
-                fi
-                [ -z "$hy2_sni" ] && hy2_sni="localhost"
+                _ech_normalize_test_sni_and_pin "$hy2_cert" "$(extract_sni_from_cert "$hy2_cert")"
+                hy2_sni="$_TEST_SNI"; hy2_pin="$_TEST_PIN"
                 hy2_fm_json='{"quicParams":{"congestion":"bbr","bbrProfile":"standard"}}'
                 [ -n "$hy2_obfs" ] && hy2_fm_json=$(jq -cn --argjson fm "$hy2_fm_json" --arg pw "$hy2_obfs" '$fm + {udp:[{type:"salamander", settings:{password:$pw}}]}')
 
@@ -3398,8 +3508,8 @@ ech_test() {
                 [ "$first_port" -eq 0 ] && first_port="$p_hy2"
 
                 inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_hy2" '$arr + [{tag:"in-hy2-ech", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$hy2_cfg" --argjson insec "$hy2_insec" --argjson fm "$hy2_fm_json" '
-                    $arr + [{tag:"out-hy2-ech", protocol:"hysteria", settings:{version:2, address:"127.0.0.1", port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:{serverName:$sni, alpn:["h3"], allowInsecure:$insec, echConfigList:$ech}, hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
+                outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$hy2_cfg" --arg pin "$hy2_pin" --argjson fm "$hy2_fm_json" '
+                    $arr + [{tag:"out-hy2-ech", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
                 ')
                 rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-hy2-ech"], outboundTag:"out-hy2-ech"}]')
                 test_specs+=("expect_ok:${p_hy2}:Hysteria2 (${hy2_port:-18443}/udp) + 正确 ECH")
@@ -3407,13 +3517,14 @@ ech_test() {
                 if [ -n "$wrong_ech" ]; then
                     p_hy2_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_hy2_bad}"
                     inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --argjson p "$p_hy2_bad" '$arr + [{tag:"in-hy2-bad", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
-                    outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$wrong_ech" --argjson insec "$hy2_insec" --argjson fm "$hy2_fm_json" '
-                        $arr + [{tag:"out-hy2-bad", protocol:"hysteria", settings:{version:2, address:"127.0.0.1", port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:{serverName:$sni, alpn:["h3"], allowInsecure:$insec, echConfigList:$ech}, hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
+                    outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${hy2_port:-18443}" --arg auth "$hy2_auth" --arg sni "$hy2_sni" --arg ech "$wrong_ech" --arg pin "$hy2_pin" --argjson fm "$hy2_fm_json" '
+                        $arr + [{tag:"out-hy2-bad", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:({network:"hysteria", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), hysteriaSettings:{version:2, auth:$auth}} + (if ($fm | length) > 0 then {finalmask:$fm} else {} end))}]
                     ')
                     rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-hy2-bad"], outboundTag:"out-hy2-bad"}]')
                     test_specs+=("expect_fail:${p_hy2_bad}:Hysteria2 错误 ECH 严格拦截测试")
                 fi
             fi
+            unset -f _ech_normalize_test_sni_and_pin 2>/dev/null || true
 
             jq -cn --argjson inbs "$inbounds_json" --argjson outs "$outbounds_json" --argjson rules "$rules_json" '
                 {log:{loglevel:"warning"}, inbounds:$inbs, outbounds:$outs, routing:{domainStrategy:"AsIs", rules:$rules}}
@@ -4025,14 +4136,14 @@ route_classify_token() {
             ;;
         geoip:*)
             val="${lowered#geoip:}"
-            [[ "$val" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1
+            [[ "$val" =~ ^!?[a-z0-9][a-z0-9_-]*$ ]] || return 1
             echo "ip|geoip:${val}"
             return 0
             ;;
         ip:*)
             val="${raw#*:}"
             lowered=$(echo "$val" | tr '[:upper:]' '[:lower:]')
-            if [[ "$lowered" =~ ^geoip:[a-z0-9][a-z0-9-]*$ ]] || route_is_valid_ipv4_cidr "$val" || route_is_valid_ipv6_cidr "$lowered"; then
+            if [[ "$lowered" =~ ^geoip:!?[a-z0-9][a-z0-9_-]*$ ]] || route_is_valid_ipv4_cidr "$val" || route_is_valid_ipv6_cidr "$lowered"; then
                 echo "ip|${lowered}"
                 return 0
             fi
@@ -4041,7 +4152,7 @@ route_classify_token() {
         src:*|source:*)
             val="${raw#*:}"
             lowered=$(echo "$val" | tr '[:upper:]' '[:lower:]')
-            if [[ "$lowered" =~ ^geoip:[a-z0-9][a-z0-9-]*$ ]] || route_is_valid_ipv4_cidr "$val" || route_is_valid_ipv6_cidr "$lowered"; then
+            if [[ "$lowered" =~ ^geoip:!?[a-z0-9][a-z0-9_-]*$ ]] || route_is_valid_ipv4_cidr "$val" || route_is_valid_ipv6_cidr "$lowered"; then
                 echo "source|${lowered}"
                 return 0
             fi
@@ -4171,7 +4282,7 @@ route_apply_jq() {
     chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG"
     rm -rf "$tmp_dir"
-    restart_xray_only
+    restart_xray_only || return 1
     return 0
 }
 
@@ -4248,8 +4359,9 @@ route_tokenize_args() {
                 echo "$arg"
                 ;;
             *)
-                local IFS=','
-                for part in $arg; do
+                local -a _parts=()
+                IFS=',' read -r -a _parts <<< "$arg"
+                for part in "${_parts[@]}"; do
                     [ -n "$part" ] && echo "$part"
                 done
                 ;;
@@ -4557,13 +4669,14 @@ JQ
         fi
         if echo "$spec_json" | jq -e '(.domain | length // 0) > 0' >/dev/null 2>&1; then
             local earlier_geo_idx
-            earlier_geo_idx=$(jq -r --arg tag "$target" '
-                (.routing.rules // []) | to_entries
-                | map(select(.value.outboundTag != $tag and ((.value.domain // []) | any(startswith("geosite:")))))
+            earlier_geo_idx=$(jq -r --arg tag "$target" --argjson spec "$spec_json" '
+                ((.routing.rules // []) | to_entries) as $all
+                | ([$all[] | select(.value.outboundTag == $tag and ((.value.domain // []) | any(. as $d | (($spec.domain // []) | index($d)) != null))) | .key] | last // 999999) as $my_idx
+                | [$all[] | select(.key < $my_idx and .value.outboundTag != $tag and ((.value.domain // []) | any(startswith("geosite:"))))]
                 | .[0].key // empty
             ' "$CONFIG" 2>/dev/null || true)
             if [ -n "$earlier_geo_idx" ]; then
-                echo -e "${CYAN}💡 提示: 规则 [$((earlier_geo_idx + 1))] 包含 geosite 宽泛匹配；若当前域名与其重叠且需优先命中 [${target}]，可执行 xm route move <新序号> $((earlier_geo_idx + 1))。${PLAIN}"
+                echo -e "${CYAN}💡 提示: 排在前面的规则 [$((earlier_geo_idx + 1))] 包含 geosite 宽泛匹配；若当前域名与其重叠且需优先命中 [${target}]，可执行 xm route move <新序号> $((earlier_geo_idx + 1))。${PLAIN}"
             fi
         fi
     fi
@@ -4991,17 +5104,19 @@ route_adapt_stack() {
             elif (.protocol == "wireguard") and ((.settings.peers // []) | length > 0) then
               (.settings.peers[0].endpoint // "") as $ep
               | ($ep | startswith("[")) as $ep_v6
-              | (($ep | split(":") | last) // "2408") as $ep_port
+              | ($ep | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+:[0-9]+$")) as $ep_v4
+              | (($ep | split(":") | last) // "2408") as $p_raw
+              | (if ($p_raw | test("^[0-9]+$")) then $p_raw else "2408" end) as $ep_port
               | if ($ep_v6 and $hv6 == 0 and $hv4 == 1) then
                   .settings.peers[0].endpoint = ("162.159.192.1:" + $ep_port)
-                elif (($ep_v6 | not) and $hv4 == 0 and $hv6 == 1) then
+                elif ($ep_v4 and $hv4 == 0 and $hv6 == 1) then
                   .settings.peers[0].endpoint = ("[2606:4700:d0::a29f:c001]:" + $ep_port)
                 else . end
             else . end
           )
         | (([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))] | length) > 0) as $had_prev_auto
         | .routing.rules = [(.routing.rules // [])[] | select(((.ruleTag // "") | startswith("auto-ipstack-")) | not)]
-        | (if ($had_prev_auto and ($hv4 == 1) and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([(.routing.rules // [])[] | select((.ip // null) != null and .ip != ["geoip:private"])] | length == 0)) then
+        | (if ($had_prev_auto and ($hv4 == 1 and $hv6 == 1) and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([(.routing.rules // [])[] | select((.ip // null) != null and .ip != ["geoip:private"])] | length == 0)) then
              .routing.domainStrategy = "AsIs"
            else . end)
         | if ($hv4 == 0 and $hv6 == 1 and $has_w4) then
@@ -5011,9 +5126,8 @@ route_adapt_stack() {
                   ([$r.ip[] | select(is_pure_v4_cidr)]) as $v4s
                   | ([$r.ip[] | select(is_pure_v4_cidr | not)]) as $rest
                   | if ($v4s | length) == 0 then . + [$r]
-                    elif (($rest | length) == 0) and (($r.domain // null) == null) then . + [($r | .outboundTag = "warp-ipv4-out")]
-                    elif ($rest | length) > 0 then . + [($r | .ip = $rest), ($r | del(.domain) | .outboundTag = "warp-ipv4-out" | .ip = $v4s)]
-                    else . + [$r] end
+                    elif ($rest | length) == 0 then . + [($r | .outboundTag = "warp-ipv4-out")]
+                    else . + [($r | .ip = $rest), ($r | .outboundTag = "warp-ipv4-out" | .ip = $v4s)] end
                 else . + [$r] end
               )
             )
@@ -5024,9 +5138,8 @@ route_adapt_stack() {
                   ([$r.ip[] | select(is_pure_v6_cidr)]) as $v6s
                   | ([$r.ip[] | select(is_pure_v6_cidr | not)]) as $rest
                   | if ($v6s | length) == 0 then . + [$r]
-                    elif (($rest | length) == 0) and (($r.domain // null) == null) then . + [($r | .outboundTag = "warp-ipv6-out")]
-                    elif ($rest | length) > 0 then . + [($r | .ip = $rest), ($r | del(.domain) | .outboundTag = "warp-ipv6-out" | .ip = $v6s)]
-                    else . + [$r] end
+                    elif ($rest | length) == 0 then . + [($r | .outboundTag = "warp-ipv6-out")]
+                    else . + [($r | .ip = $rest), ($r | .outboundTag = "warp-ipv6-out" | .ip = $v6s)] end
                 else . + [$r] end
               )
             )
@@ -5041,16 +5154,12 @@ route_adapt_stack() {
                 {"type":"field","ruleTag":"auto-ipstack-warp","outboundTag":"warp-ipv4-out","ip":["0.0.0.0/0"]}
               ]
           elif ($hv4 == 1 and $hv6 == 0 and $has_w6) then
-            (.routing.rules | map(select(is_direct_catchall | not))) as $core_rules
-            | ($core_rules + [
+            (if ((.routing.domainStrategy // "AsIs") == "AsIs") then .routing.domainStrategy = "IPIfNonMatch" else . end)
+            | .routing.rules |= map(select(is_direct_catchall | not))
+            | .routing.rules += [
                 {"type":"field","ruleTag":"auto-ipstack-direct","outboundTag":"direct","ip":["0.0.0.0/0"]},
                 {"type":"field","ruleTag":"auto-ipstack-warp","outboundTag":"warp-ipv6-out","ip":["::/0"]}
-              ]) as $with_stack
-            | .routing.rules = (
-                if ((.routing.domainStrategy // "AsIs") == "AsIs") and ((.outbounds[0].tag // "") == "direct") then
-                  $with_stack + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
-                else $with_stack end
-              )
+              ]
           else
             if ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ((.outbounds[0].tag // "") == "direct") then
               .routing.rules |= map(select(is_direct_catchall | not))
@@ -5925,7 +6034,7 @@ warp_wg_test() {
             echo -e "${YELLOW}💡 提示: 若双栈均超时，常见原因是容器宿主机封禁了默认 UDP 2408 端口；可执行 'xm warp endpoint' 切换为 500 / 1701 / 4500 端口重试！${PLAIN}"
             exit 1
         fi
-        exit 0
+        exit "$rc_test"
     )
 }
 
@@ -6070,20 +6179,24 @@ warp_wg_register() {
     [ -z "$res_json" ] && res_json="null"
 
     mkdir -p "$(dirname "$WARP_CACHE_FILE")"
-    jq -n --arg sk "$priv_key" --arg v4 "$v4" --arg v6 "$v6" --arg pk "$srv_pub" --arg ep4 "$ep4" --arg ep6 "$ep6" --arg cid "$cid" \
-        '{secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid}' > "$WARP_CACHE_FILE"
+    (
+        umask 077
+        jq -n --arg sk "$priv_key" --arg v4 "$v4" --arg v6 "$v6" --arg pk "$srv_pub" --arg ep4 "$ep4" --arg ep6 "$ep6" --arg cid "$cid" \
+            '{secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid}' > "$WARP_CACHE_FILE"
+    )
     chmod 600 "$WARP_CACHE_FILE"
 
     local host_v4 host_v6 chosen_ep cur_ep
     read -r host_v4 host_v6 <<< "$(xm_detect_host_ip_stack)"
     cur_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
     if [ -n "$cur_ep" ]; then
-        local cur_is_v6=0 cur_port="${cur_ep##*:}"
+        local cur_is_v6=0 cur_is_v4=0 cur_port="${cur_ep##*:}"
         [[ "$cur_ep" == \[* ]] && cur_is_v6=1
+        [[ "$cur_ep" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$ ]] && cur_is_v4=1
         [[ "$cur_port" =~ ^[0-9]+$ ]] || cur_port="2408"
         if [ "$cur_is_v6" -eq 1 ] && [ "$host_v6" -eq 0 ] && [ "$host_v4" -eq 1 ]; then
             chosen_ep="${ep4%:*}:${cur_port}"
-        elif [ "$cur_is_v6" -eq 0 ] && [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+        elif [ "$cur_is_v4" -eq 1 ] && [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
             chosen_ep="${ep6%:*}:${cur_port}"
         else
             chosen_ep="$cur_ep"
@@ -6112,14 +6225,20 @@ warp_wg_register() {
     ')
     jq_prog=$(
         cat << 'JQ'
-    [
-      {"tag":"warp-ipv6-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6","dialerProxy":"warp-out"}}},
-      {"tag":"warp-v6v4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6v4","dialerProxy":"warp-out"}}},
-      {"tag":"warp-ipv4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4","dialerProxy":"warp-out"}}},
-      $wgo
-    ] as $warp_bundle
+    (([.outbounds[]? | select(.protocol == "wireguard") | .tag][0]) // "warp-out") as $wg_tag
+    | [
+        {"tag":"warp-ipv6-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6","dialerProxy":$wg_tag}}},
+        {"tag":"warp-v6v4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6v4","dialerProxy":$wg_tag}}},
+        {"tag":"warp-ipv4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4","dialerProxy":$wg_tag}}}
+      ] as $wrappers
+    | ($wrappers + [$wgo]) as $warp_bundle
     | if ([.outbounds[]? | select(.protocol == "wireguard")] | length) > 0 then
         .outbounds |= map(if .protocol == "wireguard" then (.settings = $wgo.settings) else . end)
+        | ([.outbounds[]?.tag]) as $existing_tags
+        | ([$wrappers[] | select(.tag as $t | ($existing_tags | index($t)) == null)]) as $missing_wrappers
+        | if ($missing_wrappers | length) > 0 then
+            .outbounds = (reduce .outbounds[] as $o ([]; if $o.tag == $wg_tag then . + $missing_wrappers + [$o] else . + [$o] end))
+          else . end
       else
         .outbounds = (
           ((.outbounds // []) | map(select(.tag != "warp-ipv6-out" and .tag != "warp-v6v4-out" and .tag != "warp-ipv4-out" and .tag != "warp-out")))
@@ -6263,14 +6382,28 @@ warp_menu() {
     done
 }
 
+is_using_builtin_warp_wg() {
+    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+        if jq -e '([.outbounds[]? | select(.protocol=="wireguard")] | length > 0) and ([.outbounds[]? | select(.tag=="socks-warp")] | length == 0)' "$CONFIG" >/dev/null 2>&1; then
+            return 0
+        fi
+        if [ "$TUNNEL_MODE" = "1" ] && ! jq -e '.outbounds[]? | select(.tag=="socks-warp")' "$CONFIG" >/dev/null 2>&1; then
+            return 0
+        fi
+    elif [ "$TUNNEL_MODE" = "1" ]; then
+        return 0
+    fi
+    return 1
+}
+
 manage_warp() {
     local sub="${1:-}"
     local cli
     cli=$(command -v warp-cli || true)
     load_tunnel_meta
 
-    if [ -z "$cli" ] || { [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; }; then
-        if [ "$TUNNEL_MODE" = "1" ] || [ -f "$WARP_CACHE_FILE" ] || { [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '.outbounds[]? | select(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1; }; then
+    if is_using_builtin_warp_wg || [ -z "$cli" ]; then
+        if is_using_builtin_warp_wg || [ "$TUNNEL_MODE" = "1" ] || [ -f "$WARP_CACHE_FILE" ]; then
             manage_warp_wg "$@"
             return $?
         fi
@@ -6371,8 +6504,8 @@ manage_warp() {
                     echo -e "${GREEN}✅ WARP 开机自启动已开启！${PLAIN}"
                     ;;
                 off)
-                    systemctl disable --now warp-proxy-autoconnect.service
-                    echo -e "${YELLOW}⏸️ WARP 开机自启动已关闭！${PLAIN}"
+                    systemctl disable warp-proxy-autoconnect.service
+                    echo -e "${YELLOW}⏸️ WARP 开机自动连接已关闭（当前活动连接保持不变；如需立即断开可执行 xm warp stop）！${PLAIN}"
                     ;;
                 *)
                     echo "用法: xm warp autostart on|off"
@@ -6651,8 +6784,8 @@ export_migrate_command() {
 
     if [ "$TUNNEL_MODE" = "1" ]; then
         local local_port path_xt
-        local_port="${CF_LOCAL_PORT:-$(get_inbound_field "xhttp-tunnel-in" "port")}"
-        [ -z "$local_port" ] && local_port="8080"
+        local_port=$(get_inbound_field "xhttp-tunnel-in" "port")
+        [ -z "$local_port" ] && local_port="${CF_LOCAL_PORT:-8080}"
         path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
         [ -z "$path_xt" ] && path_xt="/${uuid}-xc"
 
@@ -6751,8 +6884,8 @@ export_migrate_command() {
 
         if [ "$CF_TUNNEL_ENABLED" = "1" ] && [ -n "$CF_TUNNEL_DOMAIN" ] && [ -n "$TUNNEL_TOKEN" ]; then
             local opt_port opt_path_xt
-            opt_port="${CF_LOCAL_PORT:-$(get_inbound_field "xhttp-tunnel-in" "port")}"
-            [ -z "$opt_port" ] && opt_port="8080"
+            opt_port=$(get_inbound_field "xhttp-tunnel-in" "port")
+            [ -z "$opt_port" ] && opt_port="${CF_LOCAL_PORT:-8080}"
             opt_path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
             [ -z "$opt_path_xt" ] && opt_path_xt="/${uuid}-xt"
             has_opt_cf=1
@@ -6939,8 +7072,9 @@ open_firewall_port_xm() {
     local proto="$1"
     local port="$2"
     local opened=()
+    _LAST_NFT_BLOCKED=0
 
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
         if ufw allow "${port}/${proto}" >/dev/null 2>&1; then
             opened+=("ufw")
         fi
@@ -6953,7 +7087,8 @@ open_firewall_port_xm() {
             if iptables -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)|^-A INPUT .*-j (REJECT|DROP)'; then
                 if ! iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null; then
                     local line_num
-                    line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="0.0.0.0/0" && $5=="0.0.0.0/0" {print $1; exit}')
+                    line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="0.0.0.0/0" && $5=="0.0.0.0" {print $1; exit}')
+                    [ -z "$line_num" ] && line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2 ~ /^(REJECT|DROP)$/ && $4=="0.0.0.0/0" && $5=="0.0.0.0/0" {print $1; exit}')
                     [ -z "$line_num" ] && line_num=$(iptables -L INPUT --line-numbers -n 2>/dev/null | awk '$2=="REJECT" || $2=="DROP" {print $1; exit}')
                     if [ -n "$line_num" ]; then
                         iptables -I INPUT "$line_num" -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
@@ -6989,10 +7124,50 @@ open_firewall_port_xm() {
                 opened+=("ip6tables")
             fi
         fi
+        if [ "${#opened[@]}" -eq 0 ] && command -v nft >/dev/null 2>&1; then
+            local nft_rs nft_targets fam tbl chn nft_ok=0 nft_fail=0
+            nft_rs=$(nft list ruleset 2>/dev/null || true)
+            if [ -n "$nft_rs" ]; then
+                nft_targets=$(printf '%s\n' "$nft_rs" | awk '
+                    /^table[[:space:]]+/ { fam=$2; tbl=$3; gsub(/\{/,"",tbl); in_chn=0 }
+                    /^[[:space:]]*chain[[:space:]]+/ { chn=$2; gsub(/\{/,"",chn); in_chn=1; is_in=0; has_drop=0 }
+                    in_chn && /type[[:space:]]+filter[[:space:]]+hook[[:space:]]+input/ {
+                        is_in=1
+                        if ($0 ~ /policy[[:space:]]+drop/) has_drop=1
+                    }
+                    in_chn && is_in && /(^|[[:space:]])(drop|reject)([[:space:];]|$)/ { has_drop=1 }
+                    in_chn && /^[[:space:]]*\}/ {
+                        if (is_in && has_drop && fam != "" && tbl != "" && chn != "") print fam, tbl, chn
+                        in_chn=0
+                    }
+                ')
+                if [ -n "$nft_targets" ]; then
+                    while read -r fam tbl chn; do
+                        [ -n "$fam" ] && [ -n "$tbl" ] && [ -n "$chn" ] || continue
+                        if nft list chain "$fam" "$tbl" "$chn" 2>/dev/null | grep -qE "${proto}[[:space:]]+dport[[:space:]]+${port}[[:space:]]+accept"; then
+                            nft_ok=1
+                        elif nft insert rule "$fam" "$tbl" "$chn" "$proto" dport "$port" accept >/dev/null 2>&1; then
+                            nft_ok=1
+                        else
+                            nft_fail=1
+                        fi
+                    done <<< "$nft_targets"
+                    if [ "$nft_ok" -eq 1 ] && [ "$nft_fail" -eq 0 ]; then
+                        opened+=("nftables")
+                        if [ -f /etc/nftables.conf ] && is_systemd && systemctl is-enabled --quiet nftables 2>/dev/null; then
+                            echo -e "${YELLOW}💡 提示: 已在当前运行中的 nftables 放行 ${port}/${proto}，建议同步检查 /etc/nftables.conf 持久化规则。${PLAIN}"
+                        fi
+                    elif [ "$nft_fail" -eq 1 ]; then
+                        _LAST_NFT_BLOCKED=1
+                        echo -e "${RED}⚠️ 检测到本机启用了拦截型 nftables 入站规则，但自动插入 ${port}/${proto} 放行规则失败！${PLAIN}"
+                    fi
+                fi
+            fi
+        fi
     fi
     if [ "${#opened[@]}" -gt 0 ]; then
         echo -e "${GREEN}✅ 已在本机防火墙 (${opened[*]}) 放行 ${port}/${proto}！${PLAIN}"
-    else
+    elif [ "${_LAST_NFT_BLOCKED:-0}" -ne 1 ]; then
         echo -e "${CYAN}ℹ️ 本机未启用拦截型防火墙规则（无需额外放行 ${port}/${proto}）。${PLAIN}"
     fi
 }
@@ -7163,24 +7338,35 @@ ssh_write_authorized_key() {
 
 ssh_prompt_install_pubkey() {
     SSH_KEYGEN_CONFIRMED=0
-    local target_user="" target_home=""
+    local target_user="root" target_home="/root"
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ -d "/home/${SUDO_USER}" ]; then
         target_user="$SUDO_USER"
         target_home="/home/${SUDO_USER}"
-    else
-        local cand
-        for cand in ubuntu debian admin opc centos alpine; do
-            if id "$cand" >/dev/null 2>&1 && [ -d "/home/${cand}" ]; then
-                target_user="$cand"
-                target_home="/home/${cand}"
-                break
-            fi
-        done
     fi
-    [ -z "$target_user" ] && { target_user="root"; target_home="/root"; }
 
     echo -e "${YELLOW}⚠️ 未在 /root/.ssh/authorized_keys 或 /home/*/.ssh/authorized_keys 检测到任何有效 SSH 公钥！${PLAIN}"
     echo -e "${RED}若此时直接关闭密码登录，你将彻底无法登录服务器！${PLAIN}"
+    local alt_users=() cand
+    for cand in ubuntu debian admin opc centos alpine; do
+        if [ "$cand" != "$target_user" ] && id "$cand" >/dev/null 2>&1 && [ -d "/home/${cand}" ]; then
+            alt_users+=("$cand")
+        fi
+    done
+    if [ "${#alt_users[@]}" -gt 0 ]; then
+        local pick_user=""
+        read_tty -p "检测到系统同时存在普通账户 (${alt_users[*]})，请输入要写入公钥的登录用户名 [直接回车默认 ${target_user}]: " pick_user || return 1
+        pick_user=$(echo "$pick_user" | tr -d ' \t\r\n')
+        if [ -n "$pick_user" ]; then
+            if [ "$pick_user" = "root" ]; then
+                target_user="root"; target_home="/root"
+            elif id "$pick_user" >/dev/null 2>&1 && [ -d "/home/${pick_user}" ]; then
+                target_user="$pick_user"; target_home="/home/${pick_user}"
+            else
+                echo -e "${RED}❌ 用户 '${pick_user}' 不存在或缺少主目录，已中止操作！${PLAIN}"
+                return 1
+            fi
+        fi
+    fi
     echo ""
     echo -e "${CYAN}请为账户 '${target_user}' 选择公钥配置方式:${PLAIN}"
     echo -e "  ${GREEN}1.${PLAIN} 自动生成一对新 Ed25519 密钥（推荐新 VPS：自动写入公钥，并显示私钥供复制到 Termius）"
@@ -7303,6 +7489,10 @@ apply_ssh_hardening() {
 
     # 1. 在修改并重启 SSH 前先开放防火墙端口
     open_firewall_port_xm tcp "$new_port"
+    if [ "${_LAST_NFT_BLOCKED:-0}" -eq 1 ]; then
+        echo -e "${RED}❌ 为防止新 SSH 端口 (${new_port}/tcp) 被本机 nftables 拦截导致失联，已中止修改！请先在 nftables 手动放行 ${new_port}/tcp 后重试。${PLAIN}"
+        return 1
+    fi
     if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = "Enforcing" ] && command -v semanage >/dev/null 2>&1; then
         semanage port -a -t ssh_port_t -p tcp "$new_port" >/dev/null 2>&1 || semanage port -m -t ssh_port_t -p tcp "$new_port" >/dev/null 2>&1 || true
     fi
@@ -7376,7 +7566,14 @@ EOF
             in_blk { next }
             /^[[:space:]]*#/{ print; next }
             tolower($1) == "match" { in_match=1; print; next }
-            in_match { print; next }
+            in_match {
+                if (tolower($1) ~ /^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods)$/) {
+                    print "# [xm-ssh replaced in Match] " $0
+                    next
+                }
+                print
+                next
+            }
             tolower($1) ~ /^(port|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods|permitrootlogin)$/ {
                 print "# [xm-ssh replaced] " $0
                 next
@@ -7387,11 +7584,22 @@ EOF
         mv -f "$tmp_file" "$f"
     done
 
-    if grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+    local can_use_dropin=0
+    if awk '
+        /^[[:space:]]*#/ { next }
+        tolower($1) == "match" { exit 1 }
+        tolower($1) == "include" && $2 ~ /^\/etc\/ssh\/sshd_config\.d\/\*\.conf$/ { found=1; exit 0 }
+        END { exit (found ? 0 : 1) }
+    ' /etc/ssh/sshd_config 2>/dev/null; then
+        can_use_dropin=1
+    fi
+
+    if [ "$can_use_dropin" -eq 1 ]; then
         mkdir -p /etc/ssh/sshd_config.d
         printf '%s\n' "$rule_block" > /etc/ssh/sshd_config.d/00-xm-ssh.conf
         chmod 644 /etc/ssh/sshd_config.d/00-xm-ssh.conf
     else
+        rm -f /etc/ssh/sshd_config.d/00-xm-ssh.conf 2>/dev/null || true
         tmp_file=$(mktemp)
         {
             printf '%s\n\n' "$rule_block"
@@ -7429,7 +7637,7 @@ EOF
                 echo "[Socket]"
                 echo "ListenStream="
                 echo "ListenStream=0.0.0.0:${new_port}"
-                if [ -f /proc/net/if_inet6 ]; then
+                if xm_has_kernel_ipv6; then
                     echo "BindIPv6Only=ipv6-only"
                     echo "ListenStream=[::]:${new_port}"
                 fi
@@ -7626,8 +7834,8 @@ menu() {
         echo -e " ${GREEN}12.${PLAIN} 检查/重跑系统 BBR 与网络优化 (bbr) ${GREEN}[安装默认开启]${PLAIN}"
         echo -e " ${GREEN}13.${PLAIN} 切换 Xray 日志级别 (loglevel)"
         echo -e " ${GREEN}14.${PLAIN} SSL 证书申请/查看/续期 (cert)"
-        if [ "$TUNNEL_MODE" = "1" ] && ! { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; }; then
-            echo -e " ${GREEN}15.${PLAIN} 查看 WARP 内置 WireGuard 状态 (warp)"
+        if is_using_builtin_warp_wg; then
+            echo -e " ${GREEN}15.${PLAIN} 管理 WARP 内置 WireGuard 出口 (warp)"
         elif command -v warp-cli >/dev/null 2>&1; then
             echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 客户端 (warp)"
         elif [ -f "$WARP_CACHE_FILE" ]; then

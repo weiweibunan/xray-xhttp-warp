@@ -53,6 +53,11 @@ ensure_acme_deps() {
 
 ensure_acme_installed() {
     if [ -x "$ACME_SH" ]; then
+        if ! command -v socat >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v crontab >/dev/null 2>&1; then
+            ensure_acme_deps
+        elif is_systemd; then
+            systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
+        fi
         return 0
     fi
 
@@ -129,6 +134,7 @@ restore_stopped_web_svcs() {
     done
     STOPPED_WEB_SVCS=()
 }
+trap restore_stopped_web_svcs EXIT INT TERM
 
 prepare_port_80() {
     STOPPED_WEB_SVCS=()
@@ -183,10 +189,13 @@ install_issued_cert() {
     done
 
     mkdir -p "$CERT_OUT_DIR"
-    "$ACME_SH" --install-cert -d "$main_domain" --ecc \
+    if ! "$ACME_SH" --install-cert -d "$main_domain" --ecc \
         --fullchain-file "$CERT_FILE" \
         --key-file "$KEY_FILE" \
-        --reloadcmd "/usr/local/bin/xm reload >/dev/null 2>&1 || systemctl restart xray >/dev/null 2>&1 || true"
+        --reloadcmd "/usr/local/bin/xm reload >/dev/null 2>&1 || systemctl restart xray >/dev/null 2>&1 || true"; then
+        log_err "❌ acme.sh 安装证书文件失败！"
+        return 1
+    fi
 
     chmod 644 "$CERT_FILE"
     chmod 600 "$KEY_FILE"
@@ -209,15 +218,27 @@ install_issued_cert() {
 run_acme_issue() {
     local domain="$1"
     shift
+    local -a hook_args=()
+    if [ "${#STOPPED_WEB_SVCS[@]}" -gt 0 ] && is_systemd; then
+        local svcs="${STOPPED_WEB_SVCS[*]}"
+        hook_args=(
+            --pre-hook "systemctl stop ${svcs} >/dev/null 2>&1 || true"
+            --post-hook "systemctl start ${svcs} >/dev/null 2>&1 || true"
+        )
+    fi
     local rc=0
-    "$ACME_SH" --issue "$@" || rc=$?
+    "$ACME_SH" --issue "${hook_args[@]}" "$@" || rc=$?
     if [ "$rc" -eq 0 ]; then
-        install_issued_cert "$domain"
-        return $?
+        if install_issued_cert "$domain"; then
+            return 0
+        fi
+        return 1
     elif [ "$rc" -eq 2 ]; then
         log_info "ℹ️ 检测到 ${domain} 在 acme.sh 中已有未到期有效证书，直接安装并应用！"
-        install_issued_cert "$domain"
-        return $?
+        if install_issued_cert "$domain"; then
+            return 0
+        fi
+        return 1
     fi
     return "$rc"
 }
@@ -255,7 +276,13 @@ issue_standalone_domain() {
             listen_v6=true
         fi
     fi
-    if [ "$v4_match" != "true" ] && [ "$v6_match" != "true" ]; then
+    if [ "$v4_match" = "true" ] && [ -n "$DOM_V6" ] && [ "$v6_match" != "true" ]; then
+        log_warn "⚠️ 注意：域名 IPv4 已指向本机，但检测到 AAAA (IPv6: ${DOM_V6}) 与本机 IPv6 (${VPS_V6:-无}) 不一致！"
+        log_warn "💡 Let's Encrypt 会优先通过 AAAA (IPv6) 验证 80 端口，若该 AAAA 并非本机或开启了 CDN 代理会导致验证失败。"
+        local cont_v6
+        read_tty -p "是否仍要继续尝试签发？(y/n): " cont_v6
+        [[ "$cont_v6" == "y" || "$cont_v6" == "Y" ]] || return 1
+    elif [ "$v4_match" != "true" ] && [ "$v6_match" != "true" ]; then
         log_warn "⚠️ 域名当前解析 IP 与本机公网 IP 不一致（若开启了 Cloudflare 小黄云代理，请先改为仅 DNS/灰云）。"
         local cont
         read_tty -p "是否仍要强制尝试签发？(y/n): " cont
@@ -394,7 +421,7 @@ issue_standalone_ip() {
     [[ "$target_ip" == *:* ]] && extra_flags="--listen-v6"
 
     local issue_rc=0
-    run_acme_issue "$target_ip" -d "$target_ip" --standalone -k ec-384 --server letsencrypt --cert-profile shortlived $extra_flags || issue_rc=$?
+    run_acme_issue "$target_ip" -d "$target_ip" --standalone -k ec-384 --server letsencrypt --cert-profile shortlived --days 3 $extra_flags || issue_rc=$?
     restore_stopped_web_svcs
     if [ "$issue_rc" -ne 0 ]; then
         log_err "❌ IP 证书签发失败，请确认 80 端口公网可达且未触发速率限制。"

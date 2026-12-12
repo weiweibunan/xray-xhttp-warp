@@ -154,7 +154,10 @@ if [ "$OPT_CF_TUNNEL" = "true" ]; then
         else
             break
         fi
-        read_tty -p "请输入空闲本地监听端口 [如 8080/18080]: " LOCAL_PORT
+        if ! read_tty -p "请输入空闲本地监听端口 [如 8080/18080]: " LOCAL_PORT; then
+            log_err "❌ 隧道本地监听端口 (${LOCAL_PORT}) 冲突且当前无法交互输入，请改用其他 --cf-port！"
+            exit 1
+        fi
         LOCAL_PORT=$(echo "$LOCAL_PORT" | tr -d ' \r\n')
     done
     log_info ">>> 下载并校验安装 Cloudflare 官方 cloudflared 客户端..."
@@ -536,19 +539,20 @@ else
 fi
 
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
-    cat > "$TUNNEL_CONF" << EOF
+    (
+        umask 077
+        cat > "$TUNNEL_CONF" << EOF
 CF_TUNNEL_DOMAIN="${CF_DOMAIN}"
 CF_LOCAL_PORT="${LOCAL_PORT}"
 TUNNEL_MODE="0"
 CF_TUNNEL_ENABLED="1"
 WARP_ENABLED="1"
 EOF
-    chmod 600 "$TUNNEL_CONF"
-
-    cat > "$TUNNEL_ENV" << EOF
+        cat > "$TUNNEL_ENV" << EOF
 TUNNEL_TOKEN=${CF_TOKEN}
 EOF
-    chmod 600 "$TUNNEL_ENV"
+    )
+    chmod 600 "$TUNNEL_CONF" "$TUNNEL_ENV"
 
     write_cloudflared_systemd_unit
 else
