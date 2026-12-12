@@ -42,21 +42,38 @@ echo -e "${BLUE}----------------------------------------------------------------
 # 1-3. 交互式输入或重装自动复用 Token、域名、本地监听端口与 UUID
 SAVED_TUNNEL_PATH=""
 SAVED_WG_EP=""
+SAVED_LOGLEVEL=""
 if [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
     SAVED_TUNNEL_PATH=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-tunnel-in") | .streamSettings.xhttpSettings.path // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
     SAVED_WG_EP=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
+    SAVED_LOGLEVEL=$(jq -r '.log.loglevel // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
 fi
-if [ "${REINSTALL_MODE:-0}" = "1" ] && load_saved_tunnel_params 8080; then
-    log_ok "✅ [一键重装] 自动复用现有隧道配置 (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
+[ -n "${MIGRATE_WARP_ENDPOINT:-}" ] && SAVED_WG_EP="$MIGRATE_WARP_ENDPOINT"
+
+if [ "${REINSTALL_MODE:-0}" = "1" ]; then
+    if load_saved_tunnel_params 8080; then
+        log_ok "✅ [一键重装] 自动复用现有隧道配置 (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
+    elif [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; then
+        log_warn "⚠️ [一键重装] 未检测到完整的已保存隧道 Token/域名，请补充输入："
+        prompt_tunnel_params 8080
+    else
+        log_err "❌ [一键重装] 缺少有效的已保存隧道 Token 或绑定域名，且当前无交互终端，已安全中止重装！"
+        exit 1
+    fi
 elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ] && [ -n "${MIGRATE_CF_TOKEN:-}" ] && [ -n "${MIGRATE_CF_DOMAIN:-}" ]; then
     CF_TOKEN="$MIGRATE_CF_TOKEN"
     CF_DOMAIN="$MIGRATE_CF_DOMAIN"
     LOCAL_PORT="${MIGRATE_CF_PORT:-8080}"
     CF_PROTO_CHOICE="${MIGRATE_CF_PROTO:-auto_bench}"
+    CF_IP_VERSION="${OPT_CF_IP_VERSION:-${MIGRATE_CF_IP_VERSION:-auto}}"
+    CF_CDN_ENDPOINTS="${OPT_CF_CDN:-${MIGRATE_CF_CDN:-}}"
+    CF_METRICS_PORT="${CF_METRICS_PORT:-43121}"
     log_ok "✅ [参数迁移] 自动应用隧道配置 (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
 else
     prompt_tunnel_params 8080
 fi
+[ -n "${OPT_CF_IP_VERSION:-}" ] && CF_IP_VERSION="$OPT_CF_IP_VERSION"
+[ -n "${OPT_CF_CDN+set}" ] && CF_CDN_ENDPOINTS="$OPT_CF_CDN"
 resolve_install_uuid "$XRAY_CONFIG"
 UUID="$RESOLVED_UUID"
 
@@ -85,7 +102,6 @@ ensure_dat
 
 log_ok ">>> [TUNNEL 3/6] 下载并安装 Cloudflare 官方 cloudflared 客户端..."
 install_cloudflared
-resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
 
 # ------------------------------------------------------------------------------
 # 辅助函数：通过官方 client 套件或纯官方注册接口获取真实 WARP WireGuard 凭据
@@ -379,15 +395,22 @@ fi
 
 TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
-trap 'rm -rf "$TMP_CFG_DIR"' EXIT
+trap 'rm -rf "${TMP_CFG_DIR:-}"; cleanup_cf_bench_handoff_probe 2>/dev/null || true' EXIT
 
 DNS_SERVERS_JSON=$(build_xray_dns_servers_json)
+XRAY_LOGLEVEL="${MIGRATE_LOGLEVEL:-${SAVED_LOGLEVEL:-error}}"
+case "$XRAY_LOGLEVEL" in error|warning|info|debug|none) ;; *) XRAY_LOGLEVEL="error" ;; esac
+if [ "$XRAY_LOGLEVEL" = "error" ] || [ "$XRAY_LOGLEVEL" = "none" ]; then
+    XRAY_LOG_JSON="\"access\": \"none\",
+    \"loglevel\": \"${XRAY_LOGLEVEL}\""
+else
+    XRAY_LOG_JSON="\"loglevel\": \"${XRAY_LOGLEVEL}\""
+fi
 
 cat > "$TMP_CFG" << JSON
 {
   "log": {
-    "access": "none",
-    "loglevel": "error"
+    ${XRAY_LOG_JSON}
   },
   "dns": {
     "servers": [
@@ -475,29 +498,13 @@ else
     ensure_default_ech_conf
 fi
 hy2_hop_teardown_common 2>/dev/null || true
-
-# 保存隧道元数据与环境变量密钥文件（umask 077 + 600 权限，避免创建瞬间泄漏 Token）
-(
-    umask 077
-    cat > "$TUNNEL_CONF" << EOF
-CF_TUNNEL_DOMAIN="${CF_DOMAIN}"
-CF_LOCAL_PORT="${LOCAL_PORT}"
-TUNNEL_MODE="1"
-CF_TUNNEL_ENABLED="1"
-WARP_ENABLED="${WARP_ENABLED_FLAG}"
-CF_TUNNEL_PROTOCOL="${CF_PROTO:-auto}"
-CF_TUNNEL_PROTO_MODE="${CF_PROTO_MODE:-auto}"
-EOF
-    cat > "$TUNNEL_ENV" << EOF
-TUNNEL_TOKEN=${CF_TOKEN}
-EOF
-)
-chmod 600 "$TUNNEL_CONF" "$TUNNEL_ENV"
 rm -f /etc/xray/.stopped
 
-log_ok ">>> [TUNNEL 6/6] 启动并守护服务 (自动适配环境)..."
+log_ok ">>> [TUNNEL 6/6] 启动本地 Xray 源站、测速优选协议并配置隧道守护服务..."
+CF_METRICS_PORT=$(pick_free_cf_metrics_port_common "${CF_METRICS_PORT:-43121}")
+
 if is_systemd; then
-    log_info "检测到 Systemd，正在配置安全守护服务..."
+    log_info "检测到 Systemd，正在配置并先行启动本地 Xray 源站服务..."
     cat > /etc/systemd/system/xray.service << SERVICE
 [Unit]
 Description=Xray Service
@@ -521,30 +528,207 @@ LimitNOFILE=1000000
 WantedBy=multi-user.target
 SERVICE
 
-    write_cloudflared_systemd_unit "${CF_PROTO:-auto}"
-
     systemctl daemon-reload
-    systemctl enable xray cloudflared
-    systemctl restart xray cloudflared
-else
-    log_warn "检测到非 Systemd 环境（Docker/PRoot 容器），采用后台自守护模式..."
-    for _p in xray cloudflared; do
-        pkill -x "$_p" 2>/dev/null || true
-        for _i in $(seq 1 25); do
-            ps -eo stat=,comm= 2>/dev/null | awk -v t="$_p" '$1 !~ /^Z/ && $2 == t {f=1} END{exit !f}' || break
-            sleep 0.2
-        done
-        pkill -9 -x "$_p" 2>/dev/null || true
-    done
-    sleep 0.2
+    systemctl enable xray
+    systemctl restart xray
 
-    XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup /usr/local/bin/xray run -c /etc/xray/config.json > /var/log/xray.log 2>&1 &
-    ( set -a; . "$TUNNEL_ENV"; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol "${CF_PROTO:-auto}" --loglevel warn run ) > /var/log/cloudflared.log 2>&1 &
+    # Xray 本地源站 127.0.0.1:${LOCAL_PORT} 就绪后再执行 H2/H3 协议优选，并通过 handoff 探针实现零空窗切换
+    resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
+
+    write_tunnel_conf_and_env_common \
+        "$CF_TOKEN" "$CF_DOMAIN" "$LOCAL_PORT" "1" "1" "$WARP_ENABLED_FLAG" \
+        "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+        "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+        "$CF_METRICS_PORT" \
+        "${OPT_CF_CDN:-${CF_CDN_ENDPOINTS:-}}"
+
+    write_cf_tunnel_systemd_unit_common \
+        "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+        "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+        "$CF_METRICS_PORT"
+
+    start_and_verify_cf_tunnel_systemd_common "$CF_METRICS_PORT" 7 || true
+    cleanup_cf_bench_handoff_probe
+else
+    _HAS_OPENRC_BIN=0
+    _OPENRC_ACTIVE=0
+    if [ -x /sbin/openrc-run ] || command -v openrc-run >/dev/null 2>&1; then
+        _HAS_OPENRC_BIN=1
+        if command -v rc-service >/dev/null 2>&1 && [ -d /run/openrc ] && [ -f /run/openrc/softlevel ]; then
+            _OPENRC_ACTIVE=1
+        fi
+    fi
+
+    if [ "$_OPENRC_ACTIVE" -eq 1 ]; then
+        log_info "检测到 OpenRC 系统服务环境，正在配置原生守护服务..."
+    else
+        log_warn "检测到非 Systemd 环境（Docker/PRoot/LXC 容器），采用后台自守护模式..."
+    fi
+
+    mkdir -p /etc/xray /var/log 2>/dev/null || true
+    printf '%s\n' "$$" > /etc/xray/.cf_maint.lock 2>/dev/null || true
+
+    # 先仅重启 Xray 本地监听，保持旧 cloudflared（若有）在线直至测速第 2 轮 Make-Before-Break 接管
+    pkill -x xray 2>/dev/null || true
+    for _i in $(seq 1 25); do
+        ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "xray" {f=1} END{exit !f}' || break
+        sleep 0.2
+    done
+    pkill -9 -x xray 2>/dev/null || true
+    sleep 0.1
+
+    if [ "$_HAS_OPENRC_BIN" -eq 1 ]; then
+        _OPENRC_SHEBANG="/sbin/openrc-run"
+        [ ! -x "$_OPENRC_SHEBANG" ] && _OPENRC_SHEBANG=$(command -v openrc-run)
+        mkdir -p /etc/init.d 2>/dev/null || true
+        cat > /etc/init.d/xray << OPENRC_XRAY
+#!${_OPENRC_SHEBANG}
+description="Xray Service"
+command="/usr/local/bin/xray"
+command_args="run -c /etc/xray/config.json"
+pidfile="/run/xray.pid"
+command_background="yes"
+output_log="/var/log/xray.log"
+error_log="/var/log/xray.log"
+
+depend() {
+    need net
+}
+
+start_pre() {
+    export XRAY_LOCATION_ASSET="${XRAY_ASSET_DIR}"
+    touch "\$output_log" && chmod 600 "\$output_log"
+}
+OPENRC_XRAY
+        chmod 755 /etc/init.d/xray
+        command -v rc-update >/dev/null 2>&1 && rc-update add xray default >/dev/null 2>&1 || true
+    fi
+
+    if [ "$_OPENRC_ACTIVE" -eq 1 ]; then
+        rc-service xray restart >/dev/null 2>&1 || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup /usr/local/bin/xray run -c /etc/xray/config.json </dev/null >/var/log/xray.log 2>&1 &
+    else
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup /usr/local/bin/xray run -c /etc/xray/config.json </dev/null >/var/log/xray.log 2>&1 &
+    fi
+
+    resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
+
+    write_tunnel_conf_and_env_common \
+        "$CF_TOKEN" "$CF_DOMAIN" "$LOCAL_PORT" "1" "1" "$WARP_ENABLED_FLAG" \
+        "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+        "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+        "$CF_METRICS_PORT" \
+        "${OPT_CF_CDN:-${CF_CDN_ENDPOINTS:-}}"
+
+    # 停止除测速交接探针外的任何旧生产 cloudflared 实例
+    _cf_common_stop_existing_except "${_CF_BENCH_HANDOFF_PID:-}"
+
+    if [ -f /var/log/cloudflared.log ] && [ "$(wc -c < /var/log/cloudflared.log 2>/dev/null || echo 0)" -gt 2097152 ]; then
+        tail -n 500 /var/log/cloudflared.log > /var/log/cloudflared.log.tmp 2>/dev/null && mv -f /var/log/cloudflared.log.tmp /var/log/cloudflared.log || : > /var/log/cloudflared.log
+    fi
+    touch /var/log/cloudflared.log && chmod 600 /var/log/cloudflared.log
+
+    if [ "$_HAS_OPENRC_BIN" -eq 1 ]; then
+        cat > /etc/init.d/cloudflared << OPENRC_CF
+#!${_OPENRC_SHEBANG}
+description="Cloudflare Tunnel Agent"
+command="/usr/local/bin/cloudflared"
+pidfile="/run/cloudflared.pid"
+command_background="yes"
+output_log="/var/log/cloudflared.log"
+error_log="/var/log/cloudflared.log"
+
+depend() {
+    need net
+    after xray
+}
+
+start_pre() {
+    if [ ! -r /etc/xray/tunnel.env ]; then
+        eerror "Missing /etc/xray/tunnel.env"
+        return 1
+    fi
+    local _tok _p _m _ipv _mp _cli_p
+    _tok=\$(grep -E '^TUNNEL_TOKEN=' /etc/xray/tunnel.env 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    case "\$_tok" in ""|*[!A-Za-z0-9+/=_-]*) eerror "Invalid TUNNEL_TOKEN"; return 1 ;; esac
+    export TUNNEL_TOKEN="\$_tok"
+    _p=\$(grep -E '^CF_TUNNEL_PROTOCOL=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    _m=\$(grep -E '^CF_TUNNEL_PROTO_MODE=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    _ipv=\$(grep -E '^CF_TUNNEL_IP_VERSION=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    _mp=\$(grep -E '^CF_METRICS_PORT=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+    if [ "\$_m" = "manual" ]; then
+        case "\$_p" in http2|quic|auto) _cli_p="\$_p" ;; *) _cli_p="auto" ;; esac
+    else
+        case "\$_p" in http2) _cli_p="http2" ;; *) _cli_p="auto" ;; esac
+    fi
+    case "\$_ipv" in 4|6|auto) ;; *) _ipv="auto" ;; esac
+    case "\$_mp" in ""|*[!0-9]*) _mp="43121" ;; esac
+    command_args="tunnel --no-autoupdate --grace-period 4s --retries 5 --edge-ip-version \${_ipv} --protocol \${_cli_p} --metrics 127.0.0.1:\${_mp} --loglevel info run"
+    if [ -f "\$output_log" ] && [ "\$(wc -c < "\$output_log" 2>/dev/null || echo 0)" -gt 2097152 ]; then
+        tail -n 500 "\$output_log" > "\${output_log}.tmp" 2>/dev/null && mv -f "\${output_log}.tmp" "\$output_log" || : > "\$output_log"
+    fi
+    touch "\$output_log" && chmod 600 "\$output_log"
+}
+OPENRC_CF
+        chmod 755 /etc/init.d/cloudflared
+        command -v rc-update >/dev/null 2>&1 && rc-update add cloudflared default >/dev/null 2>&1 || true
+    fi
+
+    _EFF_CLI_PROTO=$(cf_effective_cli_protocol "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}")
+    _EFF_EDGE_IPV=$(cf_effective_edge_ip_version "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}")
+
+    if [ "$_OPENRC_ACTIVE" -eq 1 ]; then
+        rc-service cloudflared restart >/dev/null 2>&1 || \
+            env TUNNEL_TOKEN="$CF_TOKEN" nohup /usr/local/bin/cloudflared tunnel \
+                --no-autoupdate --grace-period 4s --retries 5 \
+                --edge-ip-version "$_EFF_EDGE_IPV" --protocol "$_EFF_CLI_PROTO" \
+                --metrics "127.0.0.1:${CF_METRICS_PORT}" --loglevel info run </dev/null >>/var/log/cloudflared.log 2>&1 &
+    else
+        env TUNNEL_TOKEN="$CF_TOKEN" nohup /usr/local/bin/cloudflared tunnel \
+            --no-autoupdate --grace-period 4s --retries 5 \
+            --edge-ip-version "$_EFF_EDGE_IPV" --protocol "$_EFF_CLI_PROTO" \
+            --metrics "127.0.0.1:${CF_METRICS_PORT}" --loglevel info run </dev/null >>/var/log/cloudflared.log 2>&1 &
+    fi
+
+    if ! wait_cf_metrics_ready_common "$CF_METRICS_PORT" 7; then
+        if [ "${CF_PROTO_MODE:-}" = "manual" ] && [ "${CF_PROTO:-}" = "quic" ]; then
+            log_warn "⚠️ H3/QUIC (UDP 7844) 握手超时（当前容器网络可能封锁出站 UDP 7844），自动回退至 H2 (http2 / TCP)..."
+            CF_PROTO="http2"
+            CF_PROTO_MODE="manual"
+            write_tunnel_conf_and_env_common \
+                "$CF_TOKEN" "$CF_DOMAIN" "$LOCAL_PORT" "1" "1" "$WARP_ENABLED_FLAG" \
+                "http2" "manual" \
+                "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+                "$CF_METRICS_PORT" \
+                "${OPT_CF_CDN:-${CF_CDN_ENDPOINTS:-}}"
+            _cf_common_stop_existing_except "${_CF_BENCH_HANDOFF_PID:-}"
+            if [ "$_OPENRC_ACTIVE" -eq 1 ]; then
+                rc-service cloudflared restart >/dev/null 2>&1 || true
+            else
+                env TUNNEL_TOKEN="$CF_TOKEN" nohup /usr/local/bin/cloudflared tunnel \
+                    --no-autoupdate --grace-period 4s --retries 5 \
+                    --edge-ip-version "$_EFF_EDGE_IPV" --protocol "http2" \
+                    --metrics "127.0.0.1:${CF_METRICS_PORT}" --loglevel info run </dev/null >>/var/log/cloudflared.log 2>&1 &
+            fi
+            wait_cf_metrics_ready_common "$CF_METRICS_PORT" 7 && log_ok "✅ 已自动回退至 H2 (http2 / TCP) 并完成边缘隧道注册！" || true
+        else
+            log_warn "⚠️ cloudflared 未能在 7s 内就绪，后台将继续自动重连；最近日志："
+            tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
+        fi
+    fi
+    cleanup_cf_bench_handoff_probe
 
     cleanup_autostart_hooks
 
     cat > /etc/xray/container-watchdog.sh << 'WATCHDOG'
 #!/bin/sh
+if [ -f /etc/xray/.cf_maint.lock ]; then
+    _lk_pid=$(head -n1 /etc/xray/.cf_maint.lock 2>/dev/null | tr -d ' \t\r\n')
+    if [ -n "$_lk_pid" ] && kill -0 "$_lk_pid" 2>/dev/null; then
+        exit 0
+    fi
+    rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
+fi
+
 is_alive() {
     if ps -eo stat=,comm= >/dev/null 2>&1; then
         ps -eo stat=,comm= 2>/dev/null | awk -v t="$1" '$1 !~ /^Z/ && $2 == t {f=1} END{exit !f}'
@@ -554,14 +738,63 @@ is_alive() {
         ps 2>/dev/null | grep -v grep | grep -q "[ /]$1"
     fi
 }
+
 if [ "$(id -u)" -eq 0 ] && [ ! -f /etc/xray/.stopped ] && [ -f /etc/xray/tunnel.conf ] && [ -r /etc/xray/tunnel.env ]; then
     if ! is_alive xray; then
-        XRAY_LOCATION_ASSET=/usr/local/share/xray nohup /usr/local/bin/xray run -c /etc/xray/config.json >/var/log/xray.log 2>&1 &
+        if [ -x /etc/init.d/xray ] && command -v rc-service >/dev/null 2>&1 && [ -d /run/openrc ] && [ -f /run/openrc/softlevel ]; then
+            rc-service xray start >/dev/null 2>&1 || true
+        fi
+        if ! is_alive xray; then
+            XRAY_LOCATION_ASSET=/usr/local/share/xray nohup /usr/local/bin/xray run -c /etc/xray/config.json </dev/null >/var/log/xray.log 2>&1 &
+        fi
     fi
     if ! is_alive cloudflared; then
-        _cf_p=$(grep -E '^CF_TUNNEL_PROTOCOL=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        case "$_cf_p" in http2|quic|auto) ;; *) _cf_p="auto" ;; esac
-        ( set -a; . /etc/xray/tunnel.env; exec nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol "$_cf_p" --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
+        if [ -x /etc/init.d/cloudflared ] && command -v rc-service >/dev/null 2>&1 && [ -d /run/openrc ] && [ -f /run/openrc/softlevel ]; then
+            rc-service cloudflared start >/dev/null 2>&1 || true
+        fi
+        if ! is_alive cloudflared; then
+            _cf_tok=$(grep -E '^TUNNEL_TOKEN=' /etc/xray/tunnel.env 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+            case "$_cf_tok" in ""|*[!A-Za-z0-9+/=_-]*) _cf_tok="" ;; esac
+            if [ -n "$_cf_tok" ]; then
+                _cf_p=$(grep -E '^CF_TUNNEL_PROTOCOL=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                _cf_m=$(grep -E '^CF_TUNNEL_PROTO_MODE=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                _cf_ipv=$(grep -E '^CF_TUNNEL_IP_VERSION=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                _cf_mp=$(grep -E '^CF_METRICS_PORT=' /etc/xray/tunnel.conf 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n")
+                if [ "$_cf_m" = "manual" ]; then
+                    case "$_cf_p" in http2|quic|auto) _cf_cli_p="$_cf_p" ;; *) _cf_cli_p="auto" ;; esac
+                else
+                    case "$_cf_p" in http2) _cf_cli_p="http2" ;; *) _cf_cli_p="auto" ;; esac
+                fi
+                case "$_cf_ipv" in
+                    4|6) ;;
+                    *)
+                        _hv4=0; _hv6=0
+                        if command -v curl >/dev/null 2>&1; then
+                            curl -fsS4 --connect-timeout 2 --max-time 3 https://1.1.1.1/cdn-cgi/trace >/dev/null 2>&1 && _hv4=1
+                            if [ -f /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" != "1" ]; then
+                                curl -fsS6 --connect-timeout 2 --max-time 3 "https://[2606:4700:4700::1111]/cdn-cgi/trace" >/dev/null 2>&1 && _hv6=1
+                            fi
+                        fi
+                        if [ "$_hv4" -eq 1 ] && [ "$_hv6" -eq 0 ]; then
+                            _cf_ipv="4"
+                        elif [ "$_hv4" -eq 0 ] && [ "$_hv6" -eq 1 ]; then
+                            _cf_ipv="6"
+                        else
+                            _cf_ipv="auto"
+                        fi
+                        ;;
+                esac
+                case "$_cf_mp" in ""|*[!0-9]*) _cf_mp="43121" ;; esac
+                if [ -f /var/log/cloudflared.log ] && [ "$(wc -c < /var/log/cloudflared.log 2>/dev/null || echo 0)" -gt 2097152 ]; then
+                    tail -n 500 /var/log/cloudflared.log > /var/log/cloudflared.log.tmp 2>/dev/null && mv -f /var/log/cloudflared.log.tmp /var/log/cloudflared.log || : > /var/log/cloudflared.log
+                fi
+                touch /var/log/cloudflared.log && chmod 600 /var/log/cloudflared.log
+                env TUNNEL_TOKEN="$_cf_tok" nohup /usr/local/bin/cloudflared tunnel \
+                    --no-autoupdate --grace-period 4s --retries 5 \
+                    --edge-ip-version "$_cf_ipv" --protocol "$_cf_cli_p" \
+                    --metrics "127.0.0.1:${_cf_mp}" --loglevel info run </dev/null >>/var/log/cloudflared.log 2>&1 &
+            fi
+        fi
     fi
 fi
 WATCHDOG

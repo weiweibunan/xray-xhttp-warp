@@ -183,6 +183,21 @@ detect_arch() {
             XRAY_PKG_FILE="Xray-linux-arm64-v8a.zip"
             CF_ARCH_NAME="arm64"
             ;;
+        armv8l|armv7l|armv7)
+            ARCH_NAME="arm"
+            XRAY_PKG_FILE="Xray-linux-arm32-v7a.zip"
+            CF_ARCH_NAME="arm"
+            ;;
+        armv6l)
+            ARCH_NAME="arm"
+            XRAY_PKG_FILE="Xray-linux-arm32-v6.zip"
+            CF_ARCH_NAME="arm"
+            ;;
+        i386|i686)
+            ARCH_NAME="386"
+            XRAY_PKG_FILE="Xray-linux-32.zip"
+            CF_ARCH_NAME="386"
+            ;;
         *)
             log_err "❌ 不支持的 CPU 架构: $arch"
             return 1
@@ -342,23 +357,56 @@ install_cloudflared() {
     detect_arch || return 1
     local cf_bin="/usr/local/bin/cloudflared"
     local asset_name="cloudflared-linux-${CF_ARCH_NAME}"
-    local cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/${asset_name}"
-    local tmp_cf expected="" actual="" sz=0
-    tmp_cf=$(mktemp)
+    local api_json="" latest_tag="" cf_url="" exp_html=""
+    local tmp_cf="" expected="" actual="" sz=0
+
+    api_json=$(curl -fsSL --connect-timeout 8 --max-time 12 "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" 2>/dev/null || true)
+    if [ -n "$api_json" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            latest_tag=$(printf '%s' "$api_json" | jq -r '.tag_name // empty' 2>/dev/null | tr -d ' \r\n' | head -n1 || true)
+            expected=$(printf '%s' "$api_json" | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .digest // empty' 2>/dev/null \
+                | sed 's/^sha256://' | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n' | head -n1 || true)
+        else
+            latest_tag=$(printf '%s' "$api_json" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | cut -d'"' -f4 | tr -d ' \r\n' || true)
+        fi
+    fi
+    if [ -z "$latest_tag" ]; then
+        latest_tag=$(curl -fsSI -o /dev/null -w '%{url_effective}' -L --connect-timeout 10 "https://github.com/cloudflare/cloudflared/releases/latest" 2>/dev/null \
+            | sed -nE 's#.*/tag/([^/?#[:space:]]+).*#\1#p' | tr -d ' \r\n' | head -n1 || true)
+    fi
+
+    if [ -n "$latest_tag" ]; then
+        cf_url="https://github.com/cloudflare/cloudflared/releases/download/${latest_tag}/${asset_name}"
+    else
+        cf_url="https://github.com/cloudflare/cloudflared/releases/latest/download/${asset_name}"
+    fi
+
+    mkdir -p "$(dirname "$cf_bin")"
+    tmp_cf=$(umask 077 && mktemp "${cf_bin}.tmp.XXXXXX")
     if ! fetch_to_file "$tmp_cf" "$cf_url"; then
         rm -f "$tmp_cf"
         log_err "❌ 下载 cloudflared 失败！"
         return 1
     fi
 
-    if command -v jq >/dev/null 2>&1; then
-        expected=$(curl -fsSL --connect-timeout 8 --max-time 12 "https://api.github.com/repos/cloudflare/cloudflared/releases/latest" 2>/dev/null \
-            | jq -r --arg n "$asset_name" '.assets[]? | select(.name == $n) | .digest // empty' 2>/dev/null \
-            | sed 's/^sha256://' | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n' | head -n1 || true)
+    if [ -z "$expected" ] && [ -n "$latest_tag" ]; then
+        exp_html=$(curl -fsSL --connect-timeout 8 --max-time 12 "https://github.com/cloudflare/cloudflared/releases/expanded_assets/${latest_tag}" 2>/dev/null || true)
+        if [ -n "$exp_html" ]; then
+            expected=$(printf '%s\n' "$exp_html" | tr '\r\n' ' ' | grep -oE "${asset_name}[^<]{0,600}sha256:[0-9a-fA-F]{64}|sha256:[0-9a-fA-F]{64}[^<]{0,600}${asset_name}" \
+                | grep -oE 'sha256:[0-9a-fA-F]{64}' | head -n1 | sed 's/^sha256://' | tr '[:upper:]' '[:lower:]' || true)
+        fi
     fi
+    [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || expected=""
+
+    actual=$(compute_sha256 "$tmp_cf")
+    if [ -z "$actual" ]; then
+        rm -f "$tmp_cf"
+        log_err "❌ 当前环境缺少 SHA256 校验工具 (sha256sum/shasum/openssl)，已拒绝安装未校验的 cloudflared！"
+        return 1
+    fi
+
     if [ -n "$expected" ]; then
-        actual=$(compute_sha256 "$tmp_cf")
-        if [ -n "$actual" ] && [ "$expected" != "$actual" ]; then
+        if [ "$expected" != "$actual" ]; then
             rm -f "$tmp_cf"
             log_err "❌ cloudflared SHA256 校验失败 (期望: $expected, 实际: $actual)！"
             return 1
@@ -370,6 +418,7 @@ install_cloudflared() {
             log_err "❌ cloudflared 文件大小异常 (${sz} bytes)！"
             return 1
         fi
+        log_warn "⚠️ 未能从 GitHub 获取 cloudflared 官方 SHA256 摘要（可能受 API 限流影响），已完成文件大小 (${sz} bytes) 与本地哈希 (${actual}) 核验。"
     fi
 
     chmod 755 "$tmp_cf"
@@ -378,12 +427,153 @@ install_cloudflared() {
         log_err "❌ cloudflared 二进制可执行性校验失败！"
         return 1
     fi
-    install -m 755 "$tmp_cf" "$cf_bin"
-    rm -f "$tmp_cf"
+    mv -f "$tmp_cf" "$cf_bin"
+}
+
+is_valid_cf_tunnel_domain() {
+    local dom="${1:-}"
+    [ -n "$dom" ] && [ "${#dom}" -le 253 ] || return 1
+    [[ "$dom" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9]{2,})$ ]]
+}
+
+normalize_cf_ip_version_arg() {
+    local raw
+    raw=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    case "$raw" in
+        ""|auto|default) echo "auto" ;;
+        4|v4|ipv4)       echo "4" ;;
+        6|v6|ipv6)       echo "6" ;;
+        *)               return 1 ;;
+    esac
+}
+
+normalize_cf_cdn_endpoints() {
+    local raw="${1:-}"
+    raw=$(printf '%s' "$raw" | tr -d '\r\n"'\''')
+    local trimmed
+    trimmed=$(printf '%s' "$raw" | tr -d ' \t')
+    case "$(printf '%s' "$trimmed" | tr '[:upper:]' '[:lower:]')" in
+        ""|default|reset|none|off)
+            printf '%s' ""
+            return 0
+            ;;
+    esac
+
+    local normalized="" item host="" port=""
+    local IFS=','
+    raw=$(printf '%s' "$raw" | tr '; ' ',,')
+    for item in $raw; do
+        item=$(printf '%s' "$item" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s#^https?://##; s#/.*$##')
+        [ -z "$item" ] && continue
+        [[ "$item" =~ ^[][A-Za-z0-9.:-]+$ ]] || return 1
+        host=""
+        port=""
+        if [[ "$item" =~ ^\[([0-9a-fA-F:]+)\](:([0-9]+))?$ ]]; then
+            host="[${BASH_REMATCH[1]}]"
+            port="${BASH_REMATCH[3]:-}"
+        elif [[ "$item" == *:*:* ]]; then
+            [[ "$item" =~ ^[0-9a-fA-F:]+$ ]] || return 1
+            host="[${item}]"
+        elif [[ "$item" =~ ^([^:]+):([0-9]+)$ ]]; then
+            host="${BASH_REMATCH[1]}"
+            port="${BASH_REMATCH[2]}"
+        else
+            host="$item"
+        fi
+
+        if [[ "$host" != \[*\] ]]; then
+            if [[ ! "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && ! is_valid_cf_tunnel_domain "$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"; then
+                return 1
+            fi
+            host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+        else
+            host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+        fi
+
+        if [ -n "$port" ]; then
+            if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+                return 1
+            fi
+            item="${host}:${port}"
+        else
+            item="${host}"
+        fi
+        normalized="${normalized:+${normalized},}${item}"
+    done
+    [ -n "$normalized" ] || return 1
+    printf '%s' "$normalized"
+}
+
+detect_cf_edge_ip_version() {
+    local v4=1 v6=0
+    if declare -F detect_host_ip_stack >/dev/null 2>&1; then
+        read -r v4 v6 <<< "$(detect_host_ip_stack)"
+    elif declare -F xm_detect_host_ip_stack >/dev/null 2>&1; then
+        read -r v4 v6 <<< "$(xm_detect_host_ip_stack)"
+    fi
+    if [ "$v4" -eq 1 ] && [ "$v6" -eq 0 ]; then
+        echo "4"
+    elif [ "$v4" -eq 0 ] && [ "$v6" -eq 1 ]; then
+        echo "6"
+    else
+        echo "auto"
+    fi
+}
+
+cf_effective_edge_ip_version() {
+    local pref="${1:-${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-${CF_TUNNEL_IP_VERSION:-auto}}}}"
+    case "$pref" in
+        4|v4|ipv4) echo "4" ;;
+        6|v6|ipv6) echo "6" ;;
+        *) detect_cf_edge_ip_version ;;
+    esac
+}
+
+cf_effective_cli_protocol() {
+    local p="${1:-${CF_PROTO:-${CF_TUNNEL_PROTOCOL:-auto}}}"
+    local m="${2:-${CF_PROTO_MODE:-${CF_TUNNEL_PROTO_MODE:-auto}}}"
+    if [ "$m" = "manual" ]; then
+        case "$p" in
+            http2|quic|auto) echo "$p" ;;
+            *) echo "auto" ;;
+        esac
+    else
+        case "$p" in
+            http2) echo "http2" ;;
+            *) echo "auto" ;;
+        esac
+    fi
+}
+
+is_cloudflared_running() {
+    if is_systemd; then
+        systemctl is-active --quiet cloudflared 2>/dev/null
+        return $?
+    fi
+    if ps -eo stat=,comm= >/dev/null 2>&1; then
+        ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "cloudflared" {found=1} END{exit !found}'
+        return $?
+    fi
+    pgrep -x cloudflared >/dev/null 2>&1
+}
+
+is_xm_managed_cloudflared_unit() {
+    [ -f /etc/systemd/system/cloudflared.service ] && grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null
+}
+
+read_saved_cf_tunnel_token() {
+    local tok=""
+    if [ -f "$TUNNEL_ENV" ]; then
+        tok=$(grep -E '^TUNNEL_TOKEN=' "$TUNNEL_ENV" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+    if [ -z "$tok" ] && [ -f "$TUNNEL_CONF" ]; then
+        tok=$(grep -E '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+    printf '%s' "$tok"
 }
 
 normalize_and_validate_cf_tunnel_token() {
-    local raw="${1:-}" tok="" pad_mod decoded=""
+    local raw="${1:-}" tok="" pad_mod decoded="" sec_b64=""
     raw=$(printf '%s' "$raw" | tr -d '\r\n')
     # 支持用户直接粘贴整条 "sudo cloudflared service install eyJh..." 命令，自动提取 eyJ 开头 Token
     if [[ "$raw" =~ (eyJ[A-Za-z0-9+/=_-]{20,}) ]]; then
@@ -406,12 +596,81 @@ normalize_and_validate_cf_tunnel_token() {
     decoded=$(printf '%s' "$tok" | base64 -d 2>/dev/null || { command -v openssl >/dev/null 2>&1 && printf '%s' "$tok" | openssl base64 -d -A 2>/dev/null; } || true)
     [ -n "$decoded" ] || return 1
     if command -v jq >/dev/null 2>&1; then
-        printf '%s' "$decoded" | jq -e 'type=="object" and ((.a // "") != "") and ((.t // "") != "") and ((.s // "") != "")' >/dev/null 2>&1 || return 1
+        printf '%s' "$decoded" | jq -e '
+            type == "object"
+            and ((.a | type) == "string") and ((.a | length) > 0)
+            and ((.t | type) == "string") and (.t | test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"))
+            and ((.s | type) == "string") and ((.s | length) >= 16)
+        ' >/dev/null 2>&1 || return 1
+        sec_b64=$(printf '%s' "$decoded" | jq -r '.s' 2>/dev/null || true)
     else
-        printf '%s' "$decoded" | grep -q '"a"' && printf '%s' "$decoded" | grep -q '"t"' && printf '%s' "$decoded" | grep -q '"s"' || return 1
+        printf '%s' "$decoded" | grep -qE '"a"[[:space:]]*:[[:space:]]*"[^"]+"' || return 1
+        printf '%s' "$decoded" | grep -qE '"t"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"' || return 1
+        sec_b64=$(printf '%s' "$decoded" | grep -oE '"s"[[:space:]]*:[[:space:]]*"[A-Za-z0-9+/=_-]{16,}"' | head -n1 | cut -d'"' -f4 || true)
+        [ -n "$sec_b64" ] || return 1
     fi
+    decode_base64_str "$sec_b64" >/dev/null 2>&1 || return 1
     printf '%s' "$tok"
     return 0
+}
+
+decode_cf_tunnel_id() {
+    local tok="" decoded="" tid=""
+    tok=$(normalize_and_validate_cf_tunnel_token "${1:-}") || return 1
+    decoded=$(printf '%s' "$tok" | base64 -d 2>/dev/null || { command -v openssl >/dev/null 2>&1 && printf '%s' "$tok" | openssl base64 -d -A 2>/dev/null; } || true)
+    [ -n "$decoded" ] || return 1
+    if command -v jq >/dev/null 2>&1; then
+        tid=$(printf '%s' "$decoded" | jq -r '.t // empty' 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d ' \r\n')
+    else
+        tid=$(printf '%s' "$decoded" | grep -oE '"t"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]{36}"' | head -n1 | cut -d'"' -f4 | tr '[:upper:]' '[:lower:]')
+    fi
+    [[ "$tid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 1
+    printf '%s' "$tid"
+}
+
+write_tunnel_conf_and_env_common() {
+    local token="$1"
+    local domain="$2"
+    local port="$3"
+    local tmode="${4:-0}"
+    local enabled="${5:-1}"
+    local warp="${6:-1}"
+    local proto="${7:-auto}"
+    local proto_mode="${8:-auto}"
+    local ip_ver="${9:-auto}"
+    local mport="${10:-43121}"
+    local cdn_eps="${11:-}"
+
+    case "$proto" in http2|quic|auto) ;; *) proto="auto" ;; esac
+    case "$proto_mode" in manual|auto) ;; *) proto_mode="auto" ;; esac
+    case "$ip_ver" in 4|6|auto) ;; *) ip_ver="auto" ;; esac
+    [[ "$mport" =~ ^[0-9]+$ ]] && [ "$mport" -ge 1024 ] && [ "$mport" -le 65535 ] || mport="43121"
+
+    mkdir -p "$(dirname "$TUNNEL_CONF")" "$(dirname "$TUNNEL_ENV")"
+    local tmp_conf tmp_env
+    tmp_conf=$(mktemp "${TUNNEL_CONF}.XXXXXX")
+    cat > "$tmp_conf" << EOF
+TUNNEL_MODE="${tmode}"
+CF_TUNNEL_ENABLED="${enabled}"
+WARP_ENABLED="${warp}"
+CF_TUNNEL_DOMAIN="${domain}"
+CF_LOCAL_PORT="${port}"
+CF_TUNNEL_PROTOCOL="${proto}"
+CF_TUNNEL_PROTO_MODE="${proto_mode}"
+CF_TUNNEL_IP_VERSION="${ip_ver}"
+CF_METRICS_PORT="${mport}"
+CF_CDN_ENDPOINTS="${cdn_eps}"
+EOF
+    chmod 644 "$tmp_conf"
+    mv -f "$tmp_conf" "$TUNNEL_CONF"
+
+    (
+        umask 077
+        tmp_env=$(mktemp "${TUNNEL_ENV}.XXXXXX")
+        printf 'TUNNEL_TOKEN=%s\n' "$token" > "$tmp_env"
+        chmod 600 "$tmp_env"
+        mv -f "$tmp_env" "$TUNNEL_ENV"
+    )
 }
 
 load_saved_tunnel_params() {
@@ -422,21 +681,35 @@ load_saved_tunnel_params() {
     CF_PROTO=""
     CF_PROTO_MODE=""
     CF_PROTO_CHOICE="auto_bench"
+    CF_IP_VERSION="auto"
+    CF_METRICS_PORT="43121"
+    CF_CDN_ENDPOINTS=""
 
-    if [ -f "$TUNNEL_ENV" ]; then
-        CF_TOKEN=$(grep -E '^TUNNEL_TOKEN=' "$TUNNEL_ENV" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
-    fi
-    if [ -z "$CF_TOKEN" ] && [ -f "$TUNNEL_CONF" ]; then
-        CF_TOKEN=$(grep -E '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
-    fi
+    CF_TOKEN=$(read_saved_cf_tunnel_token)
     if [ -f "$TUNNEL_CONF" ]; then
-        CF_DOMAIN=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" | tr '[:upper:]' '[:lower:]' || true)
-        LOCAL_PORT=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
-        CF_PROTO=$(grep -E '^CF_TUNNEL_PROTOCOL=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" | tr '[:upper:]' '[:lower:]' || true)
-        CF_PROTO_MODE=$(grep -E '^CF_TUNNEL_PROTO_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_DOMAIN=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        LOCAL_PORT=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        CF_PROTO=$(grep -E '^CF_TUNNEL_PROTOCOL=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_PROTO_MODE=$(grep -E '^CF_TUNNEL_PROTO_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_IP_VERSION=$(grep -E '^CF_TUNNEL_IP_VERSION=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_METRICS_PORT=$(grep -E '^CF_METRICS_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        CF_CDN_ENDPOINTS=$(grep -E '^CF_CDN_ENDPOINTS=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"'\r\n" || true)
     fi
-    if [ -z "$CF_PROTO" ] && [ -f /etc/systemd/system/cloudflared.service ]; then
-        CF_PROTO=$(sed -nE 's/.*--protocol[=[:space:]]+(http2|quic|auto).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1 || true)
+    if [ -f /etc/systemd/system/cloudflared.service ]; then
+        if [ -z "$CF_PROTO" ]; then
+            CF_PROTO=$(sed -nE 's/.*--protocol[=[:space:]]+(http2|quic|auto).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1 || true)
+        fi
+        if [ -z "$CF_IP_VERSION" ]; then
+            CF_IP_VERSION=$(sed -nE 's/.*--edge-ip-version[=[:space:]]+(4|6|auto).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1 || true)
+        fi
+        if [ -z "$CF_METRICS_PORT" ]; then
+            CF_METRICS_PORT=$(sed -nE 's/.*--metrics[=[:space:]]+127\.0\.0\.1:([0-9]+).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1 || true)
+        fi
+    fi
+    case "$CF_IP_VERSION" in 4|6|auto) ;; *) CF_IP_VERSION="auto" ;; esac
+    [[ "$CF_METRICS_PORT" =~ ^[0-9]+$ ]] && [ "$CF_METRICS_PORT" -ge 1024 ] && [ "$CF_METRICS_PORT" -le 65535 ] || CF_METRICS_PORT="43121"
+    if [ -n "$CF_CDN_ENDPOINTS" ]; then
+        CF_CDN_ENDPOINTS=$(normalize_cf_cdn_endpoints "$CF_CDN_ENDPOINTS" 2>/dev/null || printf '%s' "")
     fi
     case "$CF_PROTO" in
         http2|quic)
@@ -469,7 +742,7 @@ load_saved_tunnel_params() {
     else
         return 1
     fi
-    [[ "$CF_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || return 1
+    is_valid_cf_tunnel_domain "$CF_DOMAIN" || return 1
     [[ "$LOCAL_PORT" =~ ^[0-9]+$ ]] && [ "$LOCAL_PORT" -ge 1 ] && [ "$LOCAL_PORT" -le 65535 ] || return 1
     return 0
 }
@@ -488,27 +761,37 @@ normalize_cf_tunnel_proto_arg() {
 
 prompt_tunnel_params() {
     local default_port="${1:-8080}"
-    local def_token="" def_domain="" def_port=""
-    if [ -f "$TUNNEL_ENV" ]; then
-        def_token=$(grep -E '^TUNNEL_TOKEN=' "$TUNNEL_ENV" 2>/dev/null | cut -d'=' -f2- | tr -d "\"' \r" || true)
-    elif [ -f "$TUNNEL_CONF" ]; then
-        def_token=$(grep -E '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d "\"' \r" || true)
-    fi
+    local def_token="" def_domain="" def_port="" def_proto="" def_mode="" def_tid=""
+    def_token=$(read_saved_cf_tunnel_token)
     if [ -f "$TUNNEL_CONF" ]; then
-        def_domain=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d "\"' \r" || true)
-        def_port=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | cut -d'=' -f2- | tr -d "\"' \r" || true)
+        def_domain=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        def_port=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        def_proto=$(grep -E '^CF_TUNNEL_PROTOCOL=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        def_mode=$(grep -E '^CF_TUNNEL_PROTO_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_IP_VERSION=$(grep -E '^CF_TUNNEL_IP_VERSION=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_METRICS_PORT=$(grep -E '^CF_METRICS_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        CF_CDN_ENDPOINTS=$(grep -E '^CF_CDN_ENDPOINTS=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"'\r\n" || true)
     fi
+    case "${CF_IP_VERSION:-}" in 4|6|auto) ;; *) CF_IP_VERSION="auto" ;; esac
+    [[ "${CF_METRICS_PORT:-}" =~ ^[0-9]+$ ]] && [ "$CF_METRICS_PORT" -ge 1024 ] && [ "$CF_METRICS_PORT" -le 65535 ] || CF_METRICS_PORT="43121"
     [ -n "$def_port" ] && default_port="$def_port"
+    if [ -n "$def_token" ]; then
+        def_tid=$(decode_cf_tunnel_id "$def_token" 2>/dev/null || true)
+    fi
 
     local input_token input_domain input_port
     while true; do
         if [ -n "$def_token" ]; then
-            read_tty -p "请输入 Cloudflare Tunnel Token [回车保持现有]: " input_token || return 1
+            if [ -n "$def_tid" ]; then
+                read_tty -r -p "请输入 Cloudflare Tunnel Token [回车保持现有 TunnelID=${def_tid}]: " input_token || return 1
+            else
+                read_tty -r -p "请输入 Cloudflare Tunnel Token [回车保持现有]: " input_token || return 1
+            fi
             [ -z "$input_token" ] && input_token="$def_token"
         else
-            read_tty -p "请输入 Cloudflare Tunnel Token (隧道密钥): " input_token || return 1
+            read_tty -r -p "请输入 Cloudflare Tunnel Token (隧道密钥): " input_token || return 1
         fi
-        CF_TOKEN=$(echo "$input_token" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+        CF_TOKEN=$(printf '%s' "$input_token" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
         local norm_tok=""
         if [ -z "$CF_TOKEN" ]; then
             log_err "❌ Token 不能为空，请从 Cloudflare Zero Trust 控制台复制！"
@@ -522,27 +805,28 @@ prompt_tunnel_params() {
 
     while true; do
         if [ -n "$def_domain" ]; then
-            read_tty -p "请输入 Cloudflare 绑定的隧道域名 (如 node.example.com) [回车保持现有]: " input_domain || return 1
+            read_tty -r -p "请输入 Cloudflare 绑定的隧道域名 (如 node.example.com) [回车保持现有: ${def_domain}]: " input_domain || return 1
             [ -z "$input_domain" ] && input_domain="$def_domain"
         else
-            read_tty -p "请输入 Cloudflare 绑定的隧道域名 (如 node.example.com): " input_domain || return 1
+            read_tty -r -p "请输入 Cloudflare 绑定的隧道域名 (如 node.example.com): " input_domain || return 1
         fi
-        CF_DOMAIN=$(echo "$input_domain" | sed -E 's#^https?://##; s#/.*$##; s/:[0-9]+$//' | tr -d ' \r\n"'\''' | tr '[:upper:]' '[:lower:]')
+        CF_DOMAIN=$(printf '%s' "$input_domain" | sed -E 's#^https?://##; s#/.*$##; s/:[0-9]+$//' | tr -d ' \t\r\n"'\''' | tr '[:upper:]' '[:lower:]')
         if [ -z "$CF_DOMAIN" ]; then
             log_err "❌ 域名不能为空！"
-        elif [[ ! "$CF_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-            log_err "❌ 域名格式无效 (${CF_DOMAIN})，请仅输入合法域名！"
+        elif ! is_valid_cf_tunnel_domain "$CF_DOMAIN"; then
+            log_err "❌ 域名格式无效 (${CF_DOMAIN})，请输入合法域名（禁止填写纯 IPv4/IPv6 地址）！"
         else
             break
         fi
     done
 
     while true; do
-        read_tty -p "请输入本地 Xray 隧道监听端口 [默认 ${default_port}]: " input_port || return 1
+        read_tty -r -p "请输入本地 Xray 隧道监听端口 [默认 ${default_port}]: " input_port || return 1
         if [ -z "$input_port" ]; then
             LOCAL_PORT="$default_port"
             break
         fi
+        input_port=$(printf '%s' "$input_port" | tr -d ' \t\r\n')
         if [[ "$input_port" =~ ^[0-9]+$ ]] && [ "$input_port" -ge 1 ] && [ "$input_port" -le 65535 ]; then
             LOCAL_PORT="$input_port"
             break
@@ -554,16 +838,36 @@ prompt_tunnel_params() {
     echo -e "  ${GREEN}1.${PLAIN} 自动实测对比 H2 (http2) 与 H3 (quic)，哪个更快选哪个 ${GREEN}[默认推荐]${PLAIN}"
     echo -e "  ${GREEN}2.${PLAIN} 手动指定 ${CYAN}http2${PLAIN} (H2 / TCP 7844，复用系统内核 TCP BBR，低 CPU 抗 UDP 限速)"
     echo -e "  ${GREEN}3.${PLAIN} 手动指定 ${CYAN}quic${PLAIN}  (H3 / UDP 7844，无 TCP 队头阻塞)"
-    local input_proto=""
+    echo -e "  ${GREEN}4.${PLAIN} 使用 cloudflared 原生默认 (${CYAN}auto${PLAIN}，QUIC 优先并支持运行期自动回退 H2)"
+    local input_proto="" has_saved_proto=0
+    case "$def_proto" in
+        http2|quic) has_saved_proto=1 ;;
+        auto) [ "$def_mode" = "manual" ] && has_saved_proto=1 ;;
+    esac
     while true; do
-        read_tty -p "请输入选项 [1-3，回车默认 1]: " input_proto || return 1
-        [ -z "$input_proto" ] && input_proto="1"
+        if [ "$has_saved_proto" -eq 1 ]; then
+            read_tty -r -p "请输入选项 [1-4，直接回车保持当前 ${def_proto} (${def_mode:-auto})]: " input_proto || return 1
+            if [ -z "$input_proto" ]; then
+                CF_PROTO="$def_proto"
+                CF_PROTO_MODE="${def_mode:-auto}"
+                CF_PROTO_CHOICE="keep"
+                break
+            fi
+        else
+            read_tty -r -p "请输入选项 [1-4，回车默认 1]: " input_proto || return 1
+            [ -z "$input_proto" ] && input_proto="1"
+        fi
         if CF_PROTO_CHOICE=$(normalize_cf_tunnel_proto_arg "$input_proto"); then
             break
         fi
-        log_err "❌ 输入无效，请输入 1、2 或 3！"
+        log_err "❌ 输入无效，请输入 1、2、3 或 4！"
     done
 }
+
+_CF_COMMON_PROBE_PIDS=()
+_CF_COMMON_PROBE_LOGS=()
+_CF_BENCH_HANDOFF_PID=""
+_CF_BENCH_HANDOFF_LOG=""
 
 _cf_common_now_ms() {
     local t
@@ -575,19 +879,68 @@ _cf_common_now_ms() {
     fi
 }
 
+_cf_common_list_listening_tcp_ports() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | awk '{print $4}'
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -tln 2>/dev/null | awk '{print $4}'
+    elif [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
+        LC_ALL=C awk '
+            function hex2dec(h,   i, v, c) {
+                h = toupper(h); v = 0
+                for (i = 1; i <= length(h); i++) {
+                    c = index("0123456789ABCDEF", substr(h, i, 1))
+                    if (c == 0) return -1
+                    v = v * 16 + (c - 1)
+                }
+                return v
+            }
+            FNR > 1 && toupper($4) == "0A" {
+                n = split($2, a, ":")
+                p = hex2dec(a[n])
+                if (p > 0) printf "127.0.0.1:%d\n", p
+            }
+        ' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true
+    fi
+}
+
 _cf_common_pick_metrics_port() {
-    local p
-    for p in $(seq 43120 43240); do
+    local exclude=" ${1:-} ${CF_METRICS_PORT:-43121} "
+    local snap p
+    snap=$(_cf_common_list_listening_tcp_ports)
+    for p in $(seq 43122 43240); do
+        case "$exclude" in *" ${p} "*|*",${p},"*|*" ${p},"*|*",${p} "*) continue ;; esac
+        if [ -n "$snap" ] && printf '%s\n' "$snap" | grep -qE "[:.]${p}$"; then
+            continue
+        fi
+        echo "$p"
+        return 0
+    done
+    echo "43239"
+}
+
+pick_free_cf_metrics_port_common() {
+    local preferred="${1:-43121}" p line=""
+    [[ "$preferred" =~ ^[0-9]+$ ]] && [ "$preferred" -ge 1024 ] && [ "$preferred" -le 65535 ] || preferred="43121"
+    for p in "$preferred" $(seq 43121 43199); do
         if command -v ss >/dev/null 2>&1; then
-            ss -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" || { echo "$p"; return 0; }
+            line=$(ss -tlnp 2>/dev/null | grep -E ":${p}[[:space:]]" || true)
+            if [ -z "$line" ] || printf '%s\n' "$line" | grep -qE '"cloudflared"|[0-9]+/cloudflared'; then
+                echo "$p"
+                return 0
+            fi
         elif command -v netstat >/dev/null 2>&1; then
-            netstat -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" || { echo "$p"; return 0; }
-        else
+            line=$(netstat -tlnp 2>/dev/null | grep -E ":${p}[[:space:]]" || true)
+            if [ -z "$line" ] || printf '%s\n' "$line" | grep -qE '"cloudflared"|[0-9]+/cloudflared'; then
+                echo "$p"
+                return 0
+            fi
+        elif ! check_port_conflict tcp "$p" >/dev/null 2>&1; then
             echo "$p"
             return 0
         fi
     done
-    echo "43199"
+    echo "$preferred"
 }
 
 _cf_common_kill_pid() {
@@ -599,7 +952,27 @@ _cf_common_kill_pid() {
         sleep 0.05
     done
     kill -9 "$p" 2>/dev/null || true
-    wait "$p" 2>/dev/null || true
+}
+
+cleanup_cf_bench_handoff_probe() {
+    if [ -n "${_CF_BENCH_HANDOFF_PID:-}" ]; then
+        _cf_common_kill_pid "$_CF_BENCH_HANDOFF_PID"
+        _CF_BENCH_HANDOFF_PID=""
+    fi
+    if [ -n "${_CF_BENCH_HANDOFF_LOG:-}" ]; then
+        rm -f "$_CF_BENCH_HANDOFF_LOG"
+        _CF_BENCH_HANDOFF_LOG=""
+    fi
+    local _p _l
+    for _p in "${_CF_COMMON_PROBE_PIDS[@]:-}"; do
+        [ -n "$_p" ] && _cf_common_kill_pid "$_p"
+    done
+    for _l in "${_CF_COMMON_PROBE_LOGS[@]:-}"; do
+        [ -n "$_l" ] && rm -f "$_l"
+    done
+    _CF_COMMON_PROBE_PIDS=()
+    _CF_COMMON_PROBE_LOGS=()
+    rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
 }
 
 _cf_common_stop_existing_except() {
@@ -607,8 +980,13 @@ _cf_common_stop_existing_except() {
     if is_systemd; then
         systemctl stop cloudflared >/dev/null 2>&1 || true
     else
-        local p
-        for p in $(pgrep -x cloudflared 2>/dev/null || true); do
+        local p pids=""
+        if ps -eo pid=,stat=,comm= >/dev/null 2>&1; then
+            pids=$(ps -eo pid=,stat=,comm= 2>/dev/null | awk '$2 !~ /^Z/ && $3 == "cloudflared" {print $1}')
+        elif command -v pgrep >/dev/null 2>&1; then
+            pids=$(pgrep -x cloudflared 2>/dev/null || true)
+        fi
+        for p in $pids; do
             [ -n "$keep_pid" ] && [ "$p" = "$keep_pid" ] && continue
             _cf_common_kill_pid "$p"
         done
@@ -617,7 +995,7 @@ _cf_common_stop_existing_except() {
 
 _cf_common_prewarm_dns() {
     local domain="${1:-}" h
-    for h in region1.v2.argotunnel.com region2.v2.argotunnel.com $domain; do
+    for h in region1.v2.argotunnel.com region2.v2.argotunnel.com "$domain"; do
         [ -n "$h" ] || continue
         if command -v getent >/dev/null 2>&1; then
             getent ahosts "$h" >/dev/null 2>&1 || true
@@ -627,8 +1005,68 @@ _cf_common_prewarm_dns() {
     done
 }
 
+_cf_common_build_probe_resolve_args() {
+    local domain="${1:-}"
+    _CF_PROBE_CURL_ARGS=()
+    [ -n "$domain" ] || return 0
+
+    local local_ips=" 127.0.0.1 127.0.1.1 ::1 0.0.0.0 :: "
+    if command -v ip >/dev/null 2>&1; then
+        local _if_ips
+        _if_ips=$(ip -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print tolower($4)}' | tr '\n' ' ')
+        local_ips="${local_ips}${_if_ips} "
+    fi
+
+    local resolved="" bypass_needed=0 rip=""
+    if command -v getent >/dev/null 2>&1; then
+        resolved=$(getent ahosts "$domain" 2>/dev/null | awk '{print tolower($1)}' | sort -u || true)
+    elif [ -r /etc/hosts ]; then
+        resolved=$(awk -v d="$domain" '!/^[[:space:]]*#/ && NF >= 2 {for (i=2;i<=NF;i++) if (tolower($i)==tolower(d)) print tolower($1)}' /etc/hosts 2>/dev/null || true)
+    fi
+
+    for rip in $resolved; do
+        case "$rip" in
+            127.*|0.*|::1|::|fe80:*)
+                bypass_needed=1
+                break
+                ;;
+        esac
+        case "$local_ips" in
+            *" ${rip} "*)
+                bypass_needed=1
+                break
+                ;;
+        esac
+    done
+
+    if [ "$bypass_needed" -eq 1 ]; then
+        local hv4=1 hv6=0 edge_ip="" cand=""
+        read -r hv4 hv6 <<< "$(detect_host_ip_stack)"
+        if command -v getent >/dev/null 2>&1; then
+            for cand in $(getent ahosts www.cloudflare.com 2>/dev/null | awk '{print tolower($1)}' || true); do
+                case "$local_ips" in *" ${cand} "*) continue ;; esac
+                if [ "$hv4" -eq 1 ] && [[ "$cand" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$cand" != 127.* ]]; then
+                    edge_ip="$cand"
+                    break
+                elif [ "$hv4" -eq 0 ] && [ "$hv6" -eq 1 ] && [[ "$cand" == *:* ]] && [[ "$cand" != ::1 ]] && [[ "$cand" != fe80:* ]]; then
+                    edge_ip="$cand"
+                    break
+                fi
+            done
+        fi
+        if [ -z "$edge_ip" ]; then
+            if [ "$hv4" -eq 0 ] && [ "$hv6" -eq 1 ]; then
+                edge_ip="2606:4700::6810:84e5"
+            else
+                edge_ip="104.16.132.229"
+            fi
+        fi
+        _CF_PROBE_CURL_ARGS=(--resolve "${domain}:443:${edge_ip}")
+    fi
+}
+
 _cf_common_start_connector() {
-    local proto="$1" token="$2"
+    local proto="$1" token="$2" excl_ports="${3:-}"
     _CUR_PID=""
     _CUR_MPORT=""
     _CUR_LOG=""
@@ -639,14 +1077,17 @@ _cf_common_start_connector() {
     [ -x "$cf_bin" ] || return 1
     [ -n "$token" ] || return 1
 
-    local t0 i
-    _CUR_MPORT=$(_cf_common_pick_metrics_port)
-    _CUR_LOG=$(mktemp /tmp/cf-probe-${proto}.XXXXXX.log)
+    local t0 i edge_ipv
+    edge_ipv=$(cf_effective_edge_ip_version)
+    _CUR_MPORT=$(_cf_common_pick_metrics_port "$excl_ports")
+    _CUR_LOG=$(mktemp "/tmp/cf-probe-${proto}.XXXXXX.log")
+    _CF_COMMON_PROBE_LOGS+=("$_CUR_LOG")
 
     t0=$(_cf_common_now_ms)
-    TUNNEL_TOKEN="$token" "$cf_bin" tunnel --no-autoupdate --edge-ip-version auto \
-        --protocol "$proto" --metrics "127.0.0.1:${_CUR_MPORT}" run >"$_CUR_LOG" 2>&1 &
+    env TUNNEL_TOKEN="$token" "$cf_bin" tunnel --no-autoupdate --edge-ip-version "$edge_ipv" \
+        --protocol "$proto" --metrics "127.0.0.1:${_CUR_MPORT}" run </dev/null >"$_CUR_LOG" 2>&1 &
     _CUR_PID=$!
+    _CF_COMMON_PROBE_PIDS+=("$_CUR_PID")
 
     for i in $(seq 1 110); do
         kill -0 "$_CUR_PID" 2>/dev/null || break
@@ -662,17 +1103,17 @@ _cf_common_start_connector() {
 }
 
 _cf_common_wait_ha() {
-    local bpid="$1" mport="$2" target_ha="${3:-2}" _hi _ha_cnt
+    local bpid="$1" mport="$2" target_ha="${3:-4}" _hi _ha_cnt=0
     for _hi in $(seq 1 25); do
         kill -0 "$bpid" 2>/dev/null || return 1
-        _ha_cnt=$(curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
-            | awk '/^cloudflared_tunnel_ha_connections[[:space:]]/ {printf "%d", $2; exit}')
+        _ha_cnt=$(LC_ALL=C curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
+            | LC_ALL=C awk '/^cloudflared_tunnel_ha_connections[[:space:]]/ {printf "%d", $2; exit}')
         if [ "${_ha_cnt:-0}" -ge "$target_ha" ]; then
             return 0
         fi
         sleep 0.1
     done
-    return 0
+    [ "${_ha_cnt:-0}" -ge 2 ]
 }
 
 _cf_common_measure_keepalive_rtt() {
@@ -684,9 +1125,11 @@ _cf_common_measure_keepalive_rtt() {
     [ -n "$domain" ] || return 0
     kill -0 "$bpid" 2>/dev/null || return 0
 
+    _cf_common_build_probe_resolve_args "$domain"
+
     local _wi wcode warm_ok=0 raw_out parsed
     for _wi in 1 2 3 4 5 6; do
-        wcode=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warm_${proto}_${_wi}_$$" 2>/dev/null || echo "000")
+        wcode=$(LC_ALL=C curl -sS "${_CF_PROBE_CURL_ARGS[@]}" -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warm_${proto}_${_wi}_$$" 2>/dev/null || echo "000")
         if [[ "$wcode" =~ ^[234][0-9][0-9]$ ]] || [ "$wcode" = "500" ] || [ "$wcode" = "502" ] || [ "$wcode" = "503" ]; then
             warm_ok=1
             break
@@ -696,7 +1139,7 @@ _cf_common_measure_keepalive_rtt() {
     done
 
     if [ "$warm_ok" -eq 1 ]; then
-        raw_out=$(curl -sS \
+        raw_out=$(LC_ALL=C curl -sS "${_CF_PROBE_CURL_ARGS[@]}" \
             -w 'CFPROBE %{http_code} %{time_pretransfer} %{time_starttransfer}\n' \
             --connect-timeout 3 --max-time 14 \
             -o /dev/null "https://${domain}/__cf_ka_${proto}_0_$$" \
@@ -707,7 +1150,7 @@ _cf_common_measure_keepalive_rtt() {
             -o /dev/null "https://${domain}/__cf_ka_${proto}_5_$$" \
             -o /dev/null "https://${domain}/__cf_ka_${proto}_6_$$" 2>/dev/null || true)
 
-        parsed=$(printf '%s\n' "$raw_out" | awk '
+        parsed=$(printf '%s\n' "$raw_out" | LC_ALL=C awk '
             /^CFPROBE / {
                 idx++
                 if (idx == 1) next
@@ -716,7 +1159,6 @@ _cf_common_measure_keepalive_rtt() {
                 st = $4 + 0
                 if ((code ~ /^[234][0-9][0-9]$/) || code == "500" || code == "502" || code == "503") {
                     ms = int(((st - pre) * 1000) + 0.5)
-                    if (ms < 1) ms = int((st * 1000) + 0.5)
                     if (ms < 1) ms = 1
                     cnt++
                     sum += ms
@@ -740,14 +1182,39 @@ _cf_common_measure_keepalive_rtt() {
     fi
 
     if [ "$proto" = "quic" ] && kill -0 "$bpid" 2>/dev/null; then
-        _KA_LOST_PKTS=$(curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
-            | awk '/^quic_client_lost_packets/ {sum += $2} END {printf "%d", sum + 0}')
+        _KA_LOST_PKTS=$(LC_ALL=C curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
+            | LC_ALL=C awk '/^quic_client_lost_packets/ {sum += $2} END {printf "%d", sum + 0}')
     fi
 }
 
 benchmark_cf_tunnel_protocol_common() {
     local token="$1" domain="${2:-}"
     _CF_BENCH_WINNER="auto"
+    cleanup_cf_bench_handoff_probe
+
+    # H3/QUIC 测速前确认 UDP 缓冲区已调优，防止默认 208KB 缓冲区人为造成 QUIC 丢包失真
+    local _rmem_cur _wmem_cur
+    _rmem_cur=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+    _wmem_cur=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+    if [[ "$_rmem_cur" =~ ^[0-9]+$ ]] && [[ "$_wmem_cur" =~ ^[0-9]+$ ]]; then
+        if [ "$_rmem_cur" -lt 7340032 ] || [ "$_wmem_cur" -lt 7340032 ]; then
+            apply_net_tuning >/dev/null 2>&1 || true
+        fi
+    fi
+
+    mkdir -p /etc/xray 2>/dev/null || true
+    printf '%s\n' "$$" > /etc/xray/.cf_maint.lock 2>/dev/null || true
+
+    local _was_cf_active=0
+    is_cloudflared_running && _was_cf_active=1
+    trap '
+        cleanup_cf_bench_handoff_probe
+        if [ "'"$_was_cf_active"'" -eq 1 ] && is_systemd && is_xm_managed_cloudflared_unit; then
+            systemctl restart --no-block cloudflared >/dev/null 2>&1 || true
+        fi
+        trap - INT TERM
+        kill -s INT "$$"
+    ' INT TERM
 
     log_info ">>> 正在实测对比 Cloudflare Tunnel H2 (http2/TCP+BBR) 与 H3 (quic/UDP) 性能 (ABBA 双轮消偏)..."
     _cf_common_prewarm_dns "$domain"
@@ -773,27 +1240,41 @@ benchmark_cf_tunnel_protocol_common() {
     h3_r2_ok="$_CUR_READY"; h3_r2_ms="$_CUR_REG_MS"
     pid_h3="$_CUR_PID"; mp_h3="$_CUR_MPORT"; log_h3="$_CUR_LOG"
     if [ "$h3_r2_ok" -eq 1 ] && [ -n "$domain" ]; then
-        _cf_common_wait_ha "$pid_h3" "$mp_h3" 2 || true
+        _cf_common_wait_ha "$pid_h3" "$mp_h3" 4 || true
         _cf_common_stop_existing_except "$pid_h3"
         sleep 0.3
         _cf_common_measure_keepalive_rtt "quic" "$domain" "$pid_h3" "$mp_h3"
         h3_ok="$_KA_OK"; h3_rtt="$_KA_RTT_MS"; h3_lost="$_KA_LOST_PKTS"
     fi
 
-    _cf_common_start_connector "http2" "$token" || true
+    _cf_common_start_connector "http2" "$token" "$mp_h3" || true
     h2_r2_ok="$_CUR_READY"; h2_r2_ms="$_CUR_REG_MS"
     pid_h2="$_CUR_PID"; mp_h2="$_CUR_MPORT"; log_h2="$_CUR_LOG"
     if [ "$h2_r2_ok" -eq 1 ] && [ -n "$domain" ]; then
-        _cf_common_wait_ha "$pid_h2" "$mp_h2" 2 || true
-        _cf_common_kill_pid "$pid_h3"; pid_h3=""; rm -f "$log_h3"
+        _cf_common_wait_ha "$pid_h2" "$mp_h2" 4 || true
+        _cf_common_kill_pid "$pid_h3"; pid_h3=""; rm -f "$log_h3"; log_h3=""
         _cf_common_stop_existing_except "$pid_h2"
         sleep 0.3
         _cf_common_measure_keepalive_rtt "http2" "$domain" "$pid_h2" "$mp_h2"
         h2_ok="$_KA_OK"; h2_rtt="$_KA_RTT_MS"
     fi
 
-    _cf_common_kill_pid "$pid_h3"; [ -n "$log_h3" ] && rm -f "$log_h3"
-    _cf_common_kill_pid "$pid_h2"; [ -n "$log_h2" ] && rm -f "$log_h2"
+    # 保留最后一个存活就绪的探针连接器，待生产服务启动并通过 /ready 后再由 cleanup_cf_bench_handoff_probe 无缝交接，避免 0 连接 530 空窗期
+    if [ "$h2_r2_ok" -eq 1 ] && [ -n "$pid_h2" ] && kill -0 "$pid_h2" 2>/dev/null; then
+        [ -n "$pid_h3" ] && { _cf_common_kill_pid "$pid_h3"; rm -f "$log_h3"; }
+        _CF_BENCH_HANDOFF_PID="$pid_h2"
+        _CF_BENCH_HANDOFF_LOG="$log_h2"
+    elif [ "$h3_r2_ok" -eq 1 ] && [ -n "$pid_h3" ] && kill -0 "$pid_h3" 2>/dev/null; then
+        [ -n "$pid_h2" ] && { _cf_common_kill_pid "$pid_h2"; rm -f "$log_h2"; }
+        _CF_BENCH_HANDOFF_PID="$pid_h3"
+        _CF_BENCH_HANDOFF_LOG="$log_h3"
+    else
+        [ -n "$pid_h3" ] && { _cf_common_kill_pid "$pid_h3"; rm -f "$log_h3"; }
+        [ -n "$pid_h2" ] && { _cf_common_kill_pid "$pid_h2"; rm -f "$log_h2"; }
+    fi
+    _CF_COMMON_PROBE_PIDS=()
+    _CF_COMMON_PROBE_LOGS=()
+    trap - INT TERM
 
     local h2_rcnt=$(( h2_r1_ok + h2_r2_ok ))
     local h3_rcnt=$(( h3_r1_ok + h3_r2_ok ))
@@ -843,7 +1324,7 @@ benchmark_cf_tunnel_protocol_common() {
         log_ok "✅ 自动优选结果: H2 (http2) — QUIC/UDP 连接不稳定，已锁定 TCP+BBR 通道！"
     elif [ "$h3_rcnt" -gt "$h2_rcnt" ]; then
         _CF_BENCH_WINNER="quic"
-        log_ok "✅ 自动优选结果: H3 (quic) — H2 连接异常，已自动选用 QUIC 通道！"
+        log_ok "✅ 自动优选结果: H3 (quic) — H2 连接异常，已选用 QUIC 优先通道（支持运行期自动降级 H2）！"
     else
         if [ "$h2_ok" -ge 4 ] && [ "$h3_ok" -ge 4 ]; then
             local h2_score h3_score
@@ -877,7 +1358,7 @@ benchmark_cf_tunnel_protocol_common() {
         if [ "$_CF_BENCH_WINNER" = "http2" ]; then
             log_ok "✅ 自动优选结果: H2 (http2 / 内核 TCP+BBR 更快更稳)"
         else
-            log_ok "✅ 自动优选结果: H3 (quic / UDP 综合响应明显更快)"
+            log_ok "✅ 自动优选结果: H3 (quic / UDP 综合响应明显更快，运行期支持自动降级 H2 灾备)"
         fi
     fi
 }
@@ -894,6 +1375,18 @@ resolve_install_cf_tunnel_protocol() {
             CF_PROTO_MODE="manual"
             ;;
         quic)
+            local _rmem_q _wmem_q
+            _rmem_q=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+            _wmem_q=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+            if [[ "$_rmem_q" =~ ^[0-9]+$ ]] && [[ "$_wmem_q" =~ ^[0-9]+$ ]]; then
+                if [ "$_rmem_q" -lt 7340032 ] || [ "$_wmem_q" -lt 7340032 ]; then
+                    apply_net_tuning >/dev/null 2>&1 || true
+                    _rmem_q=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+                fi
+                if [ "$_rmem_q" -gt 0 ] && [ "$_rmem_q" -lt 2500000 ]; then
+                    log_warn "⚠️ 当前容器/内核 UDP 缓冲区上限较小 (${_rmem_q} bytes < 2.5MB)，高并发大流量下若出现 QUIC 丢包限速可改用 xm tunnel proto http2。"
+                fi
+            fi
             CF_PROTO="quic"
             CF_PROTO_MODE="manual"
             ;;
@@ -909,38 +1402,109 @@ resolve_install_cf_tunnel_protocol() {
     esac
 }
 
-write_cloudflared_systemd_unit() {
+write_cf_tunnel_systemd_unit_common() {
     local proto="${1:-${CF_PROTO:-auto}}"
-    case "$proto" in http2|quic|auto) ;; *) proto="auto" ;; esac
-    cat > /etc/systemd/system/cloudflared.service << SERVICE
+    local proto_mode="${2:-${CF_PROTO_MODE:-auto}}"
+    local ip_ver="${3:-${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}}"
+    local mport="${4:-${CF_METRICS_PORT:-43121}}"
+    local cli_proto edge_ipv tmp_unit
+
+    cli_proto=$(cf_effective_cli_protocol "$proto" "$proto_mode")
+    edge_ipv=$(cf_effective_edge_ip_version "$ip_ver")
+    [[ "$mport" =~ ^[0-9]+$ ]] && [ "$mport" -ge 1024 ] && [ "$mport" -le 65535 ] || mport="43121"
+
+    tmp_unit=$(mktemp /etc/systemd/system/.cloudflared.service.XXXXXX)
+    cat > "$tmp_unit" << SERVICE
 [Unit]
 Description=Cloudflare Tunnel Agent
 After=network-online.target xray.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+TimeoutStartSec=0
+TimeoutStopSec=12s
 User=root
 EnvironmentFile=/etc/xray/tunnel.env
-ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --edge-ip-version auto --protocol ${proto} run
-Restart=on-failure
+ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate --grace-period 8s --retries 5 --edge-ip-version ${edge_ipv} --protocol ${cli_proto} --metrics 127.0.0.1:${mport} run
+Restart=always
 RestartSec=5s
-LimitNOFILE=1000000
+LimitNOFILE=524288
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_RAW
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target
 SERVICE
+    chmod 644 "$tmp_unit"
+    mv -f "$tmp_unit" /etc/systemd/system/cloudflared.service
+}
+
+write_cloudflared_systemd_unit() {
+    write_cf_tunnel_systemd_unit_common "${1:-${CF_PROTO:-auto}}" "${2:-${CF_PROTO_MODE:-auto}}" "${3:-${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}}" "${4:-${CF_METRICS_PORT:-43121}}"
+}
+
+wait_cf_metrics_ready_common() {
+    local mport="${1:-43121}" timeout_sec="${2:-7}" ticks i
+    ticks=$(( timeout_sec * 10 ))
+    for i in $(seq 1 "$ticks"); do
+        if curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/ready" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+start_and_verify_cf_tunnel_systemd_common() {
+    local mport="${1:-${CF_METRICS_PORT:-43121}}" timeout_sec="${2:-7}"
+    systemctl daemon-reload
+    systemctl enable cloudflared >/dev/null 2>&1 || true
+    systemctl reset-failed cloudflared >/dev/null 2>&1 || true
+    # Type=notify + TimeoutStartSec=0 下必须使用 --no-block 异步触发，再由本地 /ready 探针限时校验，防止 UDP 7844 黑洞或失效 Token 永久挂死终端
+    if ! systemctl restart --no-block cloudflared; then
+        log_warn "⚠️ cloudflared 服务启动指令执行异常，最近日志："
+        journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
+        return 1
+    fi
+    if wait_cf_metrics_ready_common "$mport" "$timeout_sec"; then
+        return 0
+    fi
+    if [ "${CF_PROTO_MODE:-}" = "manual" ] && [ "${CF_PROTO:-}" = "quic" ]; then
+        log_warn "⚠️ H3/QUIC (UDP 7844) 在 ${timeout_sec}s 内未能与 Cloudflare 边缘完成握手（当前网络可能封锁出站 UDP 7844），自动回退至 H2 (http2 / TCP)..."
+        CF_PROTO="http2"
+        CF_PROTO_MODE="manual"
+        if [ -f "$TUNNEL_CONF" ]; then
+            sed -i -E 's/^CF_TUNNEL_PROTOCOL=.*/CF_TUNNEL_PROTOCOL="http2"/' "$TUNNEL_CONF" 2>/dev/null || true
+        fi
+        write_cf_tunnel_systemd_unit_common "http2" "manual" "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" "$mport"
+        systemctl daemon-reload
+        systemctl reset-failed cloudflared >/dev/null 2>&1 || true
+        systemctl restart --no-block cloudflared >/dev/null 2>&1 || true
+        if wait_cf_metrics_ready_common "$mport" "$timeout_sec"; then
+            log_ok "✅ 已自动回退至 H2 (http2 / TCP+BBR) 并成功注册边缘隧道！"
+            return 0
+        fi
+    fi
+    log_warn "⚠️ cloudflared 未能在 ${timeout_sec}s 内完成边缘注册，后台将继续自动重连；最近日志："
+    journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
+    return 1
 }
 
 # 网络缓冲区 / 延迟调优（安装时默认应用，亦可通过 xm bbr 手动重跑）
 #   - rmem_max / wmem_max / tcp_rmem|wmem 上限：≥16MB（满足 QUIC/H3/Hysteria2 UDP 缓冲与高带宽延迟积 TCP 需求）
+#   - rmem_default / wmem_default：≥1MB（提升用户态 WireGuard 与通用 UDP 突发抗丢包，兼顾小内存容器）
 #   - tcp_fastopen=3：客户端+服务端均启用 TFO，减少握手往返
 #   - tcp_notsent_lowat=131072：抑制未发送队列膨胀，降低多路复用延迟
 # 只“调高不调低”：系统当前值更大时予以保留；受限容器不可写项自动跳过。
 apply_net_tuning() {
     local conf="/etc/sysctl.d/99-xray-tune.conf"
-    local target=16777216 lowat=131072
-    local key cur val min def max tmp
+    local target=16777216 def_target=1048576 lowat=131072
+    local key cur wcur val min def max tmp
     local -a lines=()
 
     mkdir -p /etc/sysctl.d 2>/dev/null || true
@@ -950,6 +1514,14 @@ apply_net_tuning() {
         cur=$(sysctl -n "$key" 2>/dev/null || echo 0)
         [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
         [ "$cur" -lt "$target" ] && cur=$target
+        lines+=("$key = $cur")
+    done
+
+    for key in net.core.rmem_default net.core.wmem_default; do
+        [ -e "/proc/sys/${key//.//}" ] || continue
+        cur=$(sysctl -n "$key" 2>/dev/null || echo 0)
+        [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+        [ "$cur" -lt "$def_target" ] && cur=$def_target
         lines+=("$key = $cur")
     done
 
@@ -985,13 +1557,14 @@ apply_net_tuning() {
     sysctl -p "$conf" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
 
     log_info ">>> 网络调优已写入 ${conf}，当前生效值："
-    for key in net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen net.ipv4.tcp_notsent_lowat; do
+    for key in net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen net.ipv4.tcp_notsent_lowat; do
         [ -e "/proc/sys/${key//.//}" ] || continue
         printf '    %-28s %s\n' "$key" "$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ')"
     done
     cur=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-    if [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -lt 7340032 ]; then
-        log_warn "⚠️ rmem_max 未达到 7MB，可能受宿主机/容器限制；QUIC(H3/Hy2) 节点可能出现缓冲区不足警告。"
+    wcur=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+    if { [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -lt 7340032 ]; } || { [[ "$wcur" =~ ^[0-9]+$ ]] && [ "$wcur" -lt 7340032 ]; }; then
+        log_warn "⚠️ rmem_max (${cur}) 或 wmem_max (${wcur}) 未达到 7MB，可能受宿主机/容器限制；QUIC(H3/Hy2) 节点可能出现缓冲区不足警告。"
     else
         log_ok "✅ UDP/TCP 缓冲区、TFO 与 notsent_lowat 网络优化已默认生效"
     fi
@@ -1132,21 +1705,53 @@ ensure_net_tools() {
 check_port_conflict() {
     local proto="$1"
     local port="$2"
-    local flag line
+    local flag line hex_port
     [ "$proto" = "udp" ] && flag="-ulnp" || flag="-tlnp"
     if command -v ss >/dev/null 2>&1; then
         line=$(ss "$flag" 2>/dev/null | grep -E ":${port}[[:space:]]" || true)
     elif command -v netstat >/dev/null 2>&1; then
         line=$(netstat "$flag" 2>/dev/null | grep -E ":${port}[[:space:]]" || true)
     else
-        return 1
+        hex_port=$(printf '%04X' "$port" 2>/dev/null || true)
+        if [ -n "$hex_port" ]; then
+            if [ "$proto" = "udp" ]; then
+                line=$(LC_ALL=C awk -v hp=":${hex_port}$" 'FNR > 1 && toupper($2) ~ hp {print "proc-udp:" $2; exit}' /proc/net/udp /proc/net/udp6 2>/dev/null || true)
+            else
+                line=$(LC_ALL=C awk -v hp=":${hex_port}$" 'FNR > 1 && toupper($4) == "0A" && toupper($2) ~ hp {print "proc-tcp:" $2; exit}' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true)
+            fi
+        fi
+        [ -z "$line" ] && return 1
     fi
     [ -z "$line" ] && return 1
-    if echo "$line" | grep -qE '"xray"|[0-9]+/xray'; then
+    if printf '%s\n' "$line" | grep -qE '"xray"|[0-9]+/xray'; then
         return 1
     fi
     echo "$line"
     return 0
+}
+
+is_xray_config_port_used_common() {
+    local port="$1"
+    local cfg="${2:-$XRAY_CONFIG}"
+    [ -f "$cfg" ] && command -v jq >/dev/null 2>&1 || return 1
+    jq -e --argjson p "$port" '
+        (
+            [(.inbounds // [])[] | select(.tag != "xhttp-tunnel-in") | .port // empty]
+            + [(.outbounds // [])[] | select(.tag == "socks-warp") | .settings.servers[0].port // empty]
+        ) | any(. == $p)
+    ' "$cfg" >/dev/null 2>&1
+}
+
+pick_free_loopback_tcp_port_common() {
+    local start_p="${1:-18080}" exclude_list=" ${2:-} " p
+    for p in $(seq "$start_p" $((start_p + 100))); do
+        case "$exclude_list" in *" ${p} "*) continue ;; esac
+        is_xray_config_port_used_common "$p" && continue
+        check_port_conflict tcp "$p" >/dev/null 2>&1 && continue
+        echo "$p"
+        return 0
+    done
+    return 1
 }
 
 resolve_free_port() {
@@ -1157,10 +1762,19 @@ resolve_free_port() {
     local conflict input
     while conflict=$(check_port_conflict "$proto" "$port"); do
         log_warn "⚠️ 检测到 ${label} ${port} 端口已被其他进程占用: ${conflict}"
+        if [ ! -t 0 ] && ! ( : </dev/tty ) 2>/dev/null; then
+            if [ "$proto" = "tcp" ] && input=$(pick_free_loopback_tcp_port_common 18080 "$port"); then
+                log_warn "⚠️ 当前为非交互终端环境，已自动改用空闲端口: ${input}"
+                RESOLVED_PORT="$input"
+                return 0
+            fi
+            log_err "❌ ${label} ${port} 端口已被占用且当前无交互终端！"
+            return 1
+        fi
         while true; do
-            read_tty -p "请输入自定义 ${label} 监听端口 (${hint}，直接回车中止安装): " input || return 1
+            read_tty -r -p "请输入自定义 ${label} 监听端口 (${hint}，直接回车中止安装): " input || return 1
             [ -z "$input" ] && { log_err "❌ 已中止安装，请先释放 ${port} 端口或指定有效端口。"; return 1; }
-            input=$(echo "$input" | tr -d ' \r\n')
+            input=$(printf '%s' "$input" | tr -d ' \t\r\n')
             if [[ "$input" =~ ^[0-9]+$ ]] && [ "$input" -ge 1 ] && [ "$input" -le 65535 ]; then
                 port="$input"
                 break
@@ -1555,8 +2169,13 @@ print_install_cli_help() {
   --cf-domain <域名>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel 绑定域名
   --cf-port <端口>            (隧道模式/附加隧道) 指定本地回源监听端口 (默认 8080)
   --cf-token <Token>          (隧道模式/附加隧道) 指定 Cloudflare Tunnel Token
-  --cf-proto <auto|http2|quic> (隧道模式/附加隧道) 指定隧道回源协议: auto(自动测速择优) | http2(H2/TCP+BBR) | quic(H3/UDP)
+  --cf-proto <auto|http2|quic|default> (隧道模式/附加隧道) 隧道回源协议: auto(实测择优) | http2(H2/TCP+BBR) | quic(H3/UDP) | default(原生auto)
+  --cf-ip-version <auto|4|6>  (隧道模式/附加隧道) 指定 cloudflared 连接边缘的 IP 协议栈: auto(按本机连通性自动适配) | 4 | 6
+  --cf-cdn <地址列表>         (隧道模式/附加隧道) 指定优选 CDN 域名/IP 列表 (逗号分隔多个 host[:port]，默认回退 www.shopify.com:443)
   --path-xt <路径>            (隧道模式/附加隧道) 指定隧道节点 XHTTP 路径
+  --warp-endpoint <地址:端口> (隧道模式) 指定内置 WireGuard WARP 对端 Endpoint (如 162.159.192.1:2408)
+  --warp-port <端口>          (原生模式) 指定本地 WARP SOCKS5 代理端口 (默认 40000)
+  --loglevel <级别>           指定 Xray 运行日志级别: error (默认) | warning | info | debug | none
   --routing-b64 <Base64>      指定自定义分流规则紧凑 Base64 串 (.routing: domainStrategy + rules，由 xm migrate 自动导出)
   --routing-json <JSON>       指定自定义分流规则原始 JSON 对象 (与 --routing-b64 等价，便于手工编写)
   --ip-stack <auto|v4|v6|dual> 指定目标机 IP 协议栈适配策略 (默认 auto 自动探测单栈/双栈并补齐出口兜底)
@@ -1800,8 +2419,8 @@ parse_install_cli_args() {
             --cf-domain)
                 val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
                 val=$(printf '%s' "$val" | sed -E 's#^https?://##; s#/.*$##; s/:[0-9]+$//' | tr -d ' \t\r\n"'\''' | tr '[:upper:]' '[:lower:]')
-                if [[ ! "$val" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-                    log_err "❌ --cf-domain 域名格式无效: ${val}"
+                if ! is_valid_cf_tunnel_domain "$val"; then
+                    log_err "❌ --cf-domain 域名格式无效: ${val}（需合法域名，禁止填纯 IP 地址）"
                     exit 1
                 fi
                 export MIGRATE_CLI_MODE=1 MIGRATE_CF_DOMAIN="$val"
@@ -1834,6 +2453,24 @@ parse_install_cli_args() {
                 export MIGRATE_CLI_MODE=1 MIGRATE_CF_PROTO="$norm"
                 shift
                 ;;
+            --cf-ip-version|--edge-ip-version)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_cf_ip_version_arg "$val"); then
+                    log_err "❌ --cf-ip-version 参数无效: ${val}（仅支持 auto、4 或 6）！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 OPT_CF_IP_VERSION="$norm" MIGRATE_CF_IP_VERSION="$norm"
+                shift
+                ;;
+            --cf-cdn)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! norm=$(normalize_cf_cdn_endpoints "$val"); then
+                    log_err "❌ --cf-cdn 优选地址格式无效: ${val}（示例: www.visa.com:443,104.16.132.229:2053）！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 OPT_CF_CDN="$norm" MIGRATE_CF_CDN="$norm"
+                shift
+                ;;
             --path-xt)
                 val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
                 if ! norm=$(normalize_xhttp_path "$val"); then
@@ -1841,6 +2478,39 @@ parse_install_cli_args() {
                     exit 1
                 fi
                 export MIGRATE_CLI_MODE=1 MIGRATE_PATH_XT="$norm"
+                shift
+                ;;
+            --warp-endpoint)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n"'\''')
+                if [ -z "$val" ] || [[ ! "$val" =~ ^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):[0-9]{1,5}$ ]]; then
+                    log_err "❌ --warp-endpoint 格式无效: ${val}（示例: 162.159.192.1:2408 或 [2606:4700:d0::a29f:c001]:2408）！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_WARP_ENDPOINT="$val"
+                shift
+                ;;
+            --warp-port|--socks-port)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if [[ ! "$val" =~ ^[0-9]+$ ]] || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+                    log_err "❌ --warp-port 端口无效: ${val}（需 1-65535）！"
+                    exit 1
+                fi
+                export MIGRATE_CLI_MODE=1 MIGRATE_WARP_PORT="$val"
+                shift
+                ;;
+            --loglevel|--log-level)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                val=$(printf '%s' "$val" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+                case "$val" in
+                    error|warning|info|debug|none)
+                        export MIGRATE_CLI_MODE=1 MIGRATE_LOGLEVEL="$val"
+                        ;;
+                    *)
+                        log_err "❌ --loglevel 日志级别无效: ${val}（仅支持 error、warning、info、debug 或 none）！"
+                        exit 1
+                        ;;
+                esac
                 shift
                 ;;
             --routing-b64)

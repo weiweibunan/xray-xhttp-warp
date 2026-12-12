@@ -13,8 +13,8 @@ test_config() {
 # 只"调高不调低"：系统现有值已更大时保持不变；容器内不可写的参数自动跳过。
 apply_net_tuning() {
     local conf="/etc/sysctl.d/99-xray-tune.conf"
-    local target=16777216 lowat=131072
-    local key cur val min def max tmp
+    local target=16777216 def_target=1048576 lowat=131072
+    local key cur cur_w val min def max tmp
     local -a lines=()
 
     mkdir -p /etc/sysctl.d 2>/dev/null || true
@@ -24,6 +24,14 @@ apply_net_tuning() {
         cur=$(sysctl -n "$key" 2>/dev/null || echo 0)
         [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
         [ "$cur" -lt "$target" ] && cur=$target
+        lines+=("$key = $cur")
+    done
+
+    for key in net.core.rmem_default net.core.wmem_default; do
+        [ -e "/proc/sys/${key//.//}" ] || continue
+        cur=$(sysctl -n "$key" 2>/dev/null || echo 0)
+        [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+        [ "$cur" -lt "$def_target" ] && cur=$def_target
         lines+=("$key = $cur")
     done
 
@@ -59,13 +67,14 @@ apply_net_tuning() {
     sysctl -p "$conf" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
 
     echo -e "${CYAN}>>> 网络调优已写入 ${conf}，当前生效值：${PLAIN}"
-    for key in net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen net.ipv4.tcp_notsent_lowat; do
+    for key in net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen net.ipv4.tcp_notsent_lowat; do
         [ -e "/proc/sys/${key//.//}" ] || continue
         printf '    %-28s %s\n' "$key" "$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ')"
     done
     cur=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-    if [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -lt 7340032 ]; then
-        echo -e "${YELLOW}⚠️ rmem_max 未达到 7MB，可能受宿主机/容器限制；QUIC(H3/Hy2) 节点可能出现缓冲区不足警告。${PLAIN}"
+    cur_w=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+    if { [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -lt 7340032 ]; } || { [[ "$cur_w" =~ ^[0-9]+$ ]] && [ "$cur_w" -lt 7340032 ]; }; then
+        echo -e "${YELLOW}⚠️ rmem_max / wmem_max 未达到 7MB，可能受宿主机/容器限制；QUIC(H3/Hy2/CF Tunnel) 节点可能出现缓冲区不足警告。${PLAIN}"
     else
         echo -e "${GREEN}✅ UDP/TCP 缓冲区、TFO 与 notsent_lowat 调优已生效${PLAIN}"
     fi
@@ -150,10 +159,33 @@ uninstall_xray() {
     done
 
     if [ "$auto_yes" -ne 1 ]; then
-        read_tty -p "⚠️ 确认要彻底卸载 Xray 及隧道服务与配置吗？(y/n): " confirm
+        read_tty -r -p "⚠️ 确认要彻底卸载 Xray 及隧道服务与配置吗？(y/n): " confirm
         if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
             echo -e "${YELLOW}已取消卸载。${PLAIN}"
             return 0
+        fi
+    fi
+
+    load_tunnel_meta
+    local _cf_unit_managed=0 _cf_init_managed=0 _cf_has_external=0
+    if declare -F is_xm_managed_cloudflared_unit >/dev/null 2>&1; then
+        is_xm_managed_cloudflared_unit && _cf_unit_managed=1
+    elif [ -f /etc/systemd/system/cloudflared.service ] && grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
+        _cf_unit_managed=1
+    fi
+    if [ -f /etc/systemd/system/cloudflared.service ] && [ "$_cf_unit_managed" -eq 0 ]; then
+        _cf_has_external=1
+    fi
+    if [ -f /etc/init.d/cloudflared ]; then
+        if grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+            _cf_init_managed=1
+        else
+            _cf_has_external=1
+        fi
+    fi
+    if [ "$_cf_unit_managed" -eq 0 ] && [ "$_cf_init_managed" -eq 0 ] && [ ! -f "$TUNNEL_CONF" ] && [ ! -f "$TUNNEL_ENV" ]; then
+        if [ -d /etc/cloudflared ] || pgrep -x cloudflared >/dev/null 2>&1; then
+            _cf_has_external=1
         fi
     fi
 
@@ -161,22 +193,36 @@ uninstall_xray() {
     hy2_hop_teardown
     disable_geo_schedule 1
     pkill -x xray 2>/dev/null || true
-    pkill -x cloudflared 2>/dev/null || true
+    [ "$_cf_has_external" -eq 0 ] && pkill -x cloudflared 2>/dev/null || true
     if is_systemd; then
         systemctl disable xray 2>/dev/null || true
-        systemctl disable cloudflared 2>/dev/null || true
-        rm -f /etc/systemd/system/xray.service /etc/systemd/system/cloudflared.service
+        rm -f /etc/systemd/system/xray.service
+        if [ "$_cf_unit_managed" -eq 1 ]; then
+            systemctl stop cloudflared 2>/dev/null || true
+            systemctl disable cloudflared 2>/dev/null || true
+            rm -f /etc/systemd/system/cloudflared.service
+        fi
         systemctl daemon-reload
+    elif [ "$_cf_init_managed" -eq 1 ]; then
+        command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop 2>/dev/null || true
+        command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default 2>/dev/null || true
+        rm -f /etc/init.d/cloudflared
     fi
     cleanup_autostart_hooks
+    rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
     if [ -d /etc/xray ]; then
         find /etc/xray -mindepth 1 -maxdepth 1 ! -name cert -exec rm -rf {} + 2>/dev/null || true
         rmdir /etc/xray 2>/dev/null || true
     fi
     rm -rf /usr/local/share/xray /usr/local/lib/xm
-    rm -f /usr/local/bin/xray /usr/local/bin/cloudflared \
+    rm -f /usr/local/bin/xray \
           /usr/local/bin/xm /usr/bin/xm /usr/local/bin/xinfo \
-          /var/log/xray.log /var/log/cloudflared.log "$GEO_LOG"
+          /var/log/xray.log "$GEO_LOG"
+    if [ "$_cf_has_external" -eq 0 ]; then
+        rm -f /usr/local/bin/cloudflared /var/log/cloudflared.log
+    else
+        echo -e "${CYAN}ℹ️ 检测到非 xm 托管的外部 cloudflared 服务，已安全保留。${PLAIN}"
+    fi
     [ -L /usr/local/bin/warp ] && rm -f /usr/local/bin/warp
     [ -L /usr/bin/warp ] && rm -f /usr/bin/warp
 
@@ -191,7 +237,7 @@ uninstall_xray() {
             local purge_warp=1
             if [ "$auto_yes" -ne 1 ]; then
                 local rm_warp=""
-                read_tty -p "检测到 Cloudflare 官方 WARP 客户端 (warp-svc)，是否一并卸载清理？[Y/n]: " rm_warp || rm_warp="n"
+                read_tty -r -p "检测到 Cloudflare 官方 WARP 客户端 (warp-svc)，是否一并卸载清理？[Y/n]: " rm_warp || rm_warp="n"
                 [[ "$rm_warp" == "n" || "$rm_warp" == "N" ]] && purge_warp=0
             fi
             if [ "$purge_warp" -eq 1 ]; then
@@ -222,7 +268,7 @@ uninstall_xray() {
     if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ]; then
         if [ "$auto_yes" -ne 1 ]; then
             local rm_cert=""
-            read_tty -p "检测到 SSL 证书 (/etc/xray/cert) 或 acme.sh，是否一并卸载清理？[y/N] (默认回车保留，防重装限频): " rm_cert || rm_cert="n"
+            read_tty -r -p "检测到 SSL 证书 (/etc/xray/cert) 或 acme.sh，是否一并卸载清理？[y/N] (默认回车保留，防重装限频): " rm_cert || rm_cert="n"
             [[ "$rm_cert" == "y" || "$rm_cert" == "Y" ]] && purge_cert=1
         fi
         if [ "$purge_cert" -eq 1 ]; then
@@ -330,7 +376,7 @@ reinstall_keep_params() {
 
     if [ "$auto_yes" -ne 1 ]; then
         local confirm=""
-        read_tty -p "确认立即拉取最新脚本并保持当前参数无损重装？[Y/n]: " confirm || return 0
+        read_tty -r -p "确认立即拉取最新脚本并保持当前参数无损重装？[Y/n]: " confirm || return 0
         if [[ "$confirm" == "n" || "$confirm" == "N" ]]; then
             echo -e "${YELLOW}已取消重装。${PLAIN}"
             return 0
@@ -391,13 +437,13 @@ reinstall_keep_params() {
         chmod +x "$s"
     done
 
-    REINSTALL_MODE=1 bash "${stage_dir}/install.sh" reinstall || rc=$?
+    REINSTALL_MODE=1 REINSTALL_NONINTERACTIVE="$auto_yes" bash "${stage_dir}/install.sh" reinstall || rc=$?
     rm -rf "$stage_dir"
     [ "$rc" -eq 0 ] || return "$rc"
 
     if [ "$from_menu" = "1" ] && [ -x /usr/local/bin/xm ]; then
         echo ""
-        read_tty -p "按回车键加载新版 xm 管理控制台..." _rpause || exit 0
+        read_tty -r -p "按回车键加载新版 xm 管理控制台..." _rpause || exit 0
         exec /usr/local/bin/xm
     fi
     return 0
@@ -417,12 +463,14 @@ migrate_print_help() {
 功能:
   读取当前节点的有效参数（UUID、XHTTP 端口与路径、直连/优选 ECH 密钥对与开关、
   Hysteria2 端口/认证密码/Salamander 混淆密码/BBR 档位/UDP 端口跳跃/独立 ECH 密钥对、
-  Cloudflare Tunnel 参数，以及自定义分流策略与规则 --routing-b64），导出一条完整可读的
-  在线明文安装/跨机迁移命令。
+  Cloudflare Tunnel 域名/Token/已锁定回源协议/边缘 IP 协议栈/自定义优选地址列表、
+  WARP 自定义接入点或端口、Xray 日志级别，以及自定义分流策略与规则 --routing-b64），
+  导出一条完整可读的在线明文安装/跨机迁移命令。
 
 选项:
   --reissue-cert   附带 --reissue-cert（默认开启：执行时先弹出证书申请菜单，签完后其余配置全自动完成）
   --keep-cert      不附带 --reissue-cert（目标机已有 /etc/xray/cert 有效证书时直接复用，无证书时再弹菜单）
+  --rebench-cf     隧道协议导出为 --cf-proto auto 在目标机重新测速（默认直接保留当前已锁定的 http2/quic/default 协议）
   --no-routing     不导出自定义分流规则（目标机使用标准默认分流）
   --oneline        输出为单行命令（默认按参数分组以 \ 换行格式化，方便阅读和手工修改）
   --raw            仅输出纯命令本身（不打印外框与说明文字，方便脚本重定向）
@@ -430,12 +478,30 @@ migrate_print_help() {
 EOF
 }
 
+_format_migrate_cf_proto_arg() {
+    local proto="${1:-${CF_TUNNEL_PROTOCOL:-auto}}"
+    local mode="${2:-${CF_TUNNEL_PROTO_MODE:-auto}}"
+    local rebench="${3:-0}"
+    if [ "$rebench" = "1" ]; then
+        echo "auto"
+    elif [ "$proto" = "http2" ]; then
+        echo "http2"
+    elif [ "$proto" = "quic" ] && [ "$mode" = "manual" ]; then
+        echo "quic"
+    elif [ "$proto" = "quic" ] || [ "$mode" = "manual" ]; then
+        echo "default"
+    else
+        echo "auto"
+    fi
+}
+
 export_migrate_command() {
-    local reissue_cert=1 include_routing=1 oneline=0 raw_only=0
+    local reissue_cert=1 include_routing=1 oneline=0 raw_only=0 rebench_cf=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --reissue-cert) reissue_cert=1; shift ;;
             --keep-cert) reissue_cert=0; shift ;;
+            --rebench-cf) rebench_cf=1; shift ;;
             --no-routing) include_routing=0; shift ;;
             --oneline|--single-line) oneline=1; shift ;;
             --raw|-q|--quiet) raw_only=1; shift ;;
@@ -517,33 +583,44 @@ export_migrate_command() {
         fi
     fi
 
+    local cur_loglevel="error" wg_ep="" socks_port="" cf_proto_export=""
+    cur_loglevel=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null || echo "error")
+    wg_ep=$(jq -r '([(.outbounds // [])[] | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
+    socks_port=$(jq -r '([(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
+
     if [ "$TUNNEL_MODE" = "1" ]; then
         local local_port path_xt
         local_port=$(get_inbound_field "xhttp-tunnel-in" "port")
         [ -z "$local_port" ] && local_port="${CF_LOCAL_PORT:-8080}"
         path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
         [ -z "$path_xt" ] && path_xt="/${uuid}-xc"
+        cf_proto_export=$(_format_migrate_cf_proto_arg "$CF_TUNNEL_PROTOCOL" "$CF_TUNNEL_PROTO_MODE" "$rebench_cf")
 
         cmd_groups+=("bash <(curl -fsSL ${url_expr}) tunnel")
         cmd_groups+=("--uuid $(xm_shell_quote "$uuid")")
-        [ -n "$CF_TUNNEL_DOMAIN" ] && cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${local_port} --path-xt $(xm_shell_quote "$path_xt")")
+        if is_valid_cf_tunnel_domain "$CF_TUNNEL_DOMAIN"; then
+            cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${local_port} --path-xt $(xm_shell_quote "$path_xt")")
+        elif [ -n "$CF_TUNNEL_DOMAIN" ]; then
+            echo -e "${YELLOW}⚠️ 当前隧道域名 (${CF_TUNNEL_DOMAIN}) 格式无效，导出命令已跳过 --cf-domain。${PLAIN}" >&2
+        fi
         [ -n "$TUNNEL_TOKEN" ] && cmd_groups+=("--cf-token $(xm_shell_quote "$TUNNEL_TOKEN")")
-        if [ "$CF_TUNNEL_PROTO_MODE" = "manual" ]; then
-            if [ "$CF_TUNNEL_PROTOCOL" = "http2" ] || [ "$CF_TUNNEL_PROTOCOL" = "quic" ]; then
-                cmd_groups+=("--cf-proto ${CF_TUNNEL_PROTOCOL}")
-            else
-                cmd_groups+=("--cf-proto default")
-            fi
-        else
-            cmd_groups+=("--cf-proto auto")
+        cmd_groups+=("--cf-proto ${cf_proto_export}")
+        if [ "${CF_TUNNEL_IP_VERSION:-auto}" = "4" ] || [ "${CF_TUNNEL_IP_VERSION:-auto}" = "6" ]; then
+            cmd_groups+=("--cf-ip-version ${CF_TUNNEL_IP_VERSION}")
+        fi
+        if [ -n "${CF_CDN_ENDPOINTS:-}" ]; then
+            cmd_groups+=("--cf-cdn $(xm_shell_quote "$CF_CDN_ENDPOINTS")")
         fi
         if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
             cmd_groups+=("--ech-cdn $(xm_shell_quote "$CF_ECH_CONFIG")")
         else
             cmd_groups+=("--ech-cdn off")
         fi
+        if [ -n "$wg_ep" ] && [ "$wg_ep" != "162.159.192.1:2408" ] && [ "$wg_ep" != "[2606:4700:d0::a29f:c001]:2408" ]; then
+            cmd_groups+=("--warp-endpoint $(xm_shell_quote "$wg_ep")")
+        fi
     else
-        local port_xc path_xc port_h3 path_h3 hy2_json
+        local port_xc path_xc port_h3 path_h3 hy2_json has_xt_inb=0
         port_xc=$(get_inbound_field "xhttp-cdn-443-in" "port")
         [ -z "$port_xc" ] && port_xc="443"
         path_xc=$(get_inbound_field "xhttp-cdn-443-in" "path")
@@ -553,6 +630,8 @@ export_migrate_command() {
         [ -z "$port_h3" ] && port_h3="8443"
         path_h3=$(get_inbound_field "xhttp-h3-in" "path")
         [ -z "$path_h3" ] && path_h3="/${uuid}-xu"
+
+        jq -e '(.inbounds // []) | any(.tag == "xhttp-tunnel-in")' "$CONFIG" >/dev/null 2>&1 && has_xt_inb=1
 
         dir_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
         [ -z "$dir_ech_keys" ] && dir_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
@@ -626,25 +705,36 @@ export_migrate_command() {
             fi
         fi
 
-        if [ "$CF_TUNNEL_ENABLED" = "1" ] && [ -n "$CF_TUNNEL_DOMAIN" ] && [ -n "$TUNNEL_TOKEN" ]; then
-            local opt_port opt_path_xt
-            opt_port=$(get_inbound_field "xhttp-tunnel-in" "port")
-            [ -z "$opt_port" ] && opt_port="${CF_LOCAL_PORT:-8080}"
-            opt_path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
-            [ -z "$opt_path_xt" ] && opt_path_xt="/${uuid}-xt"
-            has_opt_cf=1
-            cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${opt_port} --path-xt $(xm_shell_quote "$opt_path_xt")")
-            cmd_groups+=("--cf-token $(xm_shell_quote "$TUNNEL_TOKEN")")
-            if [ "$CF_TUNNEL_PROTO_MODE" = "manual" ]; then
-                if [ "$CF_TUNNEL_PROTOCOL" = "http2" ] || [ "$CF_TUNNEL_PROTOCOL" = "quic" ]; then
-                    cmd_groups+=("--cf-proto ${CF_TUNNEL_PROTOCOL}")
-                else
-                    cmd_groups+=("--cf-proto default")
+        if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ "$has_xt_inb" -eq 1 ]; then
+            if is_valid_cf_tunnel_domain "$CF_TUNNEL_DOMAIN" && [ -n "$TUNNEL_TOKEN" ]; then
+                local opt_port opt_path_xt
+                opt_port=$(get_inbound_field "xhttp-tunnel-in" "port")
+                [ -z "$opt_port" ] && opt_port="${CF_LOCAL_PORT:-8080}"
+                opt_path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
+                [ -z "$opt_path_xt" ] && opt_path_xt="/${uuid}-xt"
+                cf_proto_export=$(_format_migrate_cf_proto_arg "$CF_TUNNEL_PROTOCOL" "$CF_TUNNEL_PROTO_MODE" "$rebench_cf")
+                has_opt_cf=1
+                cmd_groups+=("--cf-domain $(xm_shell_quote "$CF_TUNNEL_DOMAIN") --cf-port ${opt_port} --path-xt $(xm_shell_quote "$opt_path_xt")")
+                cmd_groups+=("--cf-token $(xm_shell_quote "$TUNNEL_TOKEN")")
+                cmd_groups+=("--cf-proto ${cf_proto_export}")
+                if [ "${CF_TUNNEL_IP_VERSION:-auto}" = "4" ] || [ "${CF_TUNNEL_IP_VERSION:-auto}" = "6" ]; then
+                    cmd_groups+=("--cf-ip-version ${CF_TUNNEL_IP_VERSION}")
+                fi
+                if [ -n "${CF_CDN_ENDPOINTS:-}" ]; then
+                    cmd_groups+=("--cf-cdn $(xm_shell_quote "$CF_CDN_ENDPOINTS")")
                 fi
             else
-                cmd_groups+=("--cf-proto auto")
+                echo -e "${YELLOW}⚠️ 检测到附加隧道配置但缺少合法绑定域名或 Token，导出命令已跳过附加隧道参数。${PLAIN}" >&2
             fi
         fi
+
+        if [ -n "$socks_port" ] && [ "$socks_port" != "40000" ]; then
+            cmd_groups+=("--warp-port ${socks_port}")
+        fi
+    fi
+
+    if [ -n "$cur_loglevel" ] && [ "$cur_loglevel" != "error" ]; then
+        cmd_groups+=("--loglevel ${cur_loglevel}")
     fi
 
     if [ "$has_custom_route" -eq 1 ] && [ -n "$route_b64" ]; then
@@ -674,7 +764,9 @@ export_migrate_command() {
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "  节点 UUID    : ${CYAN}${uuid}${PLAIN}"
     if [ "$TUNNEL_MODE" = "1" ]; then
-        echo -e "  导出模式     : ${CYAN}容器/NAT 穿透模式 (tunnel | 协议: $(cf_tunnel_proto_label))${PLAIN}"
+        echo -e "  导出模式     : ${CYAN}容器/NAT 穿透模式 (tunnel | 协议导出: --cf-proto ${cf_proto_export} | 边缘IP: ${CF_TUNNEL_IP_VERSION:-auto})${PLAIN}"
+        [ -n "${CF_CDN_ENDPOINTS:-}" ] && echo -e "  优选地址列表 : ${GREEN}${CF_CDN_ENDPOINTS}${PLAIN}"
+        [ -n "$wg_ep" ] && [ "$wg_ep" != "162.159.192.1:2408" ] && [ "$wg_ep" != "[2606:4700:d0::a29f:c001]:2408" ] && echo -e "  WARP 接入点  : ${GREEN}${wg_ep}${PLAIN}"
     else
         echo -e "  证书策略     : $([ "$reissue_cert" -eq 1 ] && echo "${YELLOW}重新申请证书 (--reissue-cert: 弹出证书菜单，签完自动完成后续安装)${PLAIN}" || echo "${GREEN}优先复用现有证书 (--keep-cert)${PLAIN}")"
         echo -e "  XHTTP 端口   : ${CYAN}TCP/CDN=${port_xc}, H3/UDP=${port_h3}${PLAIN}"
@@ -685,9 +777,12 @@ export_migrate_command() {
             echo -e "  Hysteria2    : ${CYAN}当前未启用${PLAIN}"
         fi
         if [ "$has_opt_cf" -eq 1 ]; then
-            echo -e "  附加隧道     : ${GREEN}已包含 Cloudflare Tunnel (${CF_TUNNEL_DOMAIN} | 协议: $(cf_tunnel_proto_label))${PLAIN}"
+            echo -e "  附加隧道     : ${GREEN}已包含 Cloudflare Tunnel (${CF_TUNNEL_DOMAIN} | --cf-proto ${cf_proto_export} | 边缘IP: ${CF_TUNNEL_IP_VERSION:-auto})${PLAIN}"
+            [ -n "${CF_CDN_ENDPOINTS:-}" ] && echo -e "  优选地址列表 : ${GREEN}${CF_CDN_ENDPOINTS}${PLAIN}"
         fi
+        [ -n "$socks_port" ] && [ "$socks_port" != "40000" ] && echo -e "  WARP 端口    : ${GREEN}127.0.0.1:${socks_port}${PLAIN}"
     fi
+    [ -n "$cur_loglevel" ] && [ "$cur_loglevel" != "error" ] && echo -e "  日志级别     : ${GREEN}${cur_loglevel}${PLAIN}"
     if [ "$include_routing" -eq 0 ]; then
         echo -e "  分流规则     : ${YELLOW}已按 --no-routing 跳过导出 (目标机将使用默认标准分流)${PLAIN}"
     elif [ "$has_custom_route" -eq 1 ]; then
@@ -762,6 +857,21 @@ cert_apply_to_config() {
 manage_cert() {
     local sub="${1:-}"
     local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
+    load_tunnel_meta
+
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        echo -e "${YELLOW}💡 当前处于容器/NAT 穿透模式 (Cloudflare Tunnel)：公网 TLS 由 Cloudflare 边缘自动托管，本地回环 (127.0.0.1:${CF_LOCAL_PORT:-8080}) 无需配置 SSL 证书。${PLAIN}"
+        if [ "$sub" = "status" ]; then
+            cert_show_status
+            return 0
+        fi
+        local _tun_cert_ans=""
+        read_tty -r -p "是否仍要单独调用 acme.sh 申请/管理证书文件至 /etc/xray/cert（不会改动当前隧道配置）？[y/N]: " _tun_cert_ans || return 0
+        if [[ "$_tun_cert_ans" != "y" && "$_tun_cert_ans" != "Y" ]]; then
+            return 0
+        fi
+    fi
+
     if [ -z "$sub" ]; then
         echo -e "${BLUE}==================================================${PLAIN}"
         echo -e "${GREEN}           SSL 证书管理 (官方 acme.sh)            ${PLAIN}"
@@ -772,12 +882,12 @@ manage_cert() {
         echo -e " ${YELLOW}0.${PLAIN} 返回"
         echo -e "${BLUE}==================================================${PLAIN}"
         local c
-        read_tty -p "请输入选项 [0-3]: " c
+        read_tty -r -p "请输入选项 [0-3]: " c
         case "$c" in
             1) sub="status" ;;
             2) sub="issue" ;;
             3) sub="renew" ;;
-            0) return 0 ;;
+            0|"") return 0 ;;
             *) echo -e "${RED}输入无效！${PLAIN}"; return 1 ;;
         esac
     fi

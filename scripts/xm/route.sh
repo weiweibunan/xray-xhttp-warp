@@ -360,7 +360,7 @@ route_build_spec_json() {
 
     if [ ${#bad[@]} -gt 0 ]; then
         echo -e "${RED}❌ 无法识别的规则条件: ${bad[*]}${PLAIN}" >&2
-        echo -e "${YELLOW}💡 支持格式: 域名(paytr.com) / full: / keyword: / regexp: / geosite: / IP或CIDR / geoip:cn / port:80,443 / srcport: / proto:bittorrent / net:udp / in:入站tag / src:来源IP${PLAIN}" >&2
+        echo -e "${YELLOW}💡 支持格式: 域名(paytr.com) / full: / keyword: / regexp: / geosite: / IP或CIDR / geoip:cn / port:80,443 / srcport: / proto:bittorrent / net:udp / in:xhttp-tunnel-in(或 xhttp-cdn-443-in,xhttp-h3-in,hysteria2-in) / src:来源IP${PLAIN}" >&2
         return 1
     fi
 
@@ -655,8 +655,8 @@ route_combo() {
         if [ "$cli_mode" -eq 0 ]; then
             local line=""
             echo -e "${CYAN}💡 组合规则将同一条规则内的所有条件设为【同时满足 (AND)】${PLAIN}"
-            echo -e "${CYAN}   示例: net:udp port:443 (屏蔽QUIC) | in:xhttp-h3-in geoip:cn (指定入站+GeoIP)${PLAIN}"
-            read_tty -p "请输入组合条件 (空格分隔; 回车或 0/q 取消): " line || return 0
+            echo -e "${CYAN}   示例: net:udp port:443 (屏蔽QUIC) | in:xhttp-tunnel-in geoip:!cn (仅CF隧道走指定出口) | in:xhttp-h3-in geoip:cn${PLAIN}"
+            read_tty -r -p "请输入组合条件 (空格分隔; 回车或 0/q 取消): " line || return 0
             line=$(echo "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
             case "$line" in
                 ""|0|q|Q|quit|exit)
@@ -1125,6 +1125,49 @@ route_adapt_stack() {
         else
             echo -e "${GREEN}✅ 已按【IPv4 + IPv6 双栈】完成校准：direct=UseIP 原生双栈直连（已移除单栈绕行兜底）！${PLAIN}"
         fi
+
+        # 联动刷新处于 auto 协议栈模式的 cloudflared --edge-ip-version
+        load_tunnel_meta
+        if is_tunnel_active && [ "${CF_TUNNEL_IP_VERSION:-auto}" = "auto" ]; then
+            local _target_cf_ipv="auto"
+            if [ "$host_v4" -eq 1 ] && [ "$host_v6" -eq 0 ]; then
+                _target_cf_ipv="4"
+            elif [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
+                _target_cf_ipv="6"
+            fi
+            if is_systemd && _cf_core_is_managed_unit; then
+                local _cur_u_ipv=""
+                _cur_u_ipv=$(sed -nE 's/.*--edge-ip-version[=[:space:]]+(auto|4|6).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1)
+                if [ -n "$_cur_u_ipv" ] && [ "$_cur_u_ipv" != "$_target_cf_ipv" ]; then
+                    if declare -F write_cloudflared_unit_local >/dev/null 2>&1; then
+                        local _saved_ipv="$CF_TUNNEL_IP_VERSION"
+                        CF_TUNNEL_IP_VERSION="$_target_cf_ipv"
+                        write_cloudflared_unit_local "$(_cf_core_effective_proto)"
+                        CF_TUNNEL_IP_VERSION="$_saved_ipv"
+                        systemctl daemon-reload 2>/dev/null || true
+                        if systemctl is-active --quiet cloudflared 2>/dev/null; then
+                            systemctl restart --no-block cloudflared 2>/dev/null || true
+                            echo -e "${GREEN}✅ 已联动刷新 cloudflared 边缘连接协议栈 (--edge-ip-version ${_target_cf_ipv})！${PLAIN}"
+                        fi
+                    fi
+                fi
+            elif ! is_systemd && [ ! -f /etc/xray/.stopped ] && is_proc_alive cloudflared; then
+                local _cur_cf_args=""
+                _cur_cf_args=$(list_live_procs cloudflared)
+                if ! printf '%s\n' "$_cur_cf_args" | grep -qE -- "--edge-ip-version[=[:space:]]+${_target_cf_ipv}([[:space:]]|$)"; then
+                    mkdir -p /etc/xray 2>/dev/null || true
+                    printf '%s\n' "$$" > /etc/xray/.cf_maint.lock 2>/dev/null || true
+                    stop_proc_graceful cloudflared
+                    local _saved_ipv="$CF_TUNNEL_IP_VERSION"
+                    CF_TUNNEL_IP_VERSION="$_target_cf_ipv"
+                    start_cloudflared_container || true
+                    CF_TUNNEL_IP_VERSION="$_saved_ipv"
+                    rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
+                    echo -e "${GREEN}✅ 已联动刷新 cloudflared 边缘连接协议栈 (--edge-ip-version ${_target_cf_ipv})！${PLAIN}"
+                fi
+            fi
+        fi
+
         route_list
     fi
 }
@@ -1195,8 +1238,8 @@ manage_routes() {
         *)
             echo "用法:"
             echo "  xm route list                                          查看出站、解析策略与所有分流规则"
-            echo "  xm route add <v6v4|v6|v4|direct|block> <规则...>       添加独立条件 (如: geosite:google 1.2.3.4 geoip:cn)"
-            echo "  xm route combo <v6v4|v6|v4|direct|block> <条件...>     添加组合条件 AND 规则 (如: block net:udp port:443)"
+            echo "  xm route add <v6v4|v6|v4|direct|block> <规则...>       添加独立条件 (如: geosite:google 1.2.3.4 in:xhttp-tunnel-in)"
+            echo "  xm route combo <v6v4|v6|v4|direct|block> <条件...>     添加组合条件 AND 规则 (如: v6v4 in:xhttp-tunnel-in geoip:!cn)"
             echo "  xm route del [出口] <规则...|rule:序号>                移除分流规则 (支持 rule:2 / 域名 / IP / port:443)"
             echo "  xm route move <原序号> <目标序号>                      调整规则匹配优先级顺序"
             echo "  xm route strategy <AsIs|IPIfNonMatch|IPOnDemand>       切换 routing.domainStrategy"

@@ -20,14 +20,16 @@ if [ "$_INSTALL_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
         echo ">>> 检测到当前为非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
         _ELEVATE_ENV=()
-        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID REINSTALL_MODE \
+        for _v in REPO_URL CERT_PATH KEY_PATH CUSTOM_UUID REINSTALL_MODE REINSTALL_NONINTERACTIVE \
                   MIGRATE_CLI_MODE MIGRATE_MODE_TARGET MIGRATE_REISSUE_CERT \
                   MIGRATE_PORT_XC MIGRATE_PATH_XC MIGRATE_PORT_H3 MIGRATE_PATH_H3 \
                   MIGRATE_ECH_KEYS MIGRATE_ECH_DIRECT MIGRATE_ECH_CDN \
                   MIGRATE_HY2_ENABLE MIGRATE_HY2_PORT MIGRATE_HY2_AUTH \
                   MIGRATE_HY2_OBFS MIGRATE_HY2_NO_OBFS MIGRATE_HY2_CC MIGRATE_HY2_BBR_PROFILE MIGRATE_HY2_BRUTAL \
                   MIGRATE_HY2_HOP MIGRATE_HY2_ECH_KEYS MIGRATE_HY2_ECH \
-                  MIGRATE_CF_DOMAIN MIGRATE_CF_PORT MIGRATE_CF_TOKEN MIGRATE_CF_PROTO MIGRATE_PATH_XT \
+                  MIGRATE_CF_DOMAIN MIGRATE_CF_PORT MIGRATE_CF_TOKEN MIGRATE_CF_PROTO MIGRATE_CF_IP_VERSION MIGRATE_CF_CDN \
+                  OPT_CF_IP_VERSION OPT_CF_CDN MIGRATE_PATH_XT \
+                  MIGRATE_WARP_ENDPOINT MIGRATE_WARP_PORT MIGRATE_LOGLEVEL \
                   MIGRATE_ROUTING_B64 MIGRATE_ROUTING_JSON MIGRATE_IP_STACK; do
             if [ "${!_v+set}" = "set" ]; then
                 _ELEVATE_ENV+=("${_v}=${!_v}")
@@ -190,6 +192,15 @@ reinstall_existing() {
     if [ -f "$TUNNEL_CONF" ]; then
         tun_mode=$(grep -E '^TUNNEL_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r\n" || true)
     fi
+    if [ "$tun_mode" != "1" ] && [ -f "$XRAY_CONFIG" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            if jq -e '((.inbounds // []) | any(.tag == "xhttp-tunnel-in")) and (((.inbounds // []) | any(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-h3-in")) | not)' "$XRAY_CONFIG" >/dev/null 2>&1; then
+                tun_mode="1"
+            fi
+        elif grep -q '"xhttp-tunnel-in"' "$XRAY_CONFIG" 2>/dev/null && ! grep -qE '"(xhttp-cdn-443-in|xhttp-h3-in)"' "$XRAY_CONFIG" 2>/dev/null; then
+            tun_mode="1"
+        fi
+    fi
 
     echo -e "\n${BLUE}====================================================================${PLAIN}"
     echo -e "${GREEN}>>> 启动一键保持当前参数无损重装 (同步最新脚本、内核与配置结构)...${PLAIN}"
@@ -226,10 +237,31 @@ uninstall_all() {
     done
 
     if [ "$auto_yes" -ne 1 ]; then
-        read_tty -p "⚠️ 确认要彻底卸载 Xray、Cloudflare Tunnel 与 WARP 全套组件及配置吗？(y/n): " confirm
+        read_tty -r -p "⚠️ 确认要彻底卸载 Xray、Cloudflare Tunnel 与 WARP 全套组件及配置吗？(y/n): " confirm
         if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
             log_warn "已取消卸载。"
             return 0
+        fi
+    fi
+
+    local _cf_unit_managed=0 _cf_init_managed=0 _cf_has_external=0
+    if [ -f /etc/systemd/system/cloudflared.service ]; then
+        if grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
+            _cf_unit_managed=1
+        else
+            _cf_has_external=1
+        fi
+    fi
+    if [ -f /etc/init.d/cloudflared ]; then
+        if grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+            _cf_init_managed=1
+        else
+            _cf_has_external=1
+        fi
+    fi
+    if [ "$_cf_unit_managed" -eq 0 ] && [ "$_cf_init_managed" -eq 0 ] && [ ! -f "$TUNNEL_CONF" ] && [ ! -f "$TUNNEL_ENV" ]; then
+        if [ -d /etc/cloudflared ] || pgrep -x cloudflared >/dev/null 2>&1; then
+            _cf_has_external=1
         fi
     fi
 
@@ -245,9 +277,18 @@ uninstall_all() {
     if is_systemd; then
         systemctl stop warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
         systemctl disable warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
+        if [ "$_cf_unit_managed" -eq 1 ] || grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
+            systemctl stop cloudflared.service 2>/dev/null || true
+            systemctl disable cloudflared.service 2>/dev/null || true
+            rm -f /etc/systemd/system/cloudflared.service
+        fi
+    elif [ "$_cf_init_managed" -eq 1 ]; then
+        command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop 2>/dev/null || true
+        command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default 2>/dev/null || true
+        rm -f /etc/init.d/cloudflared
     fi
     pkill -x xray 2>/dev/null || true
-    pkill -x cloudflared 2>/dev/null || true
+    [ "$_cf_has_external" -eq 0 ] && pkill -x cloudflared 2>/dev/null || true
     pkill -x warp-svc 2>/dev/null || true
     if command -v apt-get >/dev/null 2>&1; then
         command -v apt-mark >/dev/null 2>&1 && apt-mark unhold cloudflare-warp >/dev/null 2>&1 || true
@@ -270,15 +311,20 @@ uninstall_all() {
     hy2_hop_teardown_common 2>/dev/null || true
     rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
           /etc/systemd/system/xray.service \
-          /etc/systemd/system/cloudflared.service \
           /etc/systemd/system/xray-geo-update.service \
           /etc/systemd/system/xray-geo-update.timer \
           /etc/apt/sources.list.d/cloudflare-client.list \
           /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \
           /usr/local/bin/warp /usr/bin/warp \
           /usr/local/bin/xm /usr/bin/xm /usr/local/bin/xinfo \
-          /usr/local/bin/xray /usr/local/bin/cloudflared \
-          /var/log/xray.log /var/log/cloudflared.log /var/log/xray-geo-update.log
+          /usr/local/bin/xray \
+          /var/log/xray.log /var/log/xray-geo-update.log \
+          /etc/xray/.cf_maint.lock
+    if [ "$_cf_has_external" -eq 0 ]; then
+        rm -f /usr/local/bin/cloudflared /var/log/cloudflared.log
+    else
+        log_info "ℹ️ 检测到非本项目托管的外部 cloudflared 服务，已安全保留。"
+    fi
     cleanup_xray_dir_preserving_cert 0
     rm -rf /usr/local/share/xray /usr/local/lib/xm /var/lib/cloudflare-warp
     is_systemd && systemctl daemon-reload 2>/dev/null || true
@@ -286,7 +332,7 @@ uninstall_all() {
     if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ]; then
         if [ "$auto_yes" -ne 1 ]; then
             local rm_cert=""
-            read_tty -p "检测到 SSL 证书 (/etc/xray/cert) 或 acme.sh，是否一并卸载清理？[y/N] (默认回车保留，防重装限频): " rm_cert || rm_cert="n"
+            read_tty -r -p "检测到 SSL 证书 (/etc/xray/cert) 或 acme.sh，是否一并卸载清理？[y/N] (默认回车保留，防重装限频): " rm_cert || rm_cert="n"
             [[ "$rm_cert" == "y" || "$rm_cert" == "Y" ]] && purge_cert=1
         fi
         if [ "$purge_cert" -eq 1 ]; then
@@ -319,7 +365,7 @@ show_menu() {
         echo -e " ${RED}8.${PLAIN} 彻底卸载清理全套组件"
         echo -e " ${YELLOW}0.${PLAIN} 退出向导"
         echo -e "${BLUE}====================================================================${PLAIN}"
-        read_tty -p "请输入选项 [0-8]: " choice || exit 0
+        read_tty -r -p "请输入选项 [0-8]: " choice || exit 0
         case "$choice" in
             1) install_all; break ;;
             2) install_tunnel_only; break ;;
@@ -327,7 +373,7 @@ show_menu() {
             4) install_warp_only; break ;;
             5) install_xray_only; break ;;
             6) install_cert_only ;;
-            7) enable_bbr; echo ""; read_tty -p "按回车键返回主菜单..." _pause || break ;;
+            7) enable_bbr; echo ""; read_tty -r -p "按回车键返回主菜单..." _pause || break ;;
             8) uninstall_all; break ;;
             0) exit 0 ;;
             *) log_err "输入无效，请重新输入！"; sleep 1 ;;

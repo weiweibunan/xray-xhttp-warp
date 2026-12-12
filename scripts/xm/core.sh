@@ -36,7 +36,60 @@ list_live_procs() {
     pgrep -a -x "$target" 2>/dev/null || true
 }
 
-# 安全加载隧道元配置（避免从旧配置遗留问题直接执行任意代码）
+_extract_tunnel_env_token() {
+    local env_file="${1:-$TUNNEL_ENV}"
+    [ -f "$env_file" ] || return 0
+    grep -E '^TUNNEL_TOKEN=' "$env_file" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true
+}
+
+_cf_core_is_managed_unit() {
+    if declare -F is_xm_managed_cloudflared_unit >/dev/null 2>&1; then
+        is_xm_managed_cloudflared_unit
+        return $?
+    fi
+    [ -f /etc/systemd/system/cloudflared.service ] && grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null
+}
+
+_cf_core_effective_proto() {
+    if declare -F cf_effective_cli_protocol >/dev/null 2>&1; then
+        cf_effective_cli_protocol
+        return 0
+    fi
+    local p="${CF_TUNNEL_PROTOCOL:-auto}" m="${CF_TUNNEL_PROTO_MODE:-auto}"
+    if [ "$m" = "manual" ]; then
+        case "$p" in
+            http2|quic|auto) echo "$p" ;;
+            *) echo "auto" ;;
+        esac
+    else
+        case "$p" in
+            http2) echo "http2" ;;
+            quic|auto|*) echo "auto" ;;
+        esac
+    fi
+}
+
+_cf_core_effective_ip_ver() {
+    if declare -F cf_effective_edge_ip_version >/dev/null 2>&1; then
+        cf_effective_edge_ip_version
+        return 0
+    fi
+    case "${CF_TUNNEL_IP_VERSION:-auto}" in
+        4|6) echo "$CF_TUNNEL_IP_VERSION"; return 0 ;;
+    esac
+    if declare -F xm_detect_host_ip_stack >/dev/null 2>&1; then
+        local v4=1 v6=0
+        read -r v4 v6 <<< "$(xm_detect_host_ip_stack auto)"
+        if [ "$v4" = "1" ] && [ "$v6" = "0" ]; then
+            echo "4"; return 0
+        elif [ "$v4" = "0" ] && [ "$v6" = "1" ]; then
+            echo "6"; return 0
+        fi
+    fi
+    echo "auto"
+}
+
+# 安全加载隧道元配置（自动剥离迁移遗留 Token、修复 0644 权限，并在 tunnel.conf 缺失时从 config.json 兜底推断模式）
 load_tunnel_meta() {
     TUNNEL_MODE="0"
     CF_TUNNEL_ENABLED="0"
@@ -46,27 +99,121 @@ load_tunnel_meta() {
     TUNNEL_TOKEN=""
     CF_TUNNEL_PROTOCOL=""
     CF_TUNNEL_PROTO_MODE=""
+    CF_TUNNEL_IP_VERSION="auto"
+    CF_METRICS_PORT="43121"
+    CF_CDN_ENDPOINTS=""
 
+    local had_conf=0 had_legacy_tok=0 legacy_token="" raw_ipv="" raw_mport=""
     if [ -f "$TUNNEL_CONF" ]; then
-        TUNNEL_MODE=$(grep -E '^TUNNEL_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        CF_TUNNEL_ENABLED=$(grep -E '^CF_TUNNEL_ENABLED=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        CF_TUNNEL_DOMAIN=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        CF_LOCAL_PORT=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        WARP_ENABLED=$(grep -E '^WARP_ENABLED=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        CF_TUNNEL_PROTOCOL=$(grep -E '^CF_TUNNEL_PROTOCOL=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" | tr '[:upper:]' '[:lower:]')
-        CF_TUNNEL_PROTO_MODE=$(grep -E '^CF_TUNNEL_PROTO_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" | tr '[:upper:]' '[:lower:]')
-        local legacy_token
-        legacy_token=$(grep -E '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        [ -n "$legacy_token" ] && TUNNEL_TOKEN="$legacy_token"
+        had_conf=1
+        TUNNEL_MODE=$(grep -E '^TUNNEL_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        CF_TUNNEL_ENABLED=$(grep -E '^CF_TUNNEL_ENABLED=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        CF_TUNNEL_DOMAIN=$(grep -E '^CF_TUNNEL_DOMAIN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_LOCAL_PORT=$(grep -E '^CF_LOCAL_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        WARP_ENABLED=$(grep -E '^WARP_ENABLED=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        CF_TUNNEL_PROTOCOL=$(grep -E '^CF_TUNNEL_PROTOCOL=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        CF_TUNNEL_PROTO_MODE=$(grep -E '^CF_TUNNEL_PROTO_MODE=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        raw_ipv=$(grep -E '^CF_TUNNEL_IP_VERSION=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" | tr '[:upper:]' '[:lower:]' || true)
+        raw_mport=$(grep -E '^CF_METRICS_PORT=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        CF_CDN_ENDPOINTS=$(grep -E '^CF_CDN_ENDPOINTS=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        if grep -qE '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null; then
+            had_legacy_tok=1
+            legacy_token=$(grep -E '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+            [ -n "$legacy_token" ] && TUNNEL_TOKEN="$legacy_token"
+        fi
     fi
+
     if [ -f "$TUNNEL_ENV" ]; then
         local env_token
-        env_token=$(grep -E '^TUNNEL_TOKEN=' "$TUNNEL_ENV" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
+        env_token=$(_extract_tunnel_env_token "$TUNNEL_ENV")
         [ -n "$env_token" ] && TUNNEL_TOKEN="$env_token"
     fi
-    if [ -z "$CF_TUNNEL_PROTOCOL" ] && [ -f /etc/systemd/system/cloudflared.service ]; then
-        CF_TUNNEL_PROTOCOL=$(sed -nE 's/.*--protocol[=[:space:]]+(http2|quic|auto).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1)
+
+    # 自动将旧版遗留在 tunnel.conf 中的 CF_TUNNEL_TOKEN 迁移至 0600 tunnel.env 并恢复 tunnel.conf 0644 权限
+    if [ "$had_conf" -eq 1 ] && [ "${EUID:-$(id -u)}" -eq 0 ] 2>/dev/null; then
+        if [ "$had_legacy_tok" -eq 1 ]; then
+            if [ -n "$TUNNEL_TOKEN" ] && [ ! -f "$TUNNEL_ENV" ]; then
+                mkdir -p "$(dirname "$TUNNEL_ENV")" 2>/dev/null || true
+                local _tmp_env
+                _tmp_env=$(umask 077 && mktemp "${TUNNEL_ENV}.XXXXXX" 2>/dev/null || true)
+                if [ -n "$_tmp_env" ]; then
+                    ( umask 077 && printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" > "$_tmp_env" )
+                    chmod 600 "$_tmp_env" 2>/dev/null || true
+                    mv -f "$_tmp_env" "$TUNNEL_ENV" 2>/dev/null || rm -f "$_tmp_env"
+                fi
+            fi
+            local _tmp_conf
+            _tmp_conf=$(mktemp "${TUNNEL_CONF}.XXXXXX" 2>/dev/null || true)
+            if [ -n "$_tmp_conf" ]; then
+                grep -vE '^CF_TUNNEL_TOKEN=' "$TUNNEL_CONF" > "$_tmp_conf" 2>/dev/null || true
+                chmod 644 "$_tmp_conf" 2>/dev/null || true
+                mv -f "$_tmp_conf" "$TUNNEL_CONF" 2>/dev/null || rm -f "$_tmp_conf"
+            fi
+        else
+            chmod 644 "$TUNNEL_CONF" 2>/dev/null || true
+        fi
     fi
+
+    if _cf_core_is_managed_unit; then
+        if [ -z "$CF_TUNNEL_PROTOCOL" ]; then
+            CF_TUNNEL_PROTOCOL=$(sed -nE 's/.*--protocol[=[:space:]]+(http2|quic|auto).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1)
+        fi
+        if [ -z "$raw_ipv" ]; then
+            raw_ipv=$(sed -nE 's/.*--edge-ip-version[=[:space:]]+(auto|4|6).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1)
+        fi
+        if [ -z "$raw_mport" ]; then
+            raw_mport=$(sed -nE 's/.*--metrics[=[:space:]]+127\.0\.0\.1:([0-9]+).*/\1/p' /etc/systemd/system/cloudflared.service 2>/dev/null | head -n1)
+        fi
+    fi
+
+    # 当 tunnel.conf 缺失或字段损坏时，从 config.json 入站结构兜底推断纯隧道模式与附加双模式
+    if [ -f "$CONFIG" ]; then
+        local _has_xt=0 _has_native=0 _cfg_xt_port=""
+        if command -v jq >/dev/null 2>&1; then
+            jq -e '(.inbounds // []) | any(.tag == "xhttp-tunnel-in")' "$CONFIG" >/dev/null 2>&1 && _has_xt=1
+            jq -e '(.inbounds // []) | any(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-h3-in")' "$CONFIG" >/dev/null 2>&1 && _has_native=1
+            [ "$_has_xt" -eq 1 ] && _cfg_xt_port=$(jq -r '(.inbounds // [])[] | select(.tag == "xhttp-tunnel-in") | .port // empty' "$CONFIG" 2>/dev/null | head -n1)
+        else
+            grep -q '"xhttp-tunnel-in"' "$CONFIG" 2>/dev/null && _has_xt=1
+            grep -qE '"(xhttp-cdn-443-in|xhttp-h3-in)"' "$CONFIG" 2>/dev/null && _has_native=1
+            if [ "$_has_xt" -eq 1 ]; then
+                _cfg_xt_port=$(awk '
+                    /"xhttp-tunnel-in"/ {
+                        found=1
+                        line=$0
+                        sub(/.*"xhttp-tunnel-in"/, "", line)
+                        if (match(line, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                            val=substr(line, RSTART, RLENGTH)
+                            sub(/.*:[[:space:]]*/, "", val)
+                            print val
+                            exit
+                        }
+                        next
+                    }
+                    found && match($0, /"port"[[:space:]]*:[[:space:]]*[0-9]+/) {
+                        val=substr($0, RSTART, RLENGTH)
+                        sub(/.*:[[:space:]]*/, "", val)
+                        print val
+                        exit
+                    }
+                    found && /"tag"[[:space:]]*:/ { exit }
+                ' "$CONFIG" 2>/dev/null)
+            fi
+        fi
+        _cfg_xt_port=$(printf '%s' "$_cfg_xt_port" | tr -d ' \t\r\n')
+        if [ "$_has_xt" -eq 1 ] && [ "$_has_native" -eq 0 ]; then
+            TUNNEL_MODE="1"
+            CF_TUNNEL_ENABLED="1"
+        elif [ "$had_conf" -eq 0 ] && [ "$_has_xt" -eq 1 ] && [ "$_has_native" -eq 1 ]; then
+            if [ -n "$TUNNEL_TOKEN" ] || _cf_core_is_managed_unit || is_proc_alive cloudflared; then
+                CF_TUNNEL_ENABLED="1"
+            fi
+        fi
+        if [ "$_has_xt" -eq 1 ] && { [ "$had_conf" -eq 0 ] || [ -z "$CF_LOCAL_PORT" ]; } && [[ "$_cfg_xt_port" =~ ^[0-9]+$ ]]; then
+            CF_LOCAL_PORT="$_cfg_xt_port"
+        fi
+    fi
+
     case "$CF_TUNNEL_PROTOCOL" in
         http2|quic|auto) ;;
         *) CF_TUNNEL_PROTOCOL="auto" ;;
@@ -75,11 +222,24 @@ load_tunnel_meta() {
         manual|auto) ;;
         *) CF_TUNNEL_PROTO_MODE="auto" ;;
     esac
-    [ -z "$TUNNEL_MODE" ] && TUNNEL_MODE="0"
-    if [ -z "$CF_TUNNEL_ENABLED" ]; then
-        [ "$TUNNEL_MODE" = "1" ] && CF_TUNNEL_ENABLED="1" || CF_TUNNEL_ENABLED="0"
+    case "$raw_ipv" in
+        4|6|auto) CF_TUNNEL_IP_VERSION="$raw_ipv" ;;
+        *) CF_TUNNEL_IP_VERSION="auto" ;;
+    esac
+    if [[ "$raw_mport" =~ ^[0-9]+$ ]] && [ "$raw_mport" -ge 1 ] && [ "$raw_mport" -le 65535 ]; then
+        CF_METRICS_PORT="$raw_mport"
+    else
+        CF_METRICS_PORT="43121"
     fi
-    [ -z "$CF_LOCAL_PORT" ] && CF_LOCAL_PORT="8080"
+    [ "$TUNNEL_MODE" = "1" ] && TUNNEL_MODE="1" || TUNNEL_MODE="0"
+    if [ "$TUNNEL_MODE" = "1" ]; then
+        CF_TUNNEL_ENABLED="1"
+    else
+        [ "$CF_TUNNEL_ENABLED" = "1" ] && CF_TUNNEL_ENABLED="1" || CF_TUNNEL_ENABLED="0"
+    fi
+    if [[ ! "$CF_LOCAL_PORT" =~ ^[0-9]+$ ]] || [ "$CF_LOCAL_PORT" -lt 1 ] || [ "$CF_LOCAL_PORT" -gt 65535 ]; then
+        CF_LOCAL_PORT="8080"
+    fi
     [ -z "$WARP_ENABLED" ] && WARP_ENABLED="1"
     return 0
 }
@@ -91,7 +251,13 @@ cf_tunnel_proto_label() {
     [ "$m" = "manual" ] && m_txt="手动指定"
     case "$p" in
         http2) echo "H2 (http2 / TCP+BBR | ${m_txt})" ;;
-        quic)  echo "H3 (quic / UDP | ${m_txt})" ;;
+        quic)
+            if [ "$m" = "manual" ]; then
+                echo "H3 (quic / UDP | 手动锁定)"
+            else
+                echo "H3 优先 (quic / UDP 阻断自动降级 H2 | ${m_txt})"
+            fi
+            ;;
         *)     echo "auto (cloudflared 默认 QUIC 优先)" ;;
     esac
 }
@@ -112,6 +278,82 @@ is_tunnel_active() {
     [ "$TUNNEL_MODE" = "1" ] || [ "$CF_TUNNEL_ENABLED" = "1" ]
 }
 
+is_valid_cf_tunnel_domain() {
+    local d
+    d=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d ' \t\r\n')
+    [ -n "$d" ] && [ "${#d}" -le 253 ] || return 1
+    [[ "$d" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9]{2,})$ ]]
+}
+
+_cf_normalize_single_cdn_endpoint() {
+    local raw="${1:-}" def_port="${2:-443}" host="" port=""
+    raw=$(printf '%s' "$raw" | tr -d ' \t\r\n"'\''')
+    [ -n "$raw" ] || return 1
+    [[ "$def_port" =~ ^[0-9]+$ ]] && [ "$def_port" -ge 1 ] && [ "$def_port" -le 65535 ] || def_port="443"
+
+    if [[ "$raw" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]+)$ ]]; then
+        host="[${BASH_REMATCH[1]}]"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "$raw" =~ ^\[([0-9a-fA-F:]+)\]$ ]]; then
+        host="[${BASH_REMATCH[1]}]"
+        port="$def_port"
+    elif [[ "$raw" == *:*:* ]]; then
+        [[ "$raw" =~ ^[0-9a-fA-F:]+$ ]] || return 1
+        host="[${raw}]"
+        port="$def_port"
+    elif [[ "$raw" =~ ^([^:/?#]+):([0-9]+)$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    else
+        [[ "$raw" != *[:/?#*]* ]] || return 1
+        host="$raw"
+        port="$def_port"
+    fi
+
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] 2>/dev/null || return 1
+    if [[ "$host" != \[*\] ]]; then
+        host=$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')
+        [[ "$host" =~ ^[a-z0-9._-]+$ ]] || return 1
+    fi
+    printf '%s:%s\n' "$host" "$port"
+    return 0
+}
+
+cf_iter_cdn_endpoints() {
+    local def_port="${1:-443}" raw_list="${CF_CDN_ENDPOINTS:-}" item norm count=0
+    local seen_list=","
+    if [ -n "$raw_list" ]; then
+        local IFS=','
+        local -a raw_items=()
+        read -r -a raw_items <<< "$raw_list"
+        for item in ${raw_items[@]+"${raw_items[@]}"}; do
+            norm=$(_cf_normalize_single_cdn_endpoint "$item" "$def_port") || continue
+            [[ "$seen_list" == *",${norm},"* ]] && continue
+            seen_list="${seen_list}${norm},"
+            printf '%s\n' "$norm"
+            count=$((count + 1))
+        done
+    fi
+    if [ "$count" -eq 0 ]; then
+        norm=$(_cf_normalize_single_cdn_endpoint "${CDN_HOST:-www.shopify.com}" "$def_port") || norm="www.shopify.com:${def_port}"
+        printf '%s\n' "$norm"
+    fi
+}
+
+_build_cf_tunnel_vless_uri() {
+    local uuid="$1" endpoint="$2" domain="$3" raw_path="$4" ech_qs="${5:-}" remark="${6:-XHTTP-CF-Tunnel-优选}"
+    [ -n "$uuid" ] || return 1
+    is_valid_cf_tunnel_domain "$domain" || return 1
+    local ep_norm path_enc dom_enc
+    ep_norm=$(_cf_normalize_single_cdn_endpoint "$endpoint" "443") || return 1
+    [ -z "$raw_path" ] && raw_path="/${uuid}-xc"
+    [[ "$raw_path" == /* ]] || raw_path="/${raw_path}"
+    path_enc=$(ech_uri_encode "$raw_path" | sed 's/%2F/\//gi')
+    dom_enc=$(ech_uri_encode "$domain")
+    printf 'vless://%s@%s?encryption=none&security=tls&sni=%s&host=%s&type=xhttp&path=%s&mode=auto%s#%s\n' \
+        "$uuid" "$ep_norm" "$dom_enc" "$dom_enc" "$path_enc" "$ech_qs" "$remark"
+}
+
 load_tunnel_meta
 
 load_ech_meta() {
@@ -121,10 +363,10 @@ load_ech_meta() {
     HY2_ECH_DISABLED="0"
     if [ -f "$ECH_CONF" ]; then
         local en cfg d_dis h_dis
-        en=$(grep -E '^CF_ECH_ENABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        cfg=$(grep -E '^CF_ECH_CONFIG=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        d_dis=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
-        h_dis=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r")
+        en=$(grep -E '^CF_ECH_ENABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
+        cfg=$(grep -E '^CF_ECH_CONFIG=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
+        d_dis=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
+        h_dis=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
         [ -n "$en" ] && CF_ECH_ENABLED="$en"
         [ -n "$cfg" ] && CF_ECH_CONFIG="$cfg"
         [ -n "$d_dis" ] && DIRECT_ECH_DISABLED="$d_dis"
@@ -179,19 +421,54 @@ get_inbound_field() {
     else
         case "$field" in
             uuid)
-                grep -oE '"id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]{36}"' "$CONFIG" 2>/dev/null | head -n1 | grep -oE '[0-9a-fA-F-]{36}'
+                grep -oE '"id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]{36}"' "$CONFIG" 2>/dev/null | head -n1 | grep -oE '[0-9a-fA-F-]{36}' || true
                 ;;
             cert)
-                grep -oE '"certificateFile"[[:space:]]*:[[:space:]]*"[^"]+"' "$CONFIG" 2>/dev/null | head -n1 | cut -d'"' -f4
+                grep -oE '"certificateFile"[[:space:]]*:[[:space:]]*"[^"]+"' "$CONFIG" 2>/dev/null | head -n1 | cut -d'"' -f4 || true
                 ;;
-            port|path)
-                awk -v tag="\"$tag\"" -v key="\"$field\"" '
-                    $0 ~ tag { found=1; depth=1; next }
+            port)
+                awk -v tag="\"$tag\"" '
+                    index($0, tag) > 0 {
+                        found=1
+                        line=substr($0, index($0, tag) + length(tag))
+                        if (match(line, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                            val=substr(line, RSTART, RLENGTH)
+                            sub(/.*:[[:space:]]*/, "", val)
+                            print val
+                            exit
+                        }
+                        next
+                    }
                     found {
-                        if ($0 ~ key "[[:space:]]*:") {
-                            val=$0
-                            sub(/^[^:]*:[[:space:]]*/, "", val)
-                            gsub(/[",[:space:]]/, "", val)
+                        if (match($0, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                            val=substr($0, RSTART, RLENGTH)
+                            sub(/.*:[[:space:]]*/, "", val)
+                            print val
+                            exit
+                        }
+                        if ($0 ~ /"tag"[[:space:]]*:/) { exit }
+                    }
+                ' "$CONFIG" 2>/dev/null
+                ;;
+            path)
+                awk -v tag="\"$tag\"" '
+                    index($0, tag) > 0 {
+                        found=1
+                        line=substr($0, index($0, tag) + length(tag))
+                        if (match(line, /"path"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                            val=substr(line, RSTART, RLENGTH)
+                            sub(/^"path"[[:space:]]*:[[:space:]]*"/, "", val)
+                            sub(/"$/, "", val)
+                            print val
+                            exit
+                        }
+                        next
+                    }
+                    found {
+                        if (match($0, /"path"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+                            val=substr($0, RSTART, RLENGTH)
+                            sub(/^"path"[[:space:]]*:[[:space:]]*"/, "", val)
+                            sub(/"$/, "", val)
                             print val
                             exit
                         }
@@ -310,16 +587,17 @@ show_info() {
 
     # ---------------- 容器/隧道穿透模式 ----------------
     if [ "$TUNNEL_MODE" = "1" ]; then
-        local path_xc port_local domain warp_desc
+        local path_xc port_local domain_disp warp_desc domain_ok=0
         path_xc=$(get_inbound_field "xhttp-tunnel-in" "path")
         [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
         port_local=$(get_inbound_field "xhttp-tunnel-in" "port")
         [ -z "$port_local" ] && port_local="$CF_LOCAL_PORT"
 
-        if [ -n "$CF_TUNNEL_DOMAIN" ]; then
-            domain="$CF_TUNNEL_DOMAIN"
+        if is_valid_cf_tunnel_domain "$CF_TUNNEL_DOMAIN"; then
+            domain_ok=1
+            domain_disp="${CYAN}${CF_TUNNEL_DOMAIN}${PLAIN}"
         else
-            domain=$(fetch_public_ip)
+            domain_disp="${RED}${CF_TUNNEL_DOMAIN:-未绑定有效域名} (请执行 xm 8 配置合法域名)${PLAIN}"
         fi
 
         if [ "$WARP_ENABLED" = "1" ]; then
@@ -334,25 +612,50 @@ show_info() {
             cf_ech_state="${GREEN}已开启${PLAIN} (${CYAN}${CF_ECH_CONFIG}${PLAIN})"
         fi
 
+        local -a _tun_eps=()
+        local _ep
+        while IFS= read -r _ep; do
+            [ -n "$_ep" ] && _tun_eps+=("$_ep")
+        done < <(cf_iter_cdn_endpoints 443)
+        local _cdn_disp="${_tun_eps[*]}"
+        [ -z "${CF_CDN_ENDPOINTS:-}" ] && _cdn_disp="${_tun_eps[0]} (默认，可通过 xm 8 -> cdn 自定义优选 IP/域名)"
+
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "  运行模式      : ${CYAN}容器/NAT 穿透模式 (Cloudflare Tunnel 隧道入栈)${PLAIN}"
         echo -e "  Xray 服务状态 : $x_status"
         echo -e "  隧道服务状态  : $cf_status"
         echo -e "  隧道回源协议  : ${CYAN}$(cf_tunnel_proto_label)${PLAIN}"
         echo -e "  分流出站配置  : $warp_desc"
-        echo -e "  隧道绑定域名  : ${CYAN}${domain}${PLAIN}"
+        echo -e "  隧道绑定域名  : ${domain_disp}"
+        echo -e "  优选连接地址  : ${CYAN}${_cdn_disp}${PLAIN}"
         echo -e "  本地监听端口  : ${CYAN}127.0.0.1:${port_local}${PLAIN} (免证书/本地回环)"
         echo -e "  用户 UUID     : ${CYAN}${uuid}${PLAIN}"
         echo -e "  优选 ECH 订阅 : ${cf_ech_state}"
         echo -e "${BLUE}====================================================================${PLAIN}"
-        echo -e "${GREEN}🌐 节点：【VLESS - XHTTP - Cloudflare 优选节点】${PLAIN}(免公网端口/全CDN加速/抗封锁)"
-        echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${domain}&host=${domain}&type=xhttp&path=${path_xc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选${PLAIN}"
+        if [ "$domain_ok" -eq 1 ]; then
+            echo -e "${GREEN}🌐 节点：【VLESS - XHTTP - Cloudflare 优选节点】${PLAIN}(免公网端口/全CDN加速/抗封锁)"
+            local _idx=1 _total="${#_tun_eps[@]}" _rem _uri _tag
+            for _ep in "${_tun_eps[@]}"; do
+                if [ "$_total" -gt 1 ]; then
+                    _tag=$(printf '%s' "$_ep" | tr -d '[]' | tr ':' '-')
+                    _rem="XHTTP-CF-Tunnel-优选-${_idx}-${_tag}"
+                else
+                    _rem="XHTTP-CF-Tunnel-优选"
+                fi
+                _uri=$(_build_cf_tunnel_vless_uri "$uuid" "$_ep" "$CF_TUNNEL_DOMAIN" "$path_xc" "$cf_ech_qs" "$_rem") && echo -e "${YELLOW}${_uri}${PLAIN}"
+                _idx=$((_idx + 1))
+            done
+        else
+            echo -e "${RED}⚠️ 尚未配置合法的 Cloudflare 隧道域名（禁止使用裸 IP 作为 CDN SNI），无法生成可用链接！${PLAIN}"
+            echo -e "${YELLOW}👉 请运行 'xm 8' (或 'xm tunnel') 绑定有效隧道域名后重试。${PLAIN}"
+        fi
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "💡 ${CYAN}优选节点使用贴士：${PLAIN}"
-        echo -e "  1. 链接地址默认为 ${GREEN}${CDN_HOST}${PLAIN}，导入客户端后可替换为任意 Cloudflare 优选 IP/优选域名。"
-        echo -e "  2. 确保 Cloudflare Zero Trust 中已为 ${CYAN}${domain}${PLAIN} 配置 Public Hostname 指向："
-        echo -e "     - Service Type : ${GREEN}HTTP${PLAIN}"
-        echo -e "     - URL          : ${GREEN}127.0.0.1:${port_local}${PLAIN} (或 localhost:${port_local})"
+        echo -e "  1. 可执行 ${GREEN}xm 8${PLAIN} (${GREEN}xm tunnel cdn${PLAIN}) 自定义与实测多个 Cloudflare 优选 IP/域名及端口（如 443/2053/8443）。"
+        echo -e "  2. 确保 Cloudflare Zero Trust 中已为 ${CYAN}${CF_TUNNEL_DOMAIN:-隧道域名}${PLAIN} 配置 Public Hostname 指向："
+        echo -e "     - Service Type : ${GREEN}HTTP${PLAIN} ${YELLOW}(勿选 HTTPS，且切勿开启 HTTP2 connection)${PLAIN}"
+        echo -e "     - URL          : ${GREEN}127.0.0.1:${port_local}${PLAIN} ${YELLOW}(请填 127.0.0.1，勿填 localhost 以免触发 IPv6 [::1] 拒连)${PLAIN}"
+        echo -e "  3. 一键导出订阅: ${GREEN}xm sub${PLAIN} (Clash.Meta/Mihomo 等非 Xray 内核客户端可用 ${GREEN}xm sub --no-ech${PLAIN})"
         echo -e "${BLUE}====================================================================${PLAIN}"
         return 0
     fi
@@ -452,8 +755,10 @@ show_info() {
     echo -e "  TLS ECH 状态  : 直连[${ech_dir_txt}] | Hy2[${ech_hy2_txt}] | 优选[${ech_cf_txt}]"
     echo -e "  分流出站配置  : ${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out | 其余 -> direct${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
+    local cdn_host_url
+    cdn_host_url=$(format_host_for_url "${CDN_HOST:-www.shopify.com}")
     echo -e "${GREEN}🌐 节点 1：【VLESS - XHTTP - CDN 优选节点】${PLAIN}(防封/CDN加速)"
-    echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify${PLAIN}"
+    echo -e "${YELLOW}vless://${uuid}@${cdn_host_url}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify${PLAIN}"
     echo -e "--------------------------------------------------"
     echo -e "${GREEN}🛡️ 节点 2：【VLESS - XHTTP - TCP ${port_xc} 直连】${PLAIN}(无 CDN 延迟损耗)"
     echo -e "${YELLOW}vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls${dir_sni_qs}&type=xhttp&path=${path_xc_enc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}${PLAIN}"
@@ -463,14 +768,29 @@ show_info() {
     if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ -n "$path_xt" ]; then
         [ -z "$path_xt" ] && path_xt="/${uuid}-xt"
         [ -z "$port_xt" ] && port_xt="${CF_LOCAL_PORT:-8080}"
-        local tun_dom="${CF_TUNNEL_DOMAIN:-${sni_eff}}"
-        local path_xt_enc tun_dom_enc
-        path_xt_enc=$(ech_uri_encode "$path_xt" | sed 's/%2F/\//gi')
-        tun_dom_enc=$(ech_uri_encode "$tun_dom")
         echo -e "--------------------------------------------------"
         echo -e "${GREEN}☁️  节点 4：【VLESS - XHTTP - Cloudflare Tunnel 优选】${PLAIN}(免端口/内网回源)"
-        echo -e "${YELLOW}vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${tun_dom_enc}&host=${tun_dom_enc}&type=xhttp&path=${path_xt_enc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选${PLAIN}"
-        echo -e "  💡 Zero Trust Public Hostname (${CYAN}${tun_dom}${PLAIN}) 请指向: ${GREEN}HTTP -> 127.0.0.1:${port_xt}${PLAIN}"
+        if is_valid_cf_tunnel_domain "$CF_TUNNEL_DOMAIN"; then
+            local -a _tun_eps=()
+            local _ep _idx=1 _total _rem _uri _tag
+            while IFS= read -r _ep; do
+                [ -n "$_ep" ] && _tun_eps+=("$_ep")
+            done < <(cf_iter_cdn_endpoints 443)
+            _total="${#_tun_eps[@]}"
+            for _ep in "${_tun_eps[@]}"; do
+                if [ "$_total" -gt 1 ]; then
+                    _tag=$(printf '%s' "$_ep" | tr -d '[]' | tr ':' '-')
+                    _rem="XHTTP-CF-Tunnel-优选-${_idx}-${_tag}"
+                else
+                    _rem="XHTTP-CF-Tunnel-优选"
+                fi
+                _uri=$(_build_cf_tunnel_vless_uri "$uuid" "$_ep" "$CF_TUNNEL_DOMAIN" "$path_xt" "$cf_ech_qs" "$_rem") && echo -e "${YELLOW}${_uri}${PLAIN}"
+                _idx=$((_idx + 1))
+            done
+            echo -e "  💡 Zero Trust Public Hostname (${CYAN}${CF_TUNNEL_DOMAIN}${PLAIN}) 请指向: ${GREEN}HTTP -> 127.0.0.1:${port_xt}${PLAIN} ${YELLOW}(勿填 localhost / 勿开启 HTTP2 connection)${PLAIN}"
+        else
+            echo -e "  ${RED}⚠️ 附加隧道尚未绑定合法域名 (${CF_TUNNEL_DOMAIN:-未设置})，请运行 'xm 8' 更新绑定域名以生成有效隧道节点！${PLAIN}"
+        fi
     fi
     local hy2_uri hy2_port
     hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
@@ -482,10 +802,11 @@ show_info() {
         echo -e "${YELLOW}${hy2_uri}${PLAIN}"
     fi
     echo -e "${BLUE}==================================================${PLAIN}"
-    echo -e "💡 一键导入全部节点: 执行 ${GREEN}xm sub${PLAIN} 获取合并 Base64 订阅串（粘贴一次导入全部节点）"
+    echo -e "💡 一键导入全部节点: 执行 ${GREEN}xm sub${PLAIN} 获取合并 Base64 订阅串（Clash.Meta/Mihomo 可用 ${GREEN}xm sub --no-ech${PLAIN}）"
 }
 
 collect_share_uris() {
+    local no_ech="${1:-0}"
     [ -f "$CONFIG" ] || return 1
     load_tunnel_meta
     load_ech_meta
@@ -493,22 +814,34 @@ collect_share_uris() {
     local uuid cf_ech_qs=""
     uuid=$(get_inbound_field "" "uuid")
     [ -n "$uuid" ] || return 1
-    if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
+    if [ "$no_ech" != "1" ] && [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
         cf_ech_qs="&ech=$(ech_uri_encode "$CF_ECH_CONFIG")"
     fi
 
     if [ "$TUNNEL_MODE" = "1" ]; then
-        local path_xc path_xc_enc domain domain_enc
+        local path_xc
         path_xc=$(get_inbound_field "xhttp-tunnel-in" "path")
         [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
-        path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
-        if [ -n "$CF_TUNNEL_DOMAIN" ]; then
-            domain="$CF_TUNNEL_DOMAIN"
-        else
-            domain=$(fetch_public_ip)
+        if ! is_valid_cf_tunnel_domain "$CF_TUNNEL_DOMAIN"; then
+            echo -e "${RED}❌ 尚未配置合法的 Cloudflare 隧道绑定域名 (${CF_TUNNEL_DOMAIN:-空})，请先执行 'xm 8' 绑定域名！${PLAIN}" >&2
+            return 1
         fi
-        domain_enc=$(ech_uri_encode "$domain")
-        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${domain_enc}&host=${domain_enc}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
+        local -a _tun_eps=()
+        local _ep _idx=1 _total _rem _tag
+        while IFS= read -r _ep; do
+            [ -n "$_ep" ] && _tun_eps+=("$_ep")
+        done < <(cf_iter_cdn_endpoints 443)
+        _total="${#_tun_eps[@]}"
+        for _ep in "${_tun_eps[@]}"; do
+            if [ "$_total" -gt 1 ]; then
+                _tag=$(printf '%s' "$_ep" | tr -d '[]' | tr ':' '-')
+                _rem="XHTTP-CF-Tunnel-优选-${_idx}-${_tag}"
+            else
+                _rem="XHTTP-CF-Tunnel-优选"
+            fi
+            _build_cf_tunnel_vless_uri "$uuid" "$_ep" "$CF_TUNNEL_DOMAIN" "$path_xc" "$cf_ech_qs" "$_rem"
+            _idx=$((_idx + 1))
+        done
         return 0
     fi
 
@@ -548,62 +881,113 @@ collect_share_uris() {
     path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
 
     local tcp_ech_keys h3_ech_keys tcp_ech_cfg="" h3_ech_cfg="" direct_tcp_ech_qs="" direct_h3_ech_qs=""
-    tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
-    h3_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
-    if [ -n "$tcp_ech_keys" ]; then
-        tcp_ech_cfg=$(ech_derive_config_list "$tcp_ech_keys" 2>/dev/null || true)
-        [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(ech_uri_encode "$tcp_ech_cfg")"
-    fi
-    if [ -n "$h3_ech_keys" ]; then
-        if [ "$h3_ech_keys" = "$tcp_ech_keys" ] && [ -n "$tcp_ech_cfg" ]; then
-            h3_ech_cfg="$tcp_ech_cfg"
-        else
-            h3_ech_cfg=$(ech_derive_config_list "$h3_ech_keys" 2>/dev/null || true)
+    if [ "$no_ech" != "1" ]; then
+        tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
+        h3_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
+        if [ -n "$tcp_ech_keys" ]; then
+            tcp_ech_cfg=$(ech_derive_config_list "$tcp_ech_keys" 2>/dev/null || true)
+            [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(ech_uri_encode "$tcp_ech_cfg")"
         fi
-        [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
+        if [ -n "$h3_ech_keys" ]; then
+            if [ "$h3_ech_keys" = "$tcp_ech_keys" ] && [ -n "$tcp_ech_cfg" ]; then
+                h3_ech_cfg="$tcp_ech_cfg"
+            else
+                h3_ech_cfg=$(ech_derive_config_list "$h3_ech_keys" 2>/dev/null || true)
+            fi
+            [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
+        fi
     fi
 
-    echo "vless://${uuid}@${CDN_HOST}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify"
+    local cdn_host_url
+    cdn_host_url=$(format_host_for_url "${CDN_HOST:-www.shopify.com}")
+    echo "vless://${uuid}@${cdn_host_url}:${port_xc}?encryption=none&security=tls&sni=${cdn_sni}&host=${cdn_sni}&type=xhttp&path=${path_xc_enc}&mode=auto${cf_ech_qs}#XHTTP-CDN-Shopify"
     echo "vless://${uuid}@${node_addr}:${port_xc}?encryption=none&security=tls${dir_sni_qs}&type=xhttp&path=${path_xc_enc}&mode=auto${direct_tcp_ech_qs}#XHTTP-TCP-Direct-${port_xc}"
     echo "vless://${uuid}@${node_addr}:${port_h3}?encryption=none&security=tls${dir_sni_qs}&alpn=h3&type=xhttp&path=${path_h3_enc}&mode=auto${direct_h3_ech_qs}#XHTTP-H3-Direct-${port_h3}"
     if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ -n "$path_xt" ]; then
         [ -z "$path_xt" ] && path_xt="/${uuid}-xt"
-        local tun_dom="${CF_TUNNEL_DOMAIN:-${sni_eff}}" path_xt_enc tun_dom_enc
-        path_xt_enc=$(ech_uri_encode "$path_xt" | sed 's/%2F/\//gi')
-        tun_dom_enc=$(ech_uri_encode "$tun_dom")
-        echo "vless://${uuid}@${CDN_HOST}:443?encryption=none&security=tls&sni=${tun_dom_enc}&host=${tun_dom_enc}&type=xhttp&path=${path_xt_enc}&mode=auto${cf_ech_qs}#XHTTP-CF-Tunnel-优选"
+        if is_valid_cf_tunnel_domain "$CF_TUNNEL_DOMAIN"; then
+            local -a _tun_eps=()
+            local _ep _idx=1 _total _rem _tag
+            while IFS= read -r _ep; do
+                [ -n "$_ep" ] && _tun_eps+=("$_ep")
+            done < <(cf_iter_cdn_endpoints 443)
+            _total="${#_tun_eps[@]}"
+            for _ep in "${_tun_eps[@]}"; do
+                if [ "$_total" -gt 1 ]; then
+                    _tag=$(printf '%s' "$_ep" | tr -d '[]' | tr ':' '-')
+                    _rem="XHTTP-CF-Tunnel-优选-${_idx}-${_tag}"
+                else
+                    _rem="XHTTP-CF-Tunnel-优选"
+                fi
+                _build_cf_tunnel_vless_uri "$uuid" "$_ep" "$CF_TUNNEL_DOMAIN" "$path_xt" "$cf_ech_qs" "$_rem"
+                _idx=$((_idx + 1))
+            done
+        fi
     fi
     local hy2_uri
     hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
-    [ -n "$hy2_uri" ] && echo "$hy2_uri"
+    if [ -n "$hy2_uri" ]; then
+        if [ "$no_ech" = "1" ]; then
+            hy2_uri=$(printf '%s\n' "$hy2_uri" | sed -E 's/\?ech=[^&#]*&/?/; s/\?ech=[^&#]*(#|$)/\1/; s/&ech=[^&#]*//g')
+        fi
+        echo "$hy2_uri"
+    fi
     return 0
 }
 
 show_sub() {
-    local fmt="${1:-}"
+    local fmt="" no_ech=0 _arg
+    for _arg in "$@"; do
+        case "$_arg" in
+            "") ;;
+            --no-ech|--no-cf-ech|no-ech)
+                no_ech=1
+                ;;
+            raw|--raw|plain)
+                fmt="raw"
+                ;;
+            base64|b64|--b64|-q)
+                fmt="base64"
+                ;;
+            info|show)
+                fmt="info"
+                ;;
+            help|-h|--help)
+                echo "用法: xm sub [base64|raw] [--no-ech]"
+                return 0
+                ;;
+            *)
+                echo "用法: xm sub [base64|raw] [--no-ech]"
+                return 1
+                ;;
+        esac
+    done
+
     if [ ! -f "$CONFIG" ]; then
         echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先安装 Xray！${PLAIN}" >&2
         return 1
     fi
     local uris count b64
-    if ! uris=$(collect_share_uris) || [ -z "$uris" ]; then
+    if ! uris=$(collect_share_uris "$no_ech") || [ -z "$uris" ]; then
         echo -e "${RED}❌ 未能从 $CONFIG 提取有效节点分享链接！${PLAIN}" >&2
         return 1
     fi
     b64=$(printf '%s\n' "$uris" | base64 | tr -d ' \r\n')
     case "$fmt" in
-        raw|--raw|plain)
+        raw)
             printf '%s\n' "$uris"
             return 0
             ;;
-        base64|b64|--b64|-q)
+        base64)
             printf '%s\n' "$b64"
             return 0
             ;;
-        ""|info|show)
+        ""|info)
             count=$(printf '%s\n' "$uris" | grep -c . || echo 0)
+            local ech_badge=""
+            [ "$no_ech" -eq 1 ] && ech_badge=" | 已剥离 &ech= (兼容 Clash.Meta/Mihomo)"
             echo -e "${BLUE}====================================================================${PLAIN}"
-            echo -e "${GREEN}          Xray 全节点聚合订阅导出 (共 ${count} 个活跃节点)          ${PLAIN}"
+            echo -e "${GREEN}      Xray 全节点聚合订阅导出 (共 ${count} 个活跃节点${ech_badge})      ${PLAIN}"
             echo -e "${BLUE}====================================================================${PLAIN}"
             echo -e "${CYAN}[1] 原始节点链接列表 (每行一条):${PLAIN}"
             echo -e "${YELLOW}${uris}${PLAIN}"
@@ -611,12 +995,8 @@ show_sub() {
             echo -e "${CYAN}[2] 一键聚合 Base64 订阅串 (整段复制后在客户端粘贴即可一次导入全部节点):${PLAIN}"
             echo -e "${GREEN}${b64}${PLAIN}"
             echo -e "${BLUE}====================================================================${PLAIN}"
-            echo -e "💡 纯文本输出参数: ${CYAN}xm sub base64${PLAIN} (仅输出 Base64) | ${CYAN}xm sub raw${PLAIN} (仅输出原始链接)"
+            echo -e "💡 纯文本输出参数: ${CYAN}xm sub base64 [--no-ech]${PLAIN} | ${CYAN}xm sub raw [--no-ech]${PLAIN}"
             return 0
-            ;;
-        *)
-            echo "用法: xm sub [base64|raw]"
-            return 1
             ;;
     esac
 }
@@ -624,22 +1004,102 @@ show_sub() {
 ensure_tunnel_env_file() {
     if [ -n "$TUNNEL_TOKEN" ] && [ ! -f "$TUNNEL_ENV" ]; then
         mkdir -p "$(dirname "$TUNNEL_ENV")"
-        printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" > "$TUNNEL_ENV"
-        chmod 600 "$TUNNEL_ENV"
+        local tmp_env
+        tmp_env=$(umask 077 && mktemp "${TUNNEL_ENV}.XXXXXX") || return 1
+        ( umask 077 && printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" > "$tmp_env" )
+        chmod 600 "$tmp_env" 2>/dev/null || true
+        mv -f "$tmp_env" "$TUNNEL_ENV"
+    elif [ -f "$TUNNEL_ENV" ]; then
+        chmod 600 "$TUNNEL_ENV" 2>/dev/null || true
     fi
 }
 
 start_cloudflared_container() {
     ensure_tunnel_env_file
-    local proto="${CF_TUNNEL_PROTOCOL:-auto}"
-    case "$proto" in http2|quic|auto) ;; *) proto="auto" ;; esac
-    if [ -f "$TUNNEL_ENV" ]; then
-        ( set -a; . "$TUNNEL_ENV"; exec nohup "$CF_BIN" tunnel --no-autoupdate --edge-ip-version auto --protocol "$proto" --loglevel warn run ) >/var/log/cloudflared.log 2>&1 &
+    local tok="" proto ip_ver mport="${CF_METRICS_PORT:-43121}" log_file="/var/log/cloudflared.log" log_sz=0
+    tok=$(_extract_tunnel_env_token "$TUNNEL_ENV")
+    [ -z "$tok" ] && tok="${TUNNEL_TOKEN:-}"
+    [ -n "$tok" ] || return 1
+    [[ "$tok" =~ ^[A-Za-z0-9+/=_-]+$ ]] || return 1
+
+    proto=$(_cf_core_effective_proto)
+    ip_ver=$(_cf_core_effective_ip_ver)
+    [[ "$mport" =~ ^[0-9]+$ ]] && [ "$mport" -ge 1 ] && [ "$mport" -le 65535 ] || mport="43121"
+
+    mkdir -p /var/log 2>/dev/null || true
+    if [ -f "$log_file" ]; then
+        log_sz=$(wc -c < "$log_file" 2>/dev/null || echo 0)
+        if [[ "$log_sz" =~ ^[0-9]+$ ]] && [ "$log_sz" -gt 2097152 ]; then
+            local tmp_log
+            tmp_log=$(umask 077 && mktemp "${log_file}.XXXXXX" 2>/dev/null || true)
+            if [ -n "$tmp_log" ]; then
+                tail -c 524288 "$log_file" > "$tmp_log" 2>/dev/null || true
+                chmod 600 "$tmp_log" 2>/dev/null || true
+                mv -f "$tmp_log" "$log_file" 2>/dev/null || rm -f "$tmp_log"
+            fi
+        fi
+    else
+        ( umask 077 && : > "$log_file" ) 2>/dev/null || true
     fi
+    chmod 600 "$log_file" 2>/dev/null || true
+
+    if [ -x /etc/init.d/cloudflared ] && command -v rc-service >/dev/null 2>&1 && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+        rc-service cloudflared restart >/dev/null 2>&1 && return 0
+    fi
+
+    env TUNNEL_TOKEN="$tok" nohup "$CF_BIN" tunnel --no-autoupdate \
+        --edge-ip-version "$ip_ver" --protocol "$proto" \
+        --grace-period 4s --metrics "127.0.0.1:${mport}" \
+        --loglevel info run </dev/null >>"$log_file" 2>&1 &
+}
+
+_sync_and_run_systemd_cloudflared() {
+    local act="${1:-restart}"
+    ensure_tunnel_env_file
+    local unit="/etc/systemd/system/cloudflared.service"
+    local eff_proto eff_ipv eff_mport="${CF_METRICS_PORT:-43121}" need_sync=0
+    eff_proto=$(_cf_core_effective_proto)
+    eff_ipv=$(_cf_core_effective_ip_ver)
+    [[ "$eff_mport" =~ ^[0-9]+$ ]] || eff_mport="43121"
+
+    if [ ! -f "$unit" ]; then
+        need_sync=1
+    elif _cf_core_is_managed_unit; then
+        grep -qE -- "--protocol[=[:space:]]+${eff_proto}([[:space:]]|$)" "$unit" 2>/dev/null || need_sync=1
+        grep -qE -- "--edge-ip-version[=[:space:]]+${eff_ipv}([[:space:]]|$)" "$unit" 2>/dev/null || need_sync=1
+        grep -qE -- "--metrics[=[:space:]]+127\.0\.0\.1:${eff_mport}([[:space:]]|$)" "$unit" 2>/dev/null || need_sync=1
+    fi
+    if [ "$need_sync" -eq 1 ] && declare -F write_cloudflared_unit_local >/dev/null 2>&1; then
+        if [ ! -f "$unit" ] || _cf_core_is_managed_unit; then
+            write_cloudflared_unit_local "$eff_proto"
+            systemctl daemon-reload
+        fi
+    fi
+
+    systemctl reset-failed cloudflared >/dev/null 2>&1 || true
+    if ! systemctl "$act" --no-block cloudflared 2>/dev/null; then
+        return 1
+    fi
+    local _i _st=""
+    for _i in $(seq 1 12); do
+        if curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${eff_mport}/ready" >/dev/null 2>&1 || \
+           systemctl is-active --quiet cloudflared 2>/dev/null; then
+            return 0
+        fi
+        _st=$(systemctl show -p ActiveState --value cloudflared 2>/dev/null || true)
+        if [ "$_i" -ge 3 ] && { [ "$_st" = "failed" ] || [ "$_st" = "inactive" ]; }; then
+            return 1
+        fi
+        sleep 0.5
+    done
+    systemctl is-active --quiet cloudflared 2>/dev/null
 }
 
 stop_proc_graceful() {
     local proc_name="$1" i
+    if [ "$proc_name" = "cloudflared" ] && [ -x /etc/init.d/cloudflared ] && command -v rc-service >/dev/null 2>&1 && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+        rc-service cloudflared stop >/dev/null 2>&1 || true
+    fi
     pkill -x "$proc_name" 2>/dev/null || true
     for i in $(seq 1 25); do
         is_proc_alive "$proc_name" || return 0
@@ -666,16 +1126,14 @@ start_xray() {
             return 1
         fi
         if is_tunnel_active; then
-            ensure_tunnel_env_file
-            systemctl reset-failed cloudflared >/dev/null 2>&1 || true
-            if ! systemctl start cloudflared || ! { sleep 1; systemctl is-active --quiet cloudflared; }; then
-                echo -e "${YELLOW}⚠️ Xray 已启动，但 cloudflared 隧道启动异常，最近日志：${PLAIN}"
-                journalctl -u cloudflared -n 10 --no-pager 2>/dev/null || true
+            if ! _sync_and_run_systemd_cloudflared start; then
+                echo -e "${YELLOW}⚠️ Xray 已启动，但 cloudflared 隧道尚未就绪或启动异常，最近日志：${PLAIN}"
+                journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
             fi
         fi
     else
         if ! is_proc_alive xray; then
-            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" >/var/log/xray.log 2>&1 &
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" </dev/null >/var/log/xray.log 2>&1 &
         fi
         if is_tunnel_active && ! is_proc_alive cloudflared; then
             start_cloudflared_container
@@ -688,7 +1146,7 @@ start_xray() {
         fi
         if is_tunnel_active && ! is_proc_alive cloudflared; then
             echo -e "${YELLOW}⚠️ Xray 已启动，但 cloudflared 进程未运行，最近日志：${PLAIN}"
-            tail -n 10 /var/log/cloudflared.log 2>/dev/null || true
+            tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
         fi
     fi
     echo -e "${GREEN}✅ 服务已启动！${PLAIN}"
@@ -698,12 +1156,16 @@ stop_xray() {
     load_tunnel_meta
     if is_systemd; then
         systemctl stop xray 2>/dev/null || true
-        is_tunnel_active && systemctl stop cloudflared 2>/dev/null || true
+        if is_tunnel_active || _cf_core_is_managed_unit; then
+            systemctl stop cloudflared 2>/dev/null || true
+        fi
     else
         mkdir -p /etc/xray 2>/dev/null || true
         : > /etc/xray/.stopped 2>/dev/null || true
         stop_proc_graceful xray
-        stop_proc_graceful cloudflared
+        if is_tunnel_active || [ -f "$TUNNEL_CONF" ] || [ -f "$TUNNEL_ENV" ]; then
+            stop_proc_graceful cloudflared
+        fi
     fi
     echo -e "${YELLOW}⏸️ 服务已停止！${PLAIN}"
 }
@@ -724,7 +1186,7 @@ restart_xray_only() {
         fi
     else
         stop_proc_graceful xray
-        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" >/var/log/xray.log 2>&1 &
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" </dev/null >/var/log/xray.log 2>&1 &
         sleep 1
         if ! is_proc_alive xray; then
             echo -e "${RED}❌ Xray 进程重启失败，最近日志：${PLAIN}"
@@ -751,18 +1213,21 @@ restart_xray() {
             return 1
         fi
         if is_tunnel_active; then
-            ensure_tunnel_env_file
-            systemctl reset-failed cloudflared >/dev/null 2>&1 || true
-            if ! systemctl restart cloudflared || ! { sleep 1; systemctl is-active --quiet cloudflared; }; then
-                echo -e "${YELLOW}⚠️ Xray 已重启，但 cloudflared 隧道重启异常，最近日志：${PLAIN}"
-                journalctl -u cloudflared -n 10 --no-pager 2>/dev/null || true
+            if ! _sync_and_run_systemd_cloudflared restart; then
+                echo -e "${YELLOW}⚠️ Xray 已重启，但 cloudflared 隧道重启异常或尚未就绪，最近日志：${PLAIN}"
+                journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
             fi
         fi
     else
+        mkdir -p /etc/xray 2>/dev/null || true
+        printf '%s\n' "$$" > /etc/xray/.cf_maint.lock 2>/dev/null || true
         stop_proc_graceful xray
-        stop_proc_graceful cloudflared
-        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" >/var/log/xray.log 2>&1 &
+        if is_tunnel_active || [ -f "$TUNNEL_CONF" ] || [ -f "$TUNNEL_ENV" ]; then
+            stop_proc_graceful cloudflared
+        fi
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -c "$CONFIG" </dev/null >/var/log/xray.log 2>&1 &
         is_tunnel_active && start_cloudflared_container
+        rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
         sleep 1
         if ! is_proc_alive xray; then
             echo -e "${RED}❌ Xray 进程重启失败，最近日志：${PLAIN}"
@@ -771,7 +1236,7 @@ restart_xray() {
         fi
         if is_tunnel_active && ! is_proc_alive cloudflared; then
             echo -e "${YELLOW}⚠️ Xray 已重启，但 cloudflared 进程未运行，最近日志：${PLAIN}"
-            tail -n 10 /var/log/cloudflared.log 2>/dev/null || true
+            tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
         fi
     fi
     echo -e "${GREEN}✅ 服务已成功重启！${PLAIN}"
@@ -781,7 +1246,7 @@ status_xray() {
     load_tunnel_meta
     if is_systemd; then
         echo -e "${CYAN}>>> Xray 服务状态 (Systemd):${PLAIN}"
-        systemctl status xray --no-pager
+        systemctl status xray --no-pager || true
         if is_tunnel_active; then
             echo -e "\n${CYAN}>>> Cloudflare Tunnel 状态 (Systemd):${PLAIN}"
             systemctl status cloudflared --no-pager || true
@@ -797,7 +1262,15 @@ status_xray() {
         [ -n "$live_x" ] && echo "$live_x" || echo "xray 未运行"
         if is_tunnel_active; then
             live_cf=$(list_live_procs cloudflared)
-            [ -n "$live_cf" ] && echo "$live_cf" || echo "cloudflared 未运行"
+            if [ -n "$live_cf" ]; then
+                echo "$live_cf"
+            else
+                echo "cloudflared 未运行"
+                if [ -s /var/log/cloudflared.log ]; then
+                    echo -e "\n${YELLOW}>>> cloudflared 最近错误日志:${PLAIN}"
+                    tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
+                fi
+            fi
         fi
         echo -e "\n${CYAN}>>> 本地监听端口:${PLAIN}"
         if command -v ss >/dev/null 2>&1; then
@@ -810,35 +1283,82 @@ status_xray() {
     fi
 }
 
+_follow_log_safe_int() {
+    local _prev_int
+    _prev_int=$(trap -p INT 2>/dev/null || true)
+    trap ':' INT
+    ( trap ':' INT; "$@" ) || true
+    if [ -n "$_prev_int" ]; then
+        eval "$_prev_int"
+    else
+        trap - INT
+    fi
+}
+
 show_log() {
+    local target="${1:-}"
     load_tunnel_meta
+
+    case "$(printf '%s' "$target" | tr '[:upper:]' '[:lower:]')" in
+        help|-h|--help)
+            echo "用法: xm log [xray|tunnel]"
+            return 0
+            ;;
+        "" ) ;;
+        xray|x|1) target="xray" ;;
+        tunnel|cf|cloudflared|2) target="tunnel" ;;
+        *)
+            echo "用法: xm log [xray|tunnel]"
+            return 1
+            ;;
+    esac
+
+    if [ -z "$target" ]; then
+        if is_tunnel_active; then
+            local log_choice=""
+            echo -e "请选择要查看的日志："
+            echo -e " 1) Xray 运行日志"
+            echo -e " 2) Cloudflare 隧道日志"
+            read_tty -r -p "请输入选项 [1-2, 默认 1]: " log_choice || return 0
+            if [ "$log_choice" = "2" ]; then
+                target="tunnel"
+            else
+                target="xray"
+            fi
+        else
+            target="xray"
+        fi
+    fi
+
+    if [ "$target" = "tunnel" ]; then
+        if ! is_tunnel_active && ! _cf_core_is_managed_unit && [ ! -f /var/log/cloudflared.log ]; then
+            echo -e "${YELLOW}⚠️ 当前尚未开启 Cloudflare Tunnel 隧道服务！${PLAIN}"
+            return 1
+        fi
+        echo -e "${CYAN}>>> 查看 Cloudflare 隧道日志 (按 Ctrl+C 退出实时追踪)...${PLAIN}"
+        if is_systemd; then
+            _follow_log_safe_int journalctl -u cloudflared -f -n 50
+        elif [ -f /var/log/cloudflared.log ]; then
+            _follow_log_safe_int tail -n 50 -f /var/log/cloudflared.log
+        else
+            echo "未找到日志文件 /var/log/cloudflared.log"
+        fi
+        return 0
+    fi
+
     local cur_level="error"
     if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
         cur_level=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null || echo "error")
     fi
     [ "$cur_level" = "error" ] && echo -e "${YELLOW}💡 当前 Xray 日志级别为 error（仅记录报错）；如需看连接记录，可先运行 xm loglevel info。${PLAIN}"
 
-    if is_tunnel_active; then
-        echo -e "请选择要查看的日志："
-        echo -e " 1) Xray 运行日志"
-        echo -e " 2) Cloudflare 隧道日志"
-        read_tty -p "请输入选项 [1-2, 默认 1]: " log_choice
-        if [ "$log_choice" = "2" ]; then
-            echo -e "${CYAN}>>> 查看 Cloudflare 隧道日志 (Ctrl+C 退出)...${PLAIN}"
-            if is_systemd; then
-                journalctl -u cloudflared -f -n 50
-            else
-                tail -n 50 -f /var/log/cloudflared.log 2>/dev/null || echo "未找到日志文件 /var/log/cloudflared.log"
-            fi
-            return
-        fi
-    fi
-
-    echo -e "${CYAN}>>> 查看 Xray 运行日志 (Ctrl+C 退出)...${PLAIN}"
+    echo -e "${CYAN}>>> 查看 Xray 运行日志 (按 Ctrl+C 退出实时追踪)...${PLAIN}"
     if is_systemd; then
-        journalctl -u xray -f -n 50
+        _follow_log_safe_int journalctl -u xray -f -n 50
+    elif [ -f /var/log/xray.log ]; then
+        _follow_log_safe_int tail -n 50 -f /var/log/xray.log
     else
-        tail -n 50 -f /var/log/xray.log 2>/dev/null || echo "未找到日志文件 /var/log/xray.log"
+        echo "未找到日志文件 /var/log/xray.log"
     fi
 }
 
@@ -846,7 +1366,7 @@ set_loglevel() {
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
     local target="${1:-}"
     if [ -z "$target" ]; then
-        read_tty -p "请输入目标日志级别 (error / warning / info / debug): " target
+        read_tty -r -p "请输入目标日志级别 (error / warning / info / debug): " target
     fi
     case "$target" in
         error|warning|info|debug|none) ;;
@@ -925,7 +1445,7 @@ reset_uuid() {
         echo -e "当前 UUID : ${YELLOW}$old_uuid${PLAIN}"
         while true; do
             input=""
-            if ! read_tty -p "请输入自定义 UUID [直接回车随机生成新 UUID，输入 q 取消]: " input; then
+            if ! read_tty -r -p "请输入自定义 UUID [直接回车随机生成新 UUID，输入 q 取消]: " input; then
                 echo -e "${YELLOW}操作已取消。${PLAIN}"
                 return 0
             fi
@@ -954,7 +1474,7 @@ reset_uuid() {
             return 0
         fi
         echo -e "目标 UUID : ${GREEN}$new_uuid${PLAIN} (${mode_desc})"
-        read_tty -p "确认更换 UUID 并自动更新配置与路径？(y/n): " confirm || confirm="n"
+        read_tty -r -p "确认更换 UUID 并自动更新配置与路径？(y/n): " confirm || confirm="n"
     fi
 
     if [[ "$confirm" == "y" || "$confirm" == "Y" ]]; then

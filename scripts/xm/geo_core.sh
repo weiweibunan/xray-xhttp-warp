@@ -18,7 +18,8 @@ upgrade_core() {
     fi
     if [ -n "$cur_ver" ] && [ -n "$latest_tag" ] && [ "v${cur_ver#v}" = "v${latest_tag#v}" ]; then
         echo -e "${GREEN}✅ 当前已是最新版 Xray (${cur_ver})，无需重复升级！${PLAIN}"
-        [ -x "$CF_BIN" ] && upgrade_cloudflared || true
+        load_tunnel_meta
+        is_tunnel_active && [ -x "$CF_BIN" ] && upgrade_cloudflared || true
         return 0
     fi
 
@@ -64,7 +65,8 @@ upgrade_core() {
     restart_xray_only
     echo -e "${GREEN}✅ Xray 内核升级完成！当前版本：${PLAIN}"
     "$XRAY_BIN" version | head -n1
-    [ -x "$CF_BIN" ] && upgrade_cloudflared || true
+    load_tunnel_meta
+    is_tunnel_active && [ -x "$CF_BIN" ] && upgrade_cloudflared || true
 }
 
 upgrade_geo() {

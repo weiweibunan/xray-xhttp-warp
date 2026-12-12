@@ -10,10 +10,23 @@
 
 ech_uri_encode() {
     local raw="${1:-}"
+    [ -n "$raw" ] || return 0
     if command -v jq >/dev/null 2>&1; then
-        jq -rn --arg v "$raw" '$v|@uri'
+        jq -rn --arg v "$raw" '$v|@uri' | tr -d '\r\n'
     else
-        echo "$raw"
+        printf '%s' "$raw" | LC_ALL=C od -An -vtu1 2>/dev/null | LC_ALL=C awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    c = $i + 0
+                    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126) {
+                        printf "%c", c
+                    } else {
+                        printf "%%%02X", c
+                    }
+                }
+            }
+            END { printf "\n" }
+        '
     fi
 }
 
@@ -260,7 +273,7 @@ ech_set_cdn() {
             echo -e "  ${GREEN}5.${PLAIN} 手动输入自定义 ECH 配置（如其他 DoH 或固定 Base64）"
             echo -e "  ${GREEN}0.${PLAIN} 取消"
             local c="" chosen=""
-            read_tty -p "请选择 [0-5，默认 1]: " c || return 0
+            read_tty -r -p "请选择 [0-5，默认 1]: " c || return 0
             c=$(echo "$c" | tr -d ' \t\r\n')
             [ -z "$c" ] && c="1"
             case "$c" in
@@ -270,7 +283,7 @@ ech_set_cdn() {
                 4) chosen="cloudflare-ech.com+https://1.1.1.1/dns-query" ;;
                 5)
                     local raw_in=""
-                    read_tty -p "请输入完整 echConfigList 参数: " raw_in || return 0
+                    read_tty -r -p "请输入完整 echConfigList 参数: " raw_in || return 0
                     if ! chosen=$(ech_validate_client_cfg "$raw_in"); then
                         echo -e "${RED}❌ 参数格式无效！${PLAIN}"
                         return 1
@@ -387,6 +400,97 @@ ech_build_doh_https_query_b64() {
         done
         printf '%b' '\x00\x00\x41\x00\x01'
     } | base64 | tr -d '=\r\n' | tr '+/' '-_'
+}
+
+# 解析 RFC 1035 / RFC 9460 DNS 二进制报文，严格校验:
+#   1) QR==1 且 RCODE==0 (拒绝 NXDOMAIN=3 / SERVFAIL=2 / REFUSED=5)
+#   2) ANCOUNT >= 1
+#   3) Answer 段存在 TYPE==65 (HTTPS RR)、CLASS==1 (IN)、SvcPriority>0 的记录，且 SvcParams 含 Key 5 (0x0005, ech) 非空载荷
+ech_verify_doh_wire_response() {
+    local resp_file="${1:-}"
+    [ -n "$resp_file" ] && [ -s "$resp_file" ] || { echo "empty_file"; return 1; }
+    LC_ALL=C od -An -vtu1 "$resp_file" 2>/dev/null | LC_ALL=C awk '
+        function skip_name(p,    steps, l) {
+            steps = 0
+            while (steps < 128) {
+                if (p > n) return -1
+                l = b[p]
+                if (l == 0) return p + 1
+                if (l >= 192) {
+                    if (p + 1 > n) return -1
+                    return p + 2
+                }
+                if (l > 63) return -1
+                p += 1 + l
+                steps++
+            }
+            return -1
+        }
+        {
+            for (i = 1; i <= NF; i++) {
+                b[++n] = $i + 0
+            }
+        }
+        END {
+            if (n < 12) { print "truncated_header"; exit 1 }
+            qr = int(b[3] / 128)
+            if (qr != 1) { print "not_response"; exit 1 }
+            rcode = b[4] % 16
+            if (rcode != 0) { printf "rcode:%d\n", rcode; exit 1 }
+            qdcount = b[5] * 256 + b[6]
+            ancount = b[7] * 256 + b[8]
+            if (ancount < 1) { print "ancount:0"; exit 1 }
+
+            pos = 13
+            for (q = 1; q <= qdcount; q++) {
+                pos = skip_name(pos)
+                if (pos < 0 || pos + 3 > n) { print "truncated_question"; exit 1 }
+                pos += 4
+            }
+
+            has_https = 0
+            has_ech = 0
+            ech_bytes = 0
+            for (a = 1; a <= ancount; a++) {
+                pos = skip_name(pos)
+                if (pos < 0 || pos + 9 > n) { print "truncated_rr_header"; exit 1 }
+                rtype = b[pos] * 256 + b[pos + 1]
+                rclass = b[pos + 2] * 256 + b[pos + 3]
+                rdlen = b[pos + 8] * 256 + b[pos + 9]
+                rdata_start = pos + 10
+                rdata_end = rdata_start + rdlen - 1
+                if (rdata_end > n) { print "truncated_rdata"; exit 1 }
+
+                if (rtype == 65 && rclass == 1 && rdlen >= 3) {
+                    has_https = 1
+                    svc_prio = b[rdata_start] * 256 + b[rdata_start + 1]
+                    p2 = skip_name(rdata_start + 2)
+                    if (svc_prio > 0 && p2 > 0 && p2 <= rdata_end + 1) {
+                        bad_svc = 0
+                        while (p2 <= rdata_end) {
+                            if (p2 + 3 > rdata_end) { bad_svc = 1; break }
+                            skey = b[p2] * 256 + b[p2 + 1]
+                            slen = b[p2 + 2] * 256 + b[p2 + 3]
+                            sval_start = p2 + 4
+                            if (sval_start + slen - 1 > rdata_end) { bad_svc = 1; break }
+                            if (skey == 5 && slen >= 2) {
+                                has_ech = 1
+                                ech_bytes = slen
+                            }
+                            p2 = sval_start + slen
+                        }
+                        if (bad_svc) { has_ech = 0 }
+                    }
+                }
+                pos = rdata_end + 1
+            }
+
+            if (!has_https) { print "no_https_rr"; exit 1 }
+            if (!has_ech) { print "no_ech_svcparam"; exit 1 }
+            printf "ok:%d:%d\n", ancount, ech_bytes
+            exit 0
+        }
+    '
 }
 
 ech_test() {
@@ -615,15 +719,17 @@ ech_test() {
                 doh_url="${CF_ECH_CONFIG#*+}"
             fi
             if [[ "$doh_url" == https://* ]]; then
-                local q_b64 resp_tmp resp_sz
+                local q_b64 resp_tmp resp_sz wire_res="" ech_sz=""
                 q_b64=$(ech_build_doh_https_query_b64 "$q_dom")
                 resp_tmp=$(mktemp)
                 if curl -fsS --connect-timeout 5 --max-time 8 -H "Accept: application/dns-message" "${doh_url}?dns=${q_b64}" -o "$resp_tmp" 2>/dev/null; then
                     resp_sz=$(wc -c < "$resp_tmp" 2>/dev/null || echo 0)
-                    if [ "$resp_sz" -ge 20 ]; then
-                        echo -e "  ${GREEN}✅ 通过${PLAIN} [DoH HTTPS/ECH 记录查询] (${doh_url} 返回 ${q_dom} 响应 ${resp_sz} bytes)"
+                    if wire_res=$(ech_verify_doh_wire_response "$resp_tmp"); then
+                        ech_sz="${wire_res##*:}"
+                        echo -e "  ${GREEN}✅ 通过${PLAIN} [DoH HTTPS/ECH 记录校验] (${doh_url} 返回 ${q_dom} 合法 Type65 HTTPS RR，ECH SvcParam ${ech_sz} bytes / 总长 ${resp_sz} bytes)"
                     else
-                        echo -e "  ${YELLOW}⚠️ 异常${PLAIN} [DoH HTTPS/ECH 记录查询] (${doh_url} 响应过短: ${resp_sz} bytes)"
+                        echo -e "  ${RED}❌ 失败${PLAIN} [DoH HTTPS/ECH 记录校验] (${doh_url} 响应未包含有效 HTTPS ECH 记录: ${wire_res:-解析失败}, ${resp_sz} bytes)"
+                        overall_rc=1
                     fi
                 else
                     echo -e "  ${YELLOW}⚠️ 警告${PLAIN} [DoH HTTPS/ECH 记录查询] 当前 VPS 访问 ${doh_url} 失败（请在实际国内客户端侧验证 DoH 连通性）"
@@ -683,8 +789,38 @@ ech_parse_sni_opt() {
 ech_menu() {
     while true; do
         echo ""
+        load_tunnel_meta
+        load_ech_meta
         ech_show_status
         echo -e "${CYAN}TLS ECH 操作菜单:${PLAIN}"
+        if [ "$TUNNEL_MODE" = "1" ]; then
+            if [ "$CF_ECH_ENABLED" = "1" ]; then
+                echo -e "  ${GREEN}1.${PLAIN} 关闭 优选/隧道节点客户端 ECH 订阅参数 ${GREEN}[当前: 开]${PLAIN}"
+            else
+                echo -e "  ${GREEN}1.${PLAIN} 开启 优选/隧道节点客户端 ECH 订阅参数 ${YELLOW}[当前: 关]${PLAIN}"
+            fi
+            echo -e "  ${GREEN}2.${PLAIN} 更换优选/隧道节点 ECH DoH 源 / 自定义参数"
+            echo -e "  ${GREEN}3.${PLAIN} 一键检测优选节点 ECH 配置与 DoH HTTPS 记录 (test)"
+            echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
+            local tc=""
+            read_tty -r -p "请选择 [0-3]: " tc || return 0
+            tc=$(echo "$tc" | tr -d ' \t\r\n')
+            case "$tc" in
+                1)
+                    if [ "$CF_ECH_ENABLED" = "1" ]; then
+                        ech_set_cdn off
+                    else
+                        ech_set_cdn set
+                    fi
+                    ;;
+                2) ech_set_cdn set ;;
+                3) ech_test || true ;;
+                0|"") return 0 ;;
+                *) echo -e "${RED}无效选项，请重新输入！${PLAIN}" ;;
+            esac
+            continue
+        fi
+
         if ech_is_direct_enabled; then
             echo -e "  ${GREEN}1.${PLAIN} 关闭 直连 XHTTP 节点 ECH (TCP + H3) ${GREEN}[当前: 开]${PLAIN}"
         else
@@ -695,7 +831,6 @@ ech_menu() {
         else
             echo -e "  ${GREEN}2.${PLAIN} 开启 Hysteria2 节点独立 ECH ${YELLOW}[当前: 关]${PLAIN}"
         fi
-        load_ech_meta
         if [ "$CF_ECH_ENABLED" = "1" ]; then
             echo -e "  ${GREEN}3.${PLAIN} 关闭 优选节点客户端 ECH 订阅参数 ${GREEN}[当前: 开]${PLAIN}"
         else
@@ -707,14 +842,14 @@ ech_menu() {
         echo -e "  ${GREEN}7.${PLAIN} 快捷全开 / 全部关闭所有 ECH 开关"
         echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
         local c="" sni_in=""
-        read_tty -p "请选择 [0-7]: " c || return 0
+        read_tty -r -p "请选择 [0-7]: " c || return 0
         c=$(echo "$c" | tr -d ' \t\r\n')
         case "$c" in
             1)
                 if ech_is_direct_enabled; then
                     ech_apply_inbound_keys direct off || true
                 else
-                    read_tty -p "外层公开 SNI [直接回车默认 ${ECH_DEFAULT_OUTER_SNI}]: " sni_in || sni_in=""
+                    read_tty -r -p "外层公开 SNI [直接回车默认 ${ECH_DEFAULT_OUTER_SNI}]: " sni_in || sni_in=""
                     ech_apply_inbound_keys direct on "${sni_in:-$ECH_DEFAULT_OUTER_SNI}" || true
                 fi
                 ;;
@@ -722,7 +857,7 @@ ech_menu() {
                 if ech_is_hy2_enabled; then
                     ech_apply_inbound_keys hy2 off || true
                 else
-                    read_tty -p "Hy2 外层公开 SNI [直接回车默认 ${ECH_DEFAULT_OUTER_SNI}]: " sni_in || sni_in=""
+                    read_tty -r -p "Hy2 外层公开 SNI [直接回车默认 ${ECH_DEFAULT_OUTER_SNI}]: " sni_in || sni_in=""
                     ech_apply_inbound_keys hy2 on "${sni_in:-$ECH_DEFAULT_OUTER_SNI}" || true
                 fi
                 ;;
@@ -737,9 +872,9 @@ ech_menu() {
             5)
                 echo -e "  1) 轮换直连 XHTTP ECH   2) 轮换 Hysteria2 ECH   3) 全部已开启服务端轮换"
                 local rc=""
-                read_tty -p "请选择 [1-3，默认 3]: " rc || continue
+                read_tty -r -p "请选择 [1-3，默认 3]: " rc || continue
                 [ -z "$rc" ] && rc="3"
-                read_tty -p "新外层公开 SNI [直接回车默认 ${ECH_DEFAULT_OUTER_SNI}]: " sni_in || sni_in=""
+                read_tty -r -p "新外层公开 SNI [直接回车默认 ${ECH_DEFAULT_OUTER_SNI}]: " sni_in || sni_in=""
                 sni_in="${sni_in:-$ECH_DEFAULT_OUTER_SNI}"
                 case "$rc" in
                     1) ech_apply_inbound_keys direct on "$sni_in" || true ;;
@@ -753,7 +888,7 @@ ech_menu() {
             6) ech_test || true ;;
             7)
                 local ac=""
-                read_tty -p "快捷操作: 1) 全部开启   2) 全部关闭   0) 取消: " ac || continue
+                read_tty -r -p "快捷操作: 1) 全部开启   2) 全部关闭   0) 取消: " ac || continue
                 case "$ac" in
                     1) manage_ech all on || true ;;
                     2) manage_ech all off || true ;;

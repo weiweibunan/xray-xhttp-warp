@@ -87,12 +87,20 @@ if _xm_all_modules_present || [ -w "$_XM_MOD_DIR" ] || [ -w "$(dirname "$_XM_MOD
             ""|help|-h|--help) _NEEDS_ROOT=0 ;;
             status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
         esac
-    elif [ "${1:-}" = "warp" ]; then
+    elif [ "${1:-}" = "help" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+        _NEEDS_ROOT=0
+    elif [ "${1:-}" = "warp" ] || [ "${1:-}" = "15" ]; then
         case "${2:-}" in
             help|-h|--help) _NEEDS_ROOT=0 ;;
             status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
         esac
-    elif [ "${1:-}" = "migrate" ] || [ "${1:-}" = "export" ]; then
+    elif [ "${1:-}" = "migrate" ] || [ "${1:-}" = "export" ] || [ "${1:-}" = "23" ] || \
+         [ "${1:-}" = "tunnel" ] || [ "${1:-}" = "8" ] || \
+         [ "${1:-}" = "ech" ] || [ "${1:-}" = "tls-ech" ] || [ "${1:-}" = "21" ] || \
+         [ "${1:-}" = "hy2" ] || [ "${1:-}" = "hysteria" ] || [ "${1:-}" = "hysteria2" ] || [ "${1:-}" = "20" ] || \
+         [ "${1:-}" = "route" ] || [ "${1:-}" = "routes" ] || [ "${1:-}" = "19" ] || \
+         [ "${1:-}" = "ssh" ] || [ "${1:-}" = "ssh-port" ] || [ "${1:-}" = "18" ] || \
+         [ "${1:-}" = "sub" ] || [ "${1:-}" = "subscription" ] || [ "${1:-}" = "22" ]; then
         case "${2:-}" in
             help|-h|--help) _NEEDS_ROOT=0 ;;
         esac
@@ -103,7 +111,7 @@ if [ "$_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1 && [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ] && [[ "${BASH_SOURCE[0]}" != /dev/fd/* ]] && [[ "${BASH_SOURCE[0]}" != /proc/*/fd/* ]]; then
         echo ">>> 检测到当前为非 root 用户 ($(id -un))，正在通过 sudo 自动提权..." >&2
         _ELEVATE_ENV=()
-        for _v in REPO_URL CERT_PATH KEY_PATH XM_LIB_DIR; do
+        for _v in REPO_URL CERT_PATH KEY_PATH XM_LIB_DIR HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
             [ "${!_v+set}" = "set" ] && _ELEVATE_ENV+=("${_v}=${!_v}")
         done
         _SELF_ABS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -149,6 +157,45 @@ _xm_load_modules() {
 
 _xm_load_modules
 
+xm_print_help() {
+    cat << 'EOF'
+====================================================================
+      Xray (XHTTP + Cloudflare Tunnel + WARP) 统一管理命令 (xm)
+====================================================================
+用法:
+  xm                            打开交互式综合管理主菜单
+  xm <1-24> [参数...]           按主菜单序号直接执行对应功能 (如: xm 8, xm 8 status)
+  xm <子命令> [参数...]         按功能子命令执行非交互管理
+
+核心子命令 (括号内为等价数字快捷方式):
+  info (1)                      查看节点分享链接与运行详情
+  start / stop / restart (2-4)  启动 / 停止 / 重启服务 (reload 仅重载 Xray)
+  status (5)                    查看 Xray 与 Cloudflare Tunnel 运行状态
+  log [xray|tunnel] (6)         实时查看 Xray 或 Cloudflare Tunnel 日志
+  uuid [新UUID] (7)             更换或自定义节点 UUID
+  tunnel / 8 [子命令]           管理 Cloudflare Tunnel 隧道、H2/H3 测速、优选 CDN 与协议栈
+                                (支持: status|enable|token|proto|ip-version|cdn|restart|log|update-core|disable|--help)
+  update-core (9)               升级 Xray 官方最新内核 (隧道启用时同步检查 cloudflared)
+  geo / geo-cron (10)           管理与定时自动更新 geosite/geoip 规则库
+  test (11)                     校验 Xray 配置文件语法
+  bbr (12)                      开启 TCP BBR + fq 与 UDP/TCP 缓冲区调优
+  loglevel [级别] (13)          切换 Xray 日志级别 (error|warning|info|debug)
+  cert [status|issue|renew](14) 管理 SSL 证书 (acme.sh)
+  warp [子命令] (15)            管理 Cloudflare WARP 客户端或内置 WireGuard 出口
+  update-script (16)            在线热更新 xm 管理脚本与子模块
+  reinstall [--yes] (17)        保持当前参数一键重装并同步最新配置结构
+  ssh [端口|--help] (18)        SSH 端口修改与仅公钥登录安全加固
+  route [子命令] (19)           管理分流路由规则与单双栈自适应 (xm route --help)
+  hy2 [子命令] (20)             管理 Hysteria2 协议节点与端口跳跃 (xm hy2 --help)
+  ech [子命令] (21)             管理 TLS ECH 加密 SNI 三开关与自检 (xm ech --help)
+  sub [base64|raw|--no-ech](22) 导出全节点聚合订阅串或原始链接列表
+  migrate [--help] (23)         导出跨机迁移 / 明文带参重装一键命令
+  uninstall [--yes] (24)        彻底卸载清理 Xray、隧道服务与相关组件
+  help / -h / --help            显示本帮助信息
+====================================================================
+EOF
+}
+
 menu() {
     while true; do
         load_tunnel_meta
@@ -174,9 +221,17 @@ menu() {
         echo -e "--------------------------------------------------"
         echo -e " ${GREEN}7.${PLAIN} 更换/自定义 用户 UUID (uuid)"
         if [ "$TUNNEL_MODE" = "1" ]; then
-            echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 隧道与 H2/H3 协议 (tunnel) ${GREEN}[$(cf_tunnel_proto_short_badge)]${PLAIN}"
+            if is_cloudflared_running; then
+                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 隧道与 H2/H3 协议 (tunnel) ${GREEN}[运行中 | $(cf_tunnel_proto_short_badge)]${PLAIN}"
+            else
+                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 隧道与 H2/H3 协议 (tunnel) ${RED}[未运行! | $(cf_tunnel_proto_short_badge)]${PLAIN}"
+            fi
         elif [ "$CF_TUNNEL_ENABLED" = "1" ]; then
-            echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${GREEN}[已开启 | $(cf_tunnel_proto_short_badge)]${PLAIN}"
+            if is_cloudflared_running; then
+                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${GREEN}[运行中 | $(cf_tunnel_proto_short_badge)]${PLAIN}"
+            else
+                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${RED}[已开启·未运行! | $(cf_tunnel_proto_short_badge)]${PLAIN}"
+            fi
         else
             echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${YELLOW}[未开启]${PLAIN}"
         fi
@@ -210,9 +265,13 @@ menu() {
         fi
         load_ech_meta
         local _ech_badges=()
-        ech_is_direct_enabled && _ech_badges+=("直连:开") || _ech_badges+=("直连:关")
-        ech_is_hy2_enabled && _ech_badges+=("Hy2:开") || _ech_badges+=("Hy2:关")
-        [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
+        if [ "$TUNNEL_MODE" = "1" ]; then
+            [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
+        else
+            ech_is_direct_enabled && _ech_badges+=("直连:开") || _ech_badges+=("直连:关")
+            ech_is_hy2_enabled && _ech_badges+=("Hy2:开") || _ech_badges+=("Hy2:关")
+            [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
+        fi
         echo -e " ${GREEN}21.${PLAIN} 管理 TLS ECH 加密 SNI (ech) ${CYAN}[${_ech_badges[*]}]${PLAIN}"
         echo -e " ${GREEN}22.${PLAIN} 导出全节点 Base64 聚合订阅 (sub)"
         echo -e " ${GREEN}23.${PLAIN} 导出跨机迁移/明文重装一键命令 (migrate)"
@@ -229,7 +288,7 @@ menu() {
             5) status_xray ;;
             6) show_log ;;
             7) reset_uuid ;;
-            8) manage_native_tunnel ;;
+            8) manage_native_tunnel; continue ;;
             9) upgrade_core ;;
             10) manage_geo ;;
             11) test_config ;;
@@ -264,34 +323,39 @@ if [ "$_CALLER_NAME" = "warp" ]; then
 fi
 
 case "${1:-}" in
-    info) show_info ;;
-    sub|subscription) show_sub "${2:-}" ;;
-    start) start_xray ;;
-    stop) stop_xray ;;
-    restart|res) restart_xray ;;
+    ""|menu) menu ;;
+    help|-h|--help) xm_print_help ;;
+    1|info) show_info ;;
+    22|sub|subscription) shift; show_sub "$@" ;;
+    2|start) start_xray ;;
+    3|stop) stop_xray ;;
+    4|restart|res) restart_xray ;;
     reload|reload-xray) restart_xray_only ;;
-    status) status_xray ;;
-    log) show_log ;;
-    loglevel) set_loglevel "${2:-}" ;;
-    uuid) reset_uuid "${2:-}" ;;
-    token) update_tunnel_token ;;
-    tunnel) shift; manage_native_tunnel "$@" ;;
-    cert) manage_cert "${2:-}" ;;
-    warp) shift; manage_warp "$@" ;;
-    update-core) upgrade_core ;;
+    5|status) status_xray ;;
+    6|log) shift; show_log "$@" ;;
+    13|loglevel) set_loglevel "${2:-}" ;;
+    7|uuid) reset_uuid "${2:-}" ;;
+    token) shift; update_tunnel_token "$@" ;;
+    8|tunnel) shift; manage_native_tunnel "$@" ;;
+    14|cert) manage_cert "${2:-}" ;;
+    15|warp) shift; manage_warp "$@" ;;
+    9|update-core) upgrade_core ;;
     update-cloudflared|upgrade-cloudflared) upgrade_cloudflared ;;
     update-geo) upgrade_geo ;;
-    update-script|self-update|upgrade-script) update_xm_script 0 ;;
-    reinstall|rebuild) shift; reinstall_keep_params 0 "$@" ;;
-    migrate|export) shift; export_migrate_command "$@" ;;
-    geo) shift; manage_geo "$@" ;;
+    16|update-script|self-update|upgrade-script) update_xm_script 0 ;;
+    17|reinstall|rebuild) shift; reinstall_keep_params 0 "$@" ;;
+    23|migrate|export) shift; export_migrate_command "$@" ;;
+    10|geo) shift; manage_geo "$@" ;;
     geo-cron) shift; set_geo_schedule_cli "$@" ;;
-    test) test_config ;;
-    bbr) enable_bbr ;;
-    ssh|ssh-port) shift; manage_ssh "$@" ;;
-    route|routes) shift; manage_routes "$@" ;;
-    hy2|hysteria|hysteria2) shift; manage_hy2 "$@" ;;
-    ech|tls-ech) shift; manage_ech "$@" ;;
-    uninstall|del) shift; uninstall_xray "$@" ;;
-    *) menu ;;
+    11|test) test_config ;;
+    12|bbr) enable_bbr ;;
+    18|ssh|ssh-port) shift; manage_ssh "$@" ;;
+    19|route|routes) shift; manage_routes "$@" ;;
+    20|hy2|hysteria|hysteria2) shift; manage_hy2 "$@" ;;
+    21|ech|tls-ech) shift; manage_ech "$@" ;;
+    24|uninstall|del) shift; uninstall_xray "$@" ;;
+    *)
+        echo -e "${RED}❌ 未知命令参数: ${1}（运行 'xm --help' 查看支持的子命令）${PLAIN}" >&2
+        exit 1
+        ;;
 esac

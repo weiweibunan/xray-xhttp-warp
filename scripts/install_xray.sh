@@ -41,7 +41,9 @@ ensure_net_tools
 ensure_bbr_and_net_tuning
 
 SOCKS_PORT=""
-if command -v warp-cli >/dev/null 2>&1; then
+if [ -n "${MIGRATE_WARP_PORT:-}" ]; then
+    SOCKS_PORT="$MIGRATE_WARP_PORT"
+elif command -v warp-cli >/dev/null 2>&1; then
     SOCKS_PORT=$(warp-cli --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
 fi
 if [ -z "$SOCKS_PORT" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
@@ -116,9 +118,8 @@ if [ "${REINSTALL_MODE:-0}" = "1" ]; then
             OPT_CF_TUNNEL=true
             log_ok "✅ [一键重装] 自动保留附加 Cloudflare Tunnel (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
         else
-            log_warn "⚠️ 检测到附加隧道标记但缺少有效 Token/域名，请补充输入："
-            OPT_CF_TUNNEL=true
-            prompt_tunnel_params 8080
+            OPT_CF_TUNNEL=false
+            log_warn "⚠️ [一键重装] 检测到附加隧道标记但缺少有效已保存 Token/域名，已自动跳过附加隧道恢复（重装后可执行 'xm 8' 重新配置）。"
         fi
     fi
 elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
@@ -128,6 +129,9 @@ elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
         CF_DOMAIN="$MIGRATE_CF_DOMAIN"
         LOCAL_PORT="${MIGRATE_CF_PORT:-8080}"
         CF_PROTO_CHOICE="${MIGRATE_CF_PROTO:-auto_bench}"
+        CF_IP_VERSION="${OPT_CF_IP_VERSION:-${MIGRATE_CF_IP_VERSION:-auto}}"
+        CF_CDN_ENDPOINTS="${OPT_CF_CDN:-${MIGRATE_CF_CDN:-}}"
+        CF_METRICS_PORT="${CF_METRICS_PORT:-43121}"
         log_ok "✅ [参数迁移] 自动启用附加 Cloudflare Tunnel (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
     else
         OPT_CF_TUNNEL=false
@@ -135,10 +139,10 @@ elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
 else
     echo -e "\n${BLUE}--------------------------------------------------${PLAIN}"
     if [ "$PREV_CF_ENABLED" = "1" ]; then
-        read_tty -p "检测到此前已额外开启 Cloudflare Tunnel 隧道节点，是否继续保留/更新？[Y/n]: " cf_choice || cf_choice="y"
+        read_tty -r -p "检测到此前已额外开启 Cloudflare Tunnel 隧道节点，是否继续保留/更新？[Y/n]: " cf_choice || cf_choice="y"
         [[ "$cf_choice" != "n" && "$cf_choice" != "N" ]] && OPT_CF_TUNNEL=true
     else
-        read_tty -p "是否在原有节点(CDN优选/TCP/H3)基础上，额外新增 Cloudflare Tunnel 隧道节点？(可选) [y/N]: " cf_choice || cf_choice="n"
+        read_tty -r -p "是否在原有节点(CDN优选/TCP/H3)基础上，额外新增 Cloudflare Tunnel 隧道节点？(可选) [y/N]: " cf_choice || cf_choice="n"
         [[ "$cf_choice" == "y" || "$cf_choice" == "Y" ]] && OPT_CF_TUNNEL=true
     fi
     if [ "$OPT_CF_TUNNEL" = "true" ]; then
@@ -147,23 +151,33 @@ else
 fi
 
 if [ "$OPT_CF_TUNNEL" = "true" ]; then
+    [ -n "${OPT_CF_IP_VERSION:-}" ] && CF_IP_VERSION="$OPT_CF_IP_VERSION"
+    [ -n "${OPT_CF_CDN+set}" ] && CF_CDN_ENDPOINTS="$OPT_CF_CDN"
     while true; do
         if [[ ! "$LOCAL_PORT" =~ ^[0-9]+$ ]] || [ "$LOCAL_PORT" -lt 1 ] || [ "$LOCAL_PORT" -gt 65535 ]; then
             log_warn "⚠️ 隧道本地端口无效 (${LOCAL_PORT})，必须是 1-65535 之间的数字！"
-        elif [ "$LOCAL_PORT" = "$PORT_XC" ] || [ "$LOCAL_PORT" = "$PORT_H3" ] || check_port_conflict tcp "$LOCAL_PORT" >/dev/null; then
-            log_warn "⚠️ 隧道本地端口 ${LOCAL_PORT} 与原生端口冲突或已被占用，请更换端口！"
+        elif [ "$LOCAL_PORT" = "$PORT_XC" ] || [ "$LOCAL_PORT" = "$PORT_H3" ] || [ "$LOCAL_PORT" = "${HY2_PORT:-}" ] || [ "$LOCAL_PORT" = "$SOCKS_PORT" ] || is_xray_config_port_used_common "$LOCAL_PORT" "$XRAY_CONFIG" || check_port_conflict tcp "$LOCAL_PORT" >/dev/null; then
+            log_warn "⚠️ 隧道本地端口 ${LOCAL_PORT} 与其他入站/代理端口冲突或已被占用！"
         else
             break
         fi
-        if ! read_tty -p "请输入空闲本地监听端口 [如 8080/18080]: " LOCAL_PORT; then
+        if [ "${REINSTALL_MODE:-0}" = "1" ] || { [ ! -t 0 ] && ! ( : </dev/tty ) 2>/dev/null; }; then
+            if _AUTO_CF_PORT=$(pick_free_loopback_tcp_port_common 18080 "$PORT_XC $PORT_H3 ${HY2_PORT:-} $SOCKS_PORT"); then
+                log_warn "⚠️ 已自动切换空闲本地隧道端口: ${_AUTO_CF_PORT}（请同步检查 Zero Trust Public Hostname 端口指向）"
+                LOCAL_PORT="$_AUTO_CF_PORT"
+                break
+            fi
+            log_err "❌ 隧道本地监听端口 (${LOCAL_PORT}) 冲突且无法自动分配空闲端口！"
+            exit 1
+        fi
+        if ! read_tty -r -p "请输入空闲本地监听端口 [如 8080/18080]: " LOCAL_PORT; then
             log_err "❌ 隧道本地监听端口 (${LOCAL_PORT}) 冲突且当前无法交互输入，请改用其他 --cf-port！"
             exit 1
         fi
-        LOCAL_PORT=$(echo "$LOCAL_PORT" | tr -d ' \r\n')
+        LOCAL_PORT=$(printf '%s' "$LOCAL_PORT" | tr -d ' \t\r\n')
     done
     log_info ">>> 下载并校验安装 Cloudflare 官方 cloudflared 客户端..."
     install_cloudflared
-    resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
 fi
 
 resolve_install_uuid "$XRAY_CONFIG"
@@ -265,16 +279,23 @@ fi
 log_ok ">>> [XRAY 4/5] 生成并校验 /etc/xray/config.json 配置文件..."
 TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
-trap 'rm -rf "$TMP_CFG_DIR"' EXIT
+trap 'rm -rf "${TMP_CFG_DIR:-}"; cleanup_cf_bench_handoff_probe 2>/dev/null || true' EXIT
 
 DNS_SERVERS_JSON=$(build_xray_dns_servers_json)
 LISTEN_ADDR=$(get_xray_listen_addr)
+XRAY_LOGLEVEL="${MIGRATE_LOGLEVEL:-error}"
+case "$XRAY_LOGLEVEL" in error|warning|info|debug|none) ;; *) XRAY_LOGLEVEL="error" ;; esac
+if [ "$XRAY_LOGLEVEL" = "error" ] || [ "$XRAY_LOGLEVEL" = "none" ]; then
+    XRAY_LOG_JSON="\"access\": \"none\",
+    \"loglevel\": \"${XRAY_LOGLEVEL}\""
+else
+    XRAY_LOG_JSON="\"loglevel\": \"${XRAY_LOGLEVEL}\""
+fi
 
 cat > "$TMP_CFG" << JSON
 {
   "log": {
-    "access": "none",
-    "loglevel": "error"
+    ${XRAY_LOG_JSON}
   },
   "dns": {
     "servers": [
@@ -540,32 +561,6 @@ else
     ensure_default_ech_conf
 fi
 
-if [ "$OPT_CF_TUNNEL" = "true" ]; then
-    (
-        umask 077
-        cat > "$TUNNEL_CONF" << EOF
-CF_TUNNEL_DOMAIN="${CF_DOMAIN}"
-CF_LOCAL_PORT="${LOCAL_PORT}"
-TUNNEL_MODE="0"
-CF_TUNNEL_ENABLED="1"
-WARP_ENABLED="1"
-CF_TUNNEL_PROTOCOL="${CF_PROTO:-auto}"
-CF_TUNNEL_PROTO_MODE="${CF_PROTO_MODE:-auto}"
-EOF
-        cat > "$TUNNEL_ENV" << EOF
-TUNNEL_TOKEN=${CF_TOKEN}
-EOF
-    )
-    chmod 600 "$TUNNEL_CONF" "$TUNNEL_ENV"
-
-    write_cloudflared_systemd_unit "${CF_PROTO:-auto}"
-else
-    # 未启用可选隧道时清理残留隧道配置，避免 xm 状态误判
-    systemctl stop cloudflared 2>/dev/null || true
-    systemctl disable cloudflared 2>/dev/null || true
-    rm -f "$TUNNEL_CONF" "$TUNNEL_ENV" /etc/systemd/system/cloudflared.service
-fi
-
 log_ok ">>> [XRAY 5/5] 配置 Systemd 服务与开机自启动..."
 cat > /etc/systemd/system/xray.service << SERVICE
 [Unit]
@@ -594,15 +589,41 @@ SERVICE
 systemctl daemon-reload
 systemctl enable xray
 systemctl restart xray
-if [ "$OPT_CF_TUNNEL" = "true" ]; then
-    systemctl enable cloudflared
-    systemctl restart cloudflared
-fi
 sleep 1
 if ! systemctl is-active --quiet xray; then
     log_err "❌ Xray 服务启动失败，最近日志如下："
     journalctl -u xray -n 15 --no-pager || true
     exit 1
+fi
+
+if [ "$OPT_CF_TUNNEL" = "true" ]; then
+    # Xray 本地源站 127.0.0.1:${LOCAL_PORT} 就绪后再执行双模式协议测速优选并无缝交接至生产 cloudflared 服务
+    CF_METRICS_PORT=$(pick_free_cf_metrics_port_common "${CF_METRICS_PORT:-43121}")
+    resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
+
+    write_tunnel_conf_and_env_common \
+        "$CF_TOKEN" "$CF_DOMAIN" "$LOCAL_PORT" "0" "1" "1" \
+        "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+        "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+        "$CF_METRICS_PORT" \
+        "${OPT_CF_CDN:-${CF_CDN_ENDPOINTS:-}}"
+
+    write_cf_tunnel_systemd_unit_common \
+        "${CF_PROTO:-auto}" "${CF_PROTO_MODE:-auto}" \
+        "${OPT_CF_IP_VERSION:-${CF_IP_VERSION:-auto}}" \
+        "$CF_METRICS_PORT"
+
+    start_and_verify_cf_tunnel_systemd_common "$CF_METRICS_PORT" 7 || true
+    cleanup_cf_bench_handoff_probe
+else
+    # 未启用可选隧道时仅清理本脚本托管的 cloudflared.service（含 /etc/xray/tunnel.env），绝不误杀用户自有外部 cloudflared 服务
+    if [ -f /etc/systemd/system/cloudflared.service ] && grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
+        systemctl stop cloudflared 2>/dev/null || true
+        systemctl disable cloudflared 2>/dev/null || true
+        rm -f /etc/systemd/system/cloudflared.service
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+    rm -f "$TUNNEL_CONF" "$TUNNEL_ENV" /etc/xray/.cf_maint.lock
 fi
 
 # 放行端口 (兼容 ufw / firewalld / iptables)
