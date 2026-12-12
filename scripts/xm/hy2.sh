@@ -582,6 +582,81 @@ hy2_is_hop_rule_live() {
     return 1
 }
 
+_hy2_apply_conntrack_tuning() {
+    if declare -F apply_conntrack_tuning >/dev/null 2>&1; then
+        apply_conntrack_tuning >/dev/null 2>&1 || true
+        return 0
+    fi
+    local proc_nf="${XM_PROC_NETFILTER_DIR:-}"
+    if [ -z "$proc_nf" ]; then
+        if [ -n "${XM_TEST_PROC_SYS:-}" ]; then
+            proc_nf="${XM_TEST_PROC_SYS}/net/netfilter"
+        elif [ -n "${XM_PROC_SYS_ROOT:-}" ]; then
+            proc_nf="${XM_PROC_SYS_ROOT}/net/netfilter"
+        else
+            proc_nf="/proc/sys/net/netfilter"
+        fi
+    fi
+    local hash_file="${XM_NF_HASHSIZE_FILE:-${XM_TEST_SYS_HASHSIZE:-/sys/module/nf_conntrack/parameters/hashsize}}"
+    local meminfo_file="${XM_MEMINFO_FILE:-/proc/meminfo}"
+    local mem_mb=0 mem_kb=0 target_max=131072 target_hash=32768 cur_max=0 cur_hash=0
+
+    if [[ "${XM_TEST_MEM_MB:-}" =~ ^[0-9]+$ ]] && [ "$XM_TEST_MEM_MB" -gt 0 ]; then
+        mem_mb="$XM_TEST_MEM_MB"
+    elif [ -r "$meminfo_file" ]; then
+        mem_kb=$(awk '/^MemTotal:/{print $2; exit}' "$meminfo_file" 2>/dev/null || echo 0)
+        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -gt 0 ]; then
+            mem_mb=$((mem_kb / 1024))
+        fi
+    fi
+    [ "$mem_mb" -gt 0 ] || mem_mb=1024
+
+    if [ "$mem_mb" -lt 512 ]; then
+        target_max=65536
+    elif [ "$mem_mb" -lt 2048 ]; then
+        target_max=131072
+    else
+        target_max=262144
+    fi
+    target_hash=$((target_max / 4))
+
+    if [ ! -e "${proc_nf}/nf_conntrack_max" ]; then
+        if [ -n "${XM_TEST_MEM_MB:-}" ] && command -v sysctl >/dev/null 2>&1; then
+            cur_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+            [[ "$cur_max" =~ ^[0-9]+$ ]] || cur_max=0
+            if [ "$cur_max" -lt "$target_max" ]; then
+                sysctl -qw "net.netfilter.nf_conntrack_max=${target_max}" >/dev/null 2>&1 || true
+            fi
+            sysctl -qw "net.netfilter.nf_conntrack_udp_timeout=20" >/dev/null 2>&1 || true
+            sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=60" >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+
+    cur_max=$(tr -d ' \t\r\n' < "${proc_nf}/nf_conntrack_max" 2>/dev/null || echo 0)
+    [[ "$cur_max" =~ ^[0-9]+$ ]] || cur_max=0
+    if [ "$cur_max" -lt "$target_max" ]; then
+        printf '%s\n' "$target_max" > "${proc_nf}/nf_conntrack_max" 2>/dev/null || \
+            sysctl -qw "net.netfilter.nf_conntrack_max=${target_max}" >/dev/null 2>&1 || true
+    fi
+    if [ -e "$hash_file" ]; then
+        cur_hash=$(tr -d ' \t\r\n' < "$hash_file" 2>/dev/null || echo 0)
+        [[ "$cur_hash" =~ ^[0-9]+$ ]] || cur_hash=0
+        if [ "$cur_hash" -lt "$target_hash" ]; then
+            printf '%s\n' "$target_hash" > "$hash_file" 2>/dev/null || true
+        fi
+    fi
+    if [ -e "${proc_nf}/nf_conntrack_udp_timeout" ]; then
+        printf '20\n' > "${proc_nf}/nf_conntrack_udp_timeout" 2>/dev/null || \
+            sysctl -qw "net.netfilter.nf_conntrack_udp_timeout=20" >/dev/null 2>&1 || true
+    fi
+    if [ -e "${proc_nf}/nf_conntrack_udp_timeout_stream" ]; then
+        printf '60\n' > "${proc_nf}/nf_conntrack_udp_timeout_stream" 2>/dev/null || \
+            sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=60" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 hy2_ensure_hop_rules_live() {
     hy2_load_hop_meta
     [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ] || return 0
@@ -607,7 +682,12 @@ EOF
         HY2_HOP_TARGET="$cfg_port"
     fi
 
+    if [ ! -x "$HY2_HOP_SCRIPT" ] || ! grep -q 'tune_conntrack' "$HY2_HOP_SCRIPT" 2>/dev/null; then
+        hy2_write_hop_apply_script 2>/dev/null || true
+    fi
+
     if hy2_is_hop_rule_live "$target_port"; then
+        _hy2_apply_conntrack_tuning
         return 0
     fi
 
@@ -618,6 +698,7 @@ EOF
         "${NFT_PORTS_SCRIPT:-/etc/xray/nft_ports_apply.sh}" >/dev/null 2>&1 || true
     fi
     "$HY2_HOP_SCRIPT" start >/dev/null 2>&1 || return 1
+    _hy2_apply_conntrack_tuning
     hy2_is_hop_rule_live "$target_port"
 }
 
@@ -685,6 +766,93 @@ apply_xtables_family() {
             "$b" -A XRAY_HY2_HOP_IN -p udp --dport "${seg//-/:}" -j ACCEPT 2>/dev/null || true
         done
         "$b" -I INPUT 1 -p udp -j XRAY_HY2_HOP_IN 2>/dev/null || true
+    fi
+    return 0
+}
+
+tune_conntrack() {
+    local proc_nf="${XM_PROC_NETFILTER_DIR:-}"
+    if [ -z "$proc_nf" ]; then
+        if [ -n "${XM_TEST_PROC_SYS:-}" ]; then
+            proc_nf="${XM_TEST_PROC_SYS}/net/netfilter"
+        elif [ -n "${XM_PROC_SYS_ROOT:-}" ]; then
+            proc_nf="${XM_PROC_SYS_ROOT}/net/netfilter"
+        else
+            proc_nf="/proc/sys/net/netfilter"
+            [ -e "${proc_nf}/nf_conntrack_max" ] || modprobe nf_conntrack 2>/dev/null || true
+        fi
+    fi
+    local hash_file="${XM_NF_HASHSIZE_FILE:-${XM_TEST_SYS_HASHSIZE:-/sys/module/nf_conntrack/parameters/hashsize}}"
+    local meminfo_file="${XM_MEMINFO_FILE:-/proc/meminfo}"
+    local mem_mb=0 mem_kb=0 target_max=131072 target_hash=32768 cur_max=0 cur_hash=0
+
+    if [[ "${XM_TEST_MEM_MB:-}" =~ ^[0-9]+$ ]] && [ "$XM_TEST_MEM_MB" -gt 0 ]; then
+        mem_mb="$XM_TEST_MEM_MB"
+    elif [ -r "$meminfo_file" ]; then
+        mem_kb=$(awk '/^MemTotal:/{print $2; exit}' "$meminfo_file" 2>/dev/null || echo 0)
+        if [[ "$mem_kb" =~ ^[0-9]+$ ]] && [ "$mem_kb" -gt 0 ]; then
+            mem_mb=$((mem_kb / 1024))
+        fi
+    fi
+    [ "$mem_mb" -gt 0 ] || mem_mb=1024
+
+    if [ "$mem_mb" -lt 512 ]; then
+        target_max=65536
+    elif [ "$mem_mb" -lt 2048 ]; then
+        target_max=131072
+    else
+        target_max=262144
+    fi
+    target_hash=$((target_max / 4))
+
+    if [ ! -e "${proc_nf}/nf_conntrack_max" ]; then
+        if [ -n "${XM_TEST_MEM_MB:-}" ] && command -v sysctl >/dev/null 2>&1; then
+            cur_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+            [[ "$cur_max" =~ ^[0-9]+$ ]] || cur_max=0
+            if [ "$cur_max" -lt "$target_max" ]; then
+                sysctl -qw "net.netfilter.nf_conntrack_max=${target_max}" >/dev/null 2>&1 || true
+            fi
+            sysctl -qw "net.netfilter.nf_conntrack_udp_timeout=20" >/dev/null 2>&1 || true
+            sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=60" >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
+
+    cur_max=$(cat "${proc_nf}/nf_conntrack_max" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+    [[ "$cur_max" =~ ^[0-9]+$ ]] || cur_max=0
+    if [ "$cur_max" -lt "$target_max" ]; then
+        if [ -n "${XM_PROC_NETFILTER_DIR:-}${XM_TEST_PROC_SYS:-}${XM_PROC_SYS_ROOT:-}" ]; then
+            printf '%s\n' "$target_max" > "${proc_nf}/nf_conntrack_max" 2>/dev/null || true
+        else
+            printf '%s\n' "$target_max" > "${proc_nf}/nf_conntrack_max" 2>/dev/null || \
+                sysctl -qw "net.netfilter.nf_conntrack_max=${target_max}" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [ -e "$hash_file" ]; then
+        cur_hash=$(cat "$hash_file" 2>/dev/null | tr -d ' \t\r\n' || echo 0)
+        [[ "$cur_hash" =~ ^[0-9]+$ ]] || cur_hash=0
+        if [ "$cur_hash" -lt "$target_hash" ]; then
+            printf '%s\n' "$target_hash" > "$hash_file" 2>/dev/null || true
+        fi
+    fi
+
+    if [ -e "${proc_nf}/nf_conntrack_udp_timeout" ]; then
+        if [ -n "${XM_PROC_NETFILTER_DIR:-}${XM_TEST_PROC_SYS:-}${XM_PROC_SYS_ROOT:-}" ]; then
+            printf '20\n' > "${proc_nf}/nf_conntrack_udp_timeout" 2>/dev/null || true
+        else
+            printf '20\n' > "${proc_nf}/nf_conntrack_udp_timeout" 2>/dev/null || \
+                sysctl -qw "net.netfilter.nf_conntrack_udp_timeout=20" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if [ -e "${proc_nf}/nf_conntrack_udp_timeout_stream" ]; then
+        if [ -n "${XM_PROC_NETFILTER_DIR:-}${XM_TEST_PROC_SYS:-}${XM_PROC_SYS_ROOT:-}" ]; then
+            printf '60\n' > "${proc_nf}/nf_conntrack_udp_timeout_stream" 2>/dev/null || true
+        else
+            printf '60\n' > "${proc_nf}/nf_conntrack_udp_timeout_stream" 2>/dev/null || \
+                sysctl -qw "net.netfilter.nf_conntrack_udp_timeout_stream=60" >/dev/null 2>&1 || true
+        fi
     fi
     return 0
 }
@@ -757,6 +925,7 @@ if [ "$APPLIED" -ne 1 ]; then
     exit 1
 fi
 [ -x "$NFT_APPLY" ] && "$NFT_APPLY" >/dev/null 2>&1 || true
+tune_conntrack
 exit 0
 HOP_SCRIPT
     chmod 700 "$HY2_HOP_SCRIPT"
@@ -843,6 +1012,8 @@ EOF
         echo -e "${YELLOW}💡 替代方案: 在客户端 v2rayN 节点的“跳跃端口”填入 ${target_port}-${target_port}，即可免服务端转发开启本地源端口自动跳跃。${PLAIN}"
         return 1
     fi
+
+    _hy2_apply_conntrack_tuning
 
     if declare -F is_systemd >/dev/null 2>&1 && is_systemd; then
         cat > "$HY2_HOP_UNIT" << UNIT_EOF
@@ -1045,6 +1216,40 @@ hy2_get_current_cc_info() {
     return 0
 }
 
+_hy2_print_conntrack_status_line() {
+    local ct_dir="${XM_PROC_NETFILTER_DIR:-}"
+    if [ -z "$ct_dir" ]; then
+        if [ -n "${XM_TEST_PROC_SYS:-}" ]; then
+            ct_dir="${XM_TEST_PROC_SYS}/net/netfilter"
+        elif [ -n "${XM_PROC_SYS_ROOT:-}" ]; then
+            ct_dir="${XM_PROC_SYS_ROOT}/net/netfilter"
+        else
+            ct_dir="/proc/sys/net/netfilter"
+        fi
+    fi
+    local ct_max_f="${ct_dir}/nf_conntrack_max" ct_cnt_f="${ct_dir}/nf_conntrack_count"
+    [ -r "$ct_max_f" ] || return 0
+
+    local ct_max="" ct_cnt="0" ct_pct=0 ct_udp_s="" ct_extra=""
+    ct_max=$(tr -d ' \t\r\n' < "$ct_max_f" 2>/dev/null || true)
+    [[ "$ct_max" =~ ^[0-9]+$ ]] && [ "$ct_max" -gt 0 ] || return 0
+    if [ -r "$ct_cnt_f" ]; then
+        ct_cnt=$(tr -d ' \t\r\n' < "$ct_cnt_f" 2>/dev/null || echo 0)
+    fi
+    [[ "$ct_cnt" =~ ^[0-9]+$ ]] || ct_cnt=0
+    ct_pct=$(( ct_cnt * 100 / ct_max ))
+    if [ -r "${ct_dir}/nf_conntrack_udp_timeout_stream" ]; then
+        ct_udp_s=$(tr -d ' \t\r\n' < "${ct_dir}/nf_conntrack_udp_timeout_stream" 2>/dev/null || true)
+        [[ "$ct_udp_s" =~ ^[0-9]+$ ]] && ct_extra=" | UDP流超时: ${ct_udp_s}s"
+    fi
+    if [ "$ct_pct" -ge 75 ]; then
+        echo -e "  连接追踪   : ${YELLOW}${ct_cnt} / ${ct_max} (${ct_pct}%) [⚠️ nf_conntrack 负载偏高 >=75%，可执行 xm bbr 或 xm hy2 hop heal 扩容]${PLAIN}"
+    else
+        echo -e "  连接追踪   : ${GREEN}${ct_cnt} / ${ct_max} (${ct_pct}%)${PLAIN}${CYAN}${ct_extra}${PLAIN}"
+    fi
+    return 0
+}
+
 hy2_show_status() {
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG！${PLAIN}"; return 1; }
     echo -e "${BLUE}==================================================${PLAIN}"
@@ -1052,6 +1257,7 @@ hy2_show_status() {
     echo -e "${BLUE}==================================================${PLAIN}"
     if ! _hy2_extract_inbound_meta; then
         echo -e "  节点状态   : ${YELLOW}未开启${PLAIN}"
+        _hy2_print_conntrack_status_line
         echo -e "  开启提示   : 执行 ${GREEN}xm hy2 enable${PLAIN} 即可一键开启 Hysteria2 节点。"
         echo -e "${BLUE}==================================================${PLAIN}"
         return 0
@@ -1086,6 +1292,7 @@ hy2_show_status() {
     else
         echo -e "  端口跳跃   : ${YELLOW}未开启${PLAIN} (固定单端口，可执行 ${CYAN}xm hy2 hop on${PLAIN} 开启 ${HY2_HOP_DEFAULT_RANGE} 跳跃防单流 QoS)"
     fi
+    _hy2_print_conntrack_status_line
     echo -e "  认证密码   : ${CYAN}${auth}${PLAIN}"
     if [ -n "$obfs_pw" ]; then
         echo -e "  UDP 混淆   : ${GREEN}salamander${PLAIN} (密码: ${CYAN}${obfs_pw}${PLAIN})"

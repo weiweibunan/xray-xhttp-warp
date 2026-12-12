@@ -437,6 +437,9 @@ cat > "$TMP_CFG" << JSON
         "network": "xhttp",
         "security": "none",
         "sockopt": {
+          "tcpFastOpen": true,
+          "tcpKeepAliveIdle": 60,
+          "tcpNoDelay": true,
           "trustedXForwardedFor": [
             "CF-Connecting-IP"
           ]
@@ -456,7 +459,14 @@ cat > "$TMP_CFG" << JSON
   "outbounds": [
     {
       "tag": "direct",
-      "protocol": "freedom"
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "tcpFastOpen": true,
+          "tcpKeepAliveIdle": 60,
+          "tcpNoDelay": true
+        }
+      }
     },
     ${WARP_OUTBOUND_JSON}
     {

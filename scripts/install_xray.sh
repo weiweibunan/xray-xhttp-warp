@@ -568,6 +568,9 @@ if [ "$OPT_CF_TUNNEL" = "true" ]; then
         \"network\": \"xhttp\",
         \"security\": \"none\",
         \"sockopt\": {
+          \"tcpFastOpen\": true,
+          \"tcpKeepAliveIdle\": 60,
+          \"tcpNoDelay\": true,
           \"trustedXForwardedFor\": [
             \"CF-Connecting-IP\"
           ]
@@ -790,6 +793,9 @@ cat > "$TMP_CFG" << JSON
         "network": "xhttp",
         "security": "tls",
         "sockopt": {
+          "tcpFastOpen": true,
+          "tcpKeepAliveIdle": 60,
+          "tcpNoDelay": true,
           "trustedXForwardedFor": [
             "CF-Connecting-IP"
           ]
@@ -821,7 +827,14 @@ cat > "$TMP_CFG" << JSON
   "outbounds": [
     {
       "tag": "direct",
-      "protocol": "freedom"
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "tcpFastOpen": true,
+          "tcpKeepAliveIdle": 60,
+          "tcpNoDelay": true
+        }
+      }
     },
 ${WARP_OUTBOUNDS_JSON}
     {

@@ -1640,7 +1640,12 @@ _cf_sync_xhttp_tunnel_inbound() {
                     .settings.decryption = "none" |
                     .streamSettings.network = "xhttp" |
                     .streamSettings.security = "none" |
-                    .streamSettings.sockopt = ((.streamSettings.sockopt // {}) + {"trustedXForwardedFor": ["CF-Connecting-IP"]}) |
+                    .streamSettings.sockopt = ((.streamSettings.sockopt // {}) + {
+                        "tcpFastOpen": true,
+                        "tcpKeepAliveIdle": 60,
+                        "tcpNoDelay": true,
+                        "trustedXForwardedFor": ["CF-Connecting-IP"]
+                    }) |
                     .streamSettings.xhttpSettings = ((.streamSettings.xhttpSettings // {"mode": "auto"}) + {"path": $path})
                 else . end)
             else
@@ -1656,7 +1661,12 @@ _cf_sync_xhttp_tunnel_inbound() {
                     "streamSettings": {
                         "network": "xhttp",
                         "security": "none",
-                        "sockopt": {"trustedXForwardedFor": ["CF-Connecting-IP"]},
+                        "sockopt": {
+                            "tcpFastOpen": true,
+                            "tcpKeepAliveIdle": 60,
+                            "tcpNoDelay": true,
+                            "trustedXForwardedFor": ["CF-Connecting-IP"]
+                        },
                         "xhttpSettings": {"mode": "auto", "path": $path}
                     },
                     "sniffing": {

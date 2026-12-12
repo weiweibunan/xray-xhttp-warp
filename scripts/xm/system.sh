@@ -16,50 +16,287 @@ test_config() {
     XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
 }
 
-# 网络缓冲区 / 延迟调优（随 xm bbr 一并应用）
-#   - rmem_max / wmem_max / tcp_rmem|wmem 上限：≥16MB（QUIC/Hysteria2 的 quic-go 需约 7MB UDP 缓冲，高 RTT 大带宽 TCP 也受益）
-#   - tcp_fastopen=3：客户端+服务端均启用 TFO，省一次握手往返
-#   - tcp_notsent_lowat=131072：限制未发送队列堆积，降低多路复用下的排队延迟
-# 只"调高不调低"：系统现有值已更大时保持不变；容器内不可写的参数自动跳过。
+# 网络缓冲区 / 低延迟 / nf_conntrack 调优（随 xm bbr / xm doctor --fix 一并应用）
+#   - 按系统内存自适应分级 (支持 XM_TEST_MEM_MB 覆盖测试)：
+#       < 512MB      : max=8MiB (>=7MiB 满足 quic-go 且防小内存 OOM), default=256KiB, tcp=4096 87380 8388608, conntrack=65536
+#       512..2047MB  : max=16MiB, default=512KiB, tcp=4096 87380 16777216, conntrack=131072
+#       >= 2048MB    : max=32MiB, default=1MiB, tcp=4096 131072 33554432, conntrack=262144
+#   - 低延迟抗抖动：tcp_slow_start_after_idle=0（防 XHTTP/CF Tunnel H2 保活突发 cwnd 塌缩）、
+#     tcp_notsent_lowat=16384（抑制多路复用发送队列堆积）、tcp_mtu_probing=1（防 1280 MTU 隧道 PMTUD 黑洞）、
+#     tcp_fastopen=3、keepalive=60/10/6、somaxconn/syn_backlog/netdev_max_backlog=32768
+#   - >=512MB 主机采用“只调高不调低”策略；受限只读容器 /proc/sys 自动容错跳过。
+_xm_proc_sys_dir() {
+    local d="${XM_PROC_SYS_DIR:-${XM_PROC_SYS_ROOT:-${XM_TEST_PROC_SYS:-}}}"
+    if [ -n "$d" ]; then
+        printf '%s' "${d%/}"
+    elif [ -n "${XM_PROC_ROOT:-}" ]; then
+        printf '%s/sys' "${XM_PROC_ROOT%/}"
+    else
+        printf '/proc/sys'
+    fi
+}
+
+_xm_sys_module_dir() {
+    local d="${XM_SYS_MODULE_DIR:-${XM_SYS_MODULE_ROOT:-${XM_TEST_SYS_MODULE:-}}}"
+    if [ -n "$d" ]; then
+        printf '%s' "${d%/}"
+    elif [ -n "${XM_SYS_ROOT:-}" ]; then
+        printf '%s/module' "${XM_SYS_ROOT%/}"
+    else
+        printf '/sys/module'
+    fi
+}
+
+_xm_sysctl_dir() {
+    if [ -n "${XM_SYSCTL_DIR:-}" ]; then
+        printf '%s' "${XM_SYSCTL_DIR%/}"
+    elif [ "$(_xm_proc_sys_dir)" != "/proc/sys" ]; then
+        printf '%s/_sysctl.d' "$(_xm_proc_sys_dir)"
+    else
+        printf '/etc/sysctl.d'
+    fi
+}
+
+_xm_detect_mem_mb() {
+    if [[ "${XM_TEST_MEM_MB:-}" =~ ^[0-9]+$ ]] && [ "${XM_TEST_MEM_MB}" -gt 0 ]; then
+        printf '%s' "$XM_TEST_MEM_MB"
+        return 0
+    fi
+    local meminfo="${XM_MEMINFO_FILE:-/proc/meminfo}"
+    if [ -n "${XM_PROC_ROOT:-}" ] && [ -z "${XM_MEMINFO_FILE:-}" ] && [ -r "${XM_PROC_ROOT%/}/meminfo" ]; then
+        meminfo="${XM_PROC_ROOT%/}/meminfo"
+    fi
+    local line="" kb=""
+    if [ -r "$meminfo" ]; then
+        while IFS= read -r line; do
+            case "$line" in
+                MemTotal:*)
+                    line="${line#MemTotal:}"
+                    read -r kb _ <<< "$line"
+                    break
+                    ;;
+            esac
+        done < "$meminfo" 2>/dev/null || true
+    fi
+    if [[ "$kb" =~ ^[0-9]+$ ]] && [ "$kb" -gt 0 ]; then
+        printf '%d' "$(( kb / 1024 ))"
+        return 0
+    fi
+    printf '1024'
+}
+
+_xm_sysctl_get() {
+    local key="$1" proc_sys="${2:-$(_xm_proc_sys_dir)}"
+    local p="${proc_sys}/${key//.//}" val="" IFS=' '
+    local -a _parts=()
+    if [ -r "$p" ]; then
+        IFS= read -r val < "$p" 2>/dev/null || true
+        val="${val//$'\r'/}"
+        val="${val//$'\t'/ }"
+        IFS=' ' read -r -a _parts <<< "$val"
+        val="${_parts[*]}"
+    fi
+    if [ -z "$val" ] && [ "$proc_sys" = "/proc/sys" ] && command -v sysctl >/dev/null 2>&1; then
+        val=$(sysctl -n "$key" 2>/dev/null || true)
+        val="${val%%$'\n'*}"
+        val="${val//$'\r'/}"
+        val="${val//$'\t'/ }"
+        IFS=' ' read -r -a _parts <<< "$val"
+        val="${_parts[*]}"
+    fi
+    printf '%s' "$val"
+}
+
+_xm_sysctl_set() {
+    local key="$1" val="$2" proc_sys="${3:-$(_xm_proc_sys_dir)}"
+    local p="${proc_sys}/${key//.//}"
+    [ -e "$p" ] && [ -w "$p" ] || return 1
+    if ( printf '%s\n' "$val" > "$p" ) 2>/dev/null; then
+        return 0
+    fi
+    if [ "$proc_sys" = "/proc/sys" ] && command -v sysctl >/dev/null 2>&1; then
+        sysctl -w "${key}=${val}" >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+apply_conntrack_tuning() {
+    local proc_sys sys_mod sysctl_d ct_conf mem_mb ct_target cur_max new_max target_hash cur_hash="" tmp
+    local -a ct_lines=()
+    proc_sys=$(_xm_proc_sys_dir)
+    sys_mod=$(_xm_sys_module_dir)
+    sysctl_d=$(_xm_sysctl_dir)
+    ct_conf="${sysctl_d}/99-xray-conntrack.conf"
+
+    if [ "$proc_sys" = "/proc/sys" ] && [ ! -e "${proc_sys}/net/netfilter/nf_conntrack_max" ]; then
+        local hop_cfg="${HY2_HOP_CONF:-$(_xm_etc_dir)/hy2_hop.conf}"
+        if [ -f "$hop_cfg" ] && grep -qE '^HY2_HOP_ENABLED="?1"?' "$hop_cfg" 2>/dev/null; then
+            modprobe nf_conntrack 2>/dev/null || true
+        fi
+    fi
+
+    [ -e "${proc_sys}/net/netfilter/nf_conntrack_max" ] && [ -w "${proc_sys}/net/netfilter/nf_conntrack_max" ] || return 0
+
+    mem_mb=$(_xm_detect_mem_mb)
+    if [ "$mem_mb" -lt 512 ]; then
+        ct_target=65536
+    elif [ "$mem_mb" -lt 2048 ]; then
+        ct_target=131072
+    else
+        ct_target=262144
+    fi
+
+    cur_max=$(_xm_sysctl_get "net.netfilter.nf_conntrack_max" "$proc_sys")
+    [[ "$cur_max" =~ ^[0-9]+$ ]] || cur_max=0
+    new_max="$cur_max"
+    [ "$new_max" -lt "$ct_target" ] && new_max="$ct_target"
+
+    if _xm_sysctl_set "net.netfilter.nf_conntrack_max" "$new_max" "$proc_sys"; then
+        ct_lines+=("net.netfilter.nf_conntrack_max = $new_max")
+    else
+        return 0
+    fi
+
+    target_hash=$(( new_max / 4 ))
+    local hash_file="${sys_mod}/nf_conntrack/parameters/hashsize"
+    if [ -e "$hash_file" ] && [ -w "$hash_file" ]; then
+        IFS= read -r cur_hash < "$hash_file" 2>/dev/null || cur_hash=0
+        cur_hash="${cur_hash//[[:space:]]/}"
+        [[ "$cur_hash" =~ ^[0-9]+$ ]] || cur_hash=0
+        if [ "$cur_hash" -lt "$target_hash" ]; then
+            ( printf '%s\n' "$target_hash" > "$hash_file" ) 2>/dev/null || true
+        fi
+    fi
+
+    if [ -e "${proc_sys}/net/netfilter/nf_conntrack_udp_timeout" ] && \
+       _xm_sysctl_set "net.netfilter.nf_conntrack_udp_timeout" "20" "$proc_sys"; then
+        ct_lines+=("net.netfilter.nf_conntrack_udp_timeout = 20")
+    fi
+    if [ -e "${proc_sys}/net/netfilter/nf_conntrack_udp_timeout_stream" ] && \
+       _xm_sysctl_set "net.netfilter.nf_conntrack_udp_timeout_stream" "60" "$proc_sys"; then
+        ct_lines+=("net.netfilter.nf_conntrack_udp_timeout_stream = 60")
+    fi
+
+    if [ "${#ct_lines[@]}" -gt 0 ]; then
+        mkdir -p "$sysctl_d" 2>/dev/null || true
+        tmp=$(mktemp)
+        {
+            echo "# Generated by xm bbr (xray-xhttp-warp): nf_conntrack hop-flood protection (${mem_mb}MB RAM)"
+            printf '%s\n' "${ct_lines[@]}"
+        } > "$tmp"
+        install -m 0644 "$tmp" "$ct_conf" 2>/dev/null || cp -f "$tmp" "$ct_conf" 2>/dev/null || true
+        rm -f "$tmp"
+        if command -v sysctl >/dev/null 2>&1; then
+            sysctl -e -p "$ct_conf" >/dev/null 2>&1 || sysctl -p "$ct_conf" >/dev/null 2>&1 || true
+        fi
+    fi
+    return 0
+}
+
 apply_net_tuning() {
-    local conf="/etc/sysctl.d/99-xray-tune.conf"
-    local target=16777216 def_target=1048576 lowat=131072
-    local key cur cur_w val min def max tmp
+    local proc_sys sysctl_d conf mem_mb target def_target tcp_def tier_label
+    local lowat=16384 backlog=32768
+    local key cur cur_w val min def max tmp pair k_name k_val
     local -a lines=()
 
-    mkdir -p /etc/sysctl.d 2>/dev/null || true
+    proc_sys=$(_xm_proc_sys_dir)
+    sysctl_d=$(_xm_sysctl_dir)
+    conf="${sysctl_d}/99-xray-tune.conf"
+    mem_mb=$(_xm_detect_mem_mb)
+
+    if [ "$mem_mb" -lt 512 ]; then
+        target=8388608
+        def_target=262144
+        tcp_def=87380
+        tier_label="<512MB (${mem_mb}MB -> 8MiB max / 256KiB default)"
+    elif [ "$mem_mb" -lt 2048 ]; then
+        target=16777216
+        def_target=524288
+        tcp_def=87380
+        tier_label="512-2047MB (${mem_mb}MB -> 16MiB max / 512KiB default)"
+    else
+        target=33554432
+        def_target=1048576
+        tcp_def=131072
+        tier_label=">=2048MB (${mem_mb}MB -> 32MiB max / 1MiB default)"
+    fi
+
+    mkdir -p "$sysctl_d" 2>/dev/null || true
 
     for key in net.core.rmem_max net.core.wmem_max; do
-        [ -e "/proc/sys/${key//.//}" ] || continue
-        cur=$(sysctl -n "$key" 2>/dev/null || echo 0)
+        [ -e "${proc_sys}/${key//.//}" ] || continue
+        cur=$(_xm_sysctl_get "$key" "$proc_sys")
         [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
-        [ "$cur" -lt "$target" ] && cur=$target
-        lines+=("$key = $cur")
+        if [ "$mem_mb" -lt 512 ]; then
+            cur=$target
+        else
+            [ "$cur" -lt "$target" ] && cur=$target
+        fi
+        if _xm_sysctl_set "$key" "$cur" "$proc_sys"; then
+            lines+=("$key = $cur")
+        fi
     done
 
     for key in net.core.rmem_default net.core.wmem_default; do
-        [ -e "/proc/sys/${key//.//}" ] || continue
-        cur=$(sysctl -n "$key" 2>/dev/null || echo 0)
+        [ -e "${proc_sys}/${key//.//}" ] || continue
+        cur=$(_xm_sysctl_get "$key" "$proc_sys")
         [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
-        [ "$cur" -lt "$def_target" ] && cur=$def_target
-        lines+=("$key = $cur")
+        if [ "$mem_mb" -lt 512 ]; then
+            cur=$def_target
+        else
+            [ "$cur" -lt "$def_target" ] && cur=$def_target
+        fi
+        if _xm_sysctl_set "$key" "$cur" "$proc_sys"; then
+            lines+=("$key = $cur")
+        fi
     done
 
     for key in net.ipv4.tcp_rmem net.ipv4.tcp_wmem; do
-        [ -e "/proc/sys/${key//.//}" ] || continue
-        val=$(sysctl -n "$key" 2>/dev/null || true)
-        read -r min def max <<< "$val"
-        [[ "$min" =~ ^[0-9]+$ && "$def" =~ ^[0-9]+$ && "$max" =~ ^[0-9]+$ ]] || continue
-        [ "$max" -lt "$target" ] && max=$target
-        lines+=("$key = $min $def $max")
+        [ -e "${proc_sys}/${key//.//}" ] || continue
+        val=$(_xm_sysctl_get "$key" "$proc_sys")
+        min=""; def=""; max=""
+        read -r min def max _ <<< "$val"
+        if [ "$mem_mb" -lt 512 ]; then
+            min=4096
+            def=$tcp_def
+            max=$target
+        else
+            if [[ ! "$min" =~ ^[0-9]+$ ]] || [ "$min" -le 0 ]; then min=4096; fi
+            if [[ ! "$def" =~ ^[0-9]+$ ]] || [ "$def" -lt "$tcp_def" ]; then def=$tcp_def; fi
+            if [[ ! "$max" =~ ^[0-9]+$ ]] || [ "$max" -lt "$target" ]; then max=$target; fi
+        fi
+        if _xm_sysctl_set "$key" "$min $def $max" "$proc_sys"; then
+            lines+=("$key = $min $def $max")
+        fi
     done
 
-    if [ -e /proc/sys/net/ipv4/tcp_fastopen ]; then
-        lines+=("net.ipv4.tcp_fastopen = 3")
-    fi
-    if [ -e /proc/sys/net/ipv4/tcp_notsent_lowat ]; then
-        lines+=("net.ipv4.tcp_notsent_lowat = $lowat")
-    fi
+    for pair in \
+        "net.ipv4.tcp_fastopen:3" \
+        "net.ipv4.tcp_slow_start_after_idle:0" \
+        "net.ipv4.tcp_notsent_lowat:${lowat}" \
+        "net.ipv4.tcp_mtu_probing:1" \
+        "net.ipv4.tcp_keepalive_time:60" \
+        "net.ipv4.tcp_keepalive_intvl:10" \
+        "net.ipv4.tcp_keepalive_probes:6"; do
+        k_name="${pair%%:*}"
+        k_val="${pair#*:}"
+        [ -e "${proc_sys}/${k_name//.//}" ] || continue
+        if _xm_sysctl_set "$k_name" "$k_val" "$proc_sys"; then
+            lines+=("${k_name} = ${k_val}")
+        fi
+    done
+
+    for key in net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.core.netdev_max_backlog; do
+        [ -e "${proc_sys}/${key//.//}" ] || continue
+        cur=$(_xm_sysctl_get "$key" "$proc_sys")
+        [[ "$cur" =~ ^[0-9]+$ ]] || cur=0
+        [ "$cur" -lt "$backlog" ] && cur=$backlog
+        if _xm_sysctl_set "$key" "$cur" "$proc_sys"; then
+            lines+=("$key = $cur")
+        fi
+    done
+
+    apply_conntrack_tuning || true
 
     if [ "${#lines[@]}" -eq 0 ]; then
         echo -e "${YELLOW}⚠️ 当前环境不支持写入网络内核参数（可能为受限容器），已跳过缓冲区/TFO 调优。${PLAIN}"
@@ -68,55 +305,83 @@ apply_net_tuning() {
 
     tmp=$(mktemp)
     {
-        echo "# Generated by xm bbr (xray-xhttp-warp): network buffer / latency tuning"
+        echo "# Generated by xm bbr (xray-xhttp-warp): adaptive RAM-tier buffer & low-latency tuning (${tier_label})"
         printf '%s\n' "${lines[@]}"
     } > "$tmp"
     install -m 0644 "$tmp" "$conf" 2>/dev/null || cp -f "$tmp" "$conf" 2>/dev/null || true
     rm -f "$tmp"
 
-    sysctl -p "$conf" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+    if command -v sysctl >/dev/null 2>&1; then
+        if [ "$proc_sys" = "/proc/sys" ] && [ -z "${XM_SYSCTL_DIR:-}" ]; then
+            sysctl -e -p "$conf" >/dev/null 2>&1 || sysctl -p "$conf" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+        else
+            sysctl -e -p "$conf" >/dev/null 2>&1 || sysctl -p "$conf" >/dev/null 2>&1 || true
+        fi
+    fi
 
-    echo -e "${CYAN}>>> 网络调优已写入 ${conf}，当前生效值：${PLAIN}"
-    for key in net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen net.ipv4.tcp_notsent_lowat; do
-        [ -e "/proc/sys/${key//.//}" ] || continue
-        printf '    %-28s %s\n' "$key" "$(sysctl -n "$key" 2>/dev/null | tr '\t' ' ')"
+    echo -e "${CYAN}>>> 网络调优已写入 ${conf} [内存档位: ${tier_label}]，当前生效值：${PLAIN}"
+    for key in \
+        net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default \
+        net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen \
+        net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat net.ipv4.tcp_mtu_probing \
+        net.ipv4.tcp_keepalive_time net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.core.netdev_max_backlog \
+        net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_udp_timeout_stream; do
+        [ -e "${proc_sys}/${key//.//}" ] || continue
+        printf '    %-38s %s\n' "$key" "$(_xm_sysctl_get "$key" "$proc_sys")"
     done
-    cur=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-    cur_w=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+    cur=$(_xm_sysctl_get "net.core.rmem_max" "$proc_sys")
+    cur_w=$(_xm_sysctl_get "net.core.wmem_max" "$proc_sys")
     if { [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -lt 7340032 ]; } || { [[ "$cur_w" =~ ^[0-9]+$ ]] && [ "$cur_w" -lt 7340032 ]; }; then
         echo -e "${YELLOW}⚠️ rmem_max / wmem_max 未达到 7MB，可能受宿主机/容器限制；QUIC(H3/Hy2/CF Tunnel) 节点可能出现缓冲区不足警告。${PLAIN}"
     else
-        echo -e "${GREEN}✅ UDP/TCP 缓冲区、TFO 与 notsent_lowat 调优已生效${PLAIN}"
+        echo -e "${GREEN}✅ 自适应 UDP/TCP 缓冲区、TFO、slow_start_after_idle=0、MTU 探测与 conntrack 调优已生效${PLAIN}"
     fi
 }
 
 enable_bbr() {
     echo -e "${CYAN}>>> 正在检查并开启系统 TCP BBR + fq 加速与网络参数调优...${PLAIN}"
-    local current_cc current_qdisc new_cc new_qdisc
-    current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-    current_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
-    if [ "$current_cc" = "bbr" ] && [ "$current_qdisc" = "fq" ] && [ -f /etc/sysctl.d/99-bbr.conf ]; then
+    local proc_sys sysctl_d sysctl_main bbr_conf current_cc current_qdisc new_cc new_qdisc
+    proc_sys=$(_xm_proc_sys_dir)
+    sysctl_d=$(_xm_sysctl_dir)
+    sysctl_main="${XM_SYSCTL_CONF:-/etc/sysctl.conf}"
+    bbr_conf="${sysctl_d}/99-bbr.conf"
+
+    current_cc=$(_xm_sysctl_get "net.ipv4.tcp_congestion_control" "$proc_sys")
+    [ -n "$current_cc" ] || current_cc="unknown"
+    current_qdisc=$(_xm_sysctl_get "net.core.default_qdisc" "$proc_sys")
+    [ -n "$current_qdisc" ] || current_qdisc="unknown"
+    if [ "$current_cc" = "bbr" ] && [ "$current_qdisc" = "fq" ] && [ -f "$bbr_conf" ]; then
         echo -e "${GREEN}✅ 系统已启用 BBR + fq 加速！当前算法：${current_cc} (队列: ${current_qdisc})${PLAIN}"
         apply_net_tuning
         return 0
     fi
 
-    modprobe tcp_bbr 2>/dev/null || true
-    mkdir -p /etc/sysctl.d 2>/dev/null || true
-    if cat > /etc/sysctl.d/99-bbr.conf 2>/dev/null << 'BBRCONF'
+    [ "$proc_sys" = "/proc/sys" ] && { modprobe tcp_bbr 2>/dev/null || true; }
+    mkdir -p "$sysctl_d" 2>/dev/null || true
+    if cat > "$bbr_conf" 2>/dev/null << 'BBRCONF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 BBRCONF
     then
-        if [ -f /etc/sysctl.conf ]; then
-            sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf 2>/dev/null || true
-            sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf 2>/dev/null || true
+        if [ "$proc_sys" = "/proc/sys" ] && [ -f "$sysctl_main" ]; then
+            sed -i '/net.core.default_qdisc/d' "$sysctl_main" 2>/dev/null || true
+            sed -i '/net.ipv4.tcp_congestion_control/d' "$sysctl_main" 2>/dev/null || true
         fi
-        sysctl -p /etc/sysctl.d/99-bbr.conf >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+        _xm_sysctl_set "net.core.default_qdisc" "fq" "$proc_sys" || true
+        _xm_sysctl_set "net.ipv4.tcp_congestion_control" "bbr" "$proc_sys" || true
+        if command -v sysctl >/dev/null 2>&1; then
+            if [ "$proc_sys" = "/proc/sys" ] && [ -z "${XM_SYSCTL_DIR:-}" ]; then
+                sysctl -e -p "$bbr_conf" >/dev/null 2>&1 || sysctl -p "$bbr_conf" >/dev/null 2>&1 || sysctl --system >/dev/null 2>&1 || true
+            else
+                sysctl -e -p "$bbr_conf" >/dev/null 2>&1 || sysctl -p "$bbr_conf" >/dev/null 2>&1 || true
+            fi
+        fi
     fi
 
-    new_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-    new_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+    new_cc=$(_xm_sysctl_get "net.ipv4.tcp_congestion_control" "$proc_sys")
+    [ -n "$new_cc" ] || new_cc="unknown"
+    new_qdisc=$(_xm_sysctl_get "net.core.default_qdisc" "$proc_sys")
+    [ -n "$new_qdisc" ] || new_qdisc="unknown"
     if [ "$new_cc" = "bbr" ]; then
         echo -e "${GREEN}🎉 成功开启 TCP BBR 加速！当前算法：${new_cc} (队列: ${new_qdisc})${PLAIN}"
     else
@@ -1072,7 +1337,7 @@ doctor_print_help() {
 
 功能:
   一键穿透体检全栈 8 大核心模块，并支持自动自愈修复：
-    1. 内核 TCP BBR、QUIC 7MB UDP 缓冲区 (rmem_max/wmem_max) 与系统时钟
+    1. 内核 TCP BBR、内存分级 UDP/TCP 缓冲、低延迟参数 (slow_start_after_idle/notsent_lowat) 与 nf_conntrack 饱和度
     2. Xray 内核可执行性、config.json 语法校验、服务存活与监听端口
     3. GeoSite / GeoIP 分流规则库完整性
     4. SSL / 短期 IP 证书公私钥匹配、剩余有效期预警与自动续期
@@ -1108,11 +1373,11 @@ _doctor_validate_json_file() {
     local f="$1"
     [ -s "$f" ] || return 1
     if command -v jq >/dev/null 2>&1; then
-        jq empty "$f" >/dev/null 2>&1
+        jq empty < "$f" >/dev/null 2>&1
         return $?
     fi
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -m json.tool "$f" >/dev/null 2>&1
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then
+        python3 -m json.tool < "$f" >/dev/null 2>&1
         return $?
     fi
     grep -q '{' "$f" 2>/dev/null && grep -q '}' "$f" 2>/dev/null
@@ -1238,46 +1503,119 @@ manage_doctor() {
         return 0
     }
 
-    # --- [1/8] 内核 BBR、QUIC 7MB UDP 缓冲区与系统时钟 ---
-    local st1="ok" fx1="false" det1="" hint1="" now_ep=0
+    # --- [1/8] 内核 BBR、自适应 UDP/TCP 缓冲、低延迟参数与 nf_conntrack 容量 ---
+    local st1="ok" fx1="false" det1="" hint1="" now_ep=0 proc_sys1
+    proc_sys1=$(_xm_proc_sys_dir)
     now_ep=$(date +%s 2>/dev/null || echo 0)
     if [ "$now_ep" -gt 0 ] && [ "$now_ep" -lt 1700000000 ]; then
         st1="fail"
         det1="系统时钟严重落后 (epoch=${now_ep})，会导致 TLS/ECH/WireGuard/ACME 全部握手失败"
         hint1="请启用 chrony / systemd-timesyncd 同步 NTP 时间"
-    elif [ -e /proc/sys/net/core/rmem_max ]; then
-        local cc rmem wmem
-        cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-        rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-        wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
-        [[ "$rmem" =~ ^[0-9]+$ ]] || rmem=0
-        [[ "$wmem" =~ ^[0-9]+$ ]] || wmem=0
-        if [ "$rmem" -lt 7340032 ] || [ "$wmem" -lt 7340032 ] || [ "$cc" != "bbr" ]; then
-            if [ "$do_fix" -eq 1 ]; then
-                enable_bbr >/dev/null 2>&1 || apply_net_tuning >/dev/null 2>&1 || true
-                cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
-                rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-                wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
-                [[ "$rmem" =~ ^[0-9]+$ ]] || rmem=0
-                [[ "$wmem" =~ ^[0-9]+$ ]] || wmem=0
-                if [ "$rmem" -ge 7340032 ] && [ "$wmem" -ge 7340032 ]; then
-                    fx1="true"
+    elif [ -e "${proc_sys1}/net/core/rmem_max" ] || \
+         [ -e "${proc_sys1}/net/ipv4/tcp_slow_start_after_idle" ] || \
+         [ -e "${proc_sys1}/net/ipv4/tcp_notsent_lowat" ] || \
+         [ -e "${proc_sys1}/net/netfilter/nf_conntrack_max" ]; then
+        local _kn_issues_before=0 _kn_issues_after=0 _kn_p=""
+        local cc="" rmem=0 wmem=0 ss_idle="" lowat="" ct_max=0 ct_cnt=0 ct_pct=0
+        local -a _kn_probs=() _kn_ok_parts=()
+
+        _doctor_probe_kernel_net() {
+            _kn_probs=()
+            _kn_ok_parts=()
+            cc=""; rmem=0; wmem=0; ss_idle=""; lowat=""; ct_max=0; ct_cnt=0; ct_pct=0
+
+            if [ -e "${proc_sys1}/net/ipv4/tcp_congestion_control" ]; then
+                cc=$(_xm_sysctl_get "net.ipv4.tcp_congestion_control" "$proc_sys1")
+                [ -n "$cc" ] || cc="unknown"
+                if [ "$cc" != "bbr" ]; then
+                    _kn_probs+=("拥塞控制=${cc} (建议 bbr)")
+                else
+                    _kn_ok_parts+=("BBR 已开启")
                 fi
             fi
+
+            if [ -e "${proc_sys1}/net/core/rmem_max" ] || [ -e "${proc_sys1}/net/core/wmem_max" ]; then
+                rmem=$(_xm_sysctl_get "net.core.rmem_max" "$proc_sys1")
+                wmem=$(_xm_sysctl_get "net.core.wmem_max" "$proc_sys1")
+                [[ "$rmem" =~ ^[0-9]+$ ]] || rmem=0
+                [[ "$wmem" =~ ^[0-9]+$ ]] || wmem=0
+                if { [ -e "${proc_sys1}/net/core/rmem_max" ] && [ "$rmem" -lt 7340032 ]; } || \
+                   { [ -e "${proc_sys1}/net/core/wmem_max" ] && [ "$wmem" -lt 7340032 ]; }; then
+                    _kn_probs+=("UDP缓冲偏小 rmem_max=${rmem}/wmem_max=${wmem} (建议 >=7340032)")
+                else
+                    _kn_ok_parts+=("UDP缓冲=${rmem}")
+                fi
+            fi
+
+            if [ -e "${proc_sys1}/net/ipv4/tcp_slow_start_after_idle" ]; then
+                ss_idle=$(_xm_sysctl_get "net.ipv4.tcp_slow_start_after_idle" "$proc_sys1")
+                if [ "$ss_idle" != "0" ]; then
+                    _kn_probs+=("tcp_slow_start_after_idle=${ss_idle:-unknown} (应为 0)")
+                else
+                    _kn_ok_parts+=("slow_start_after_idle=0")
+                fi
+            fi
+
+            if [ -e "${proc_sys1}/net/ipv4/tcp_notsent_lowat" ]; then
+                lowat=$(_xm_sysctl_get "net.ipv4.tcp_notsent_lowat" "$proc_sys1")
+                if [[ ! "$lowat" =~ ^[0-9]+$ ]] || [ "$lowat" -le 0 ] || [ "$lowat" -gt 32768 ]; then
+                    _kn_probs+=("tcp_notsent_lowat=${lowat:-unknown} (建议 <=32768)")
+                else
+                    _kn_ok_parts+=("notsent_lowat=${lowat}")
+                fi
+            fi
+
+            if [ -e "${proc_sys1}/net/netfilter/nf_conntrack_max" ]; then
+                ct_max=$(_xm_sysctl_get "net.netfilter.nf_conntrack_max" "$proc_sys1")
+                [[ "$ct_max" =~ ^[0-9]+$ ]] || ct_max=0
+                if [ -e "${proc_sys1}/net/netfilter/nf_conntrack_count" ]; then
+                    ct_cnt=$(_xm_sysctl_get "net.netfilter.nf_conntrack_count" "$proc_sys1")
+                    [[ "$ct_cnt" =~ ^[0-9]+$ ]] || ct_cnt=0
+                fi
+                if [ "$ct_max" -gt 0 ]; then
+                    ct_pct=$(( ct_cnt * 100 / ct_max ))
+                    if [ "$ct_pct" -ge 75 ]; then
+                        _kn_probs+=("nf_conntrack 饱和度过高 ${ct_cnt}/${ct_max} (${ct_pct}% >= 75%)")
+                    else
+                        _kn_ok_parts+=("nf_conntrack=${ct_cnt}/${ct_max} (${ct_pct}%)")
+                    fi
+                fi
+            fi
+        }
+
+        _doctor_probe_kernel_net
+        _kn_issues_before="${#_kn_probs[@]}"
+        if [ "$_kn_issues_before" -gt 0 ] && [ "$do_fix" -eq 1 ]; then
+            enable_bbr >/dev/null 2>&1 || apply_net_tuning >/dev/null 2>&1 || true
+            apply_conntrack_tuning >/dev/null 2>&1 || true
+            _doctor_probe_kernel_net
+            _kn_issues_after="${#_kn_probs[@]}"
+            if [ "$_kn_issues_after" -lt "$_kn_issues_before" ]; then
+                fx1="true"
+            fi
         fi
-        if [ "$rmem" -ge 7340032 ] && [ "$wmem" -ge 7340032 ] && [ "$cc" = "bbr" ]; then
+        unset -f _doctor_probe_kernel_net 2>/dev/null || true
+
+        if [ "${#_kn_probs[@]}" -eq 0 ]; then
             st1="ok"
-            det1="BBR 已开启，UDP 缓冲区达标 (rmem_max=${rmem}, wmem_max=${wmem})"
+            det1=""
+            for _kn_p in "${_kn_ok_parts[@]}"; do
+                det1+="${det1:+, }${_kn_p}"
+            done
+            [ -n "$det1" ] || det1="内核网络参数与系统时钟正常"
         else
             st1="warn"
-            det1="拥塞控制=${cc}, rmem_max=${rmem}, wmem_max=${wmem} (建议 >=7340032)"
-            hint1="可执行 xm bbr 或在宿主机放宽容器 sysctl 限制"
+            det1=""
+            for _kn_p in "${_kn_probs[@]}"; do
+                det1+="${det1:+; }${_kn_p}"
+            done
+            hint1="可执行 xm doctor --fix 或 xm bbr 自动应用低延迟内核调优与 nf_conntrack 扩容"
         fi
     else
         st1="ok"
         det1="系统时钟正常 (当前环境无 /proc/sys 内核可写接口，已跳过 sysctl 缓冲检查)"
     fi
-    _doc_record "kernel_net" "内核 BBR、UDP 缓冲与系统时钟" "$st1" "$fx1" "$det1" "$hint1"
+    _doc_record "kernel_net" "内核 BBR、低延迟缓冲与 conntrack 容量" "$st1" "$fx1" "$det1" "$hint1"
 
     # --- [2/8] Xray 内核、config.json 语法与运行状态 ---
     local st2="ok" fx2="false" det2="" hint2=""

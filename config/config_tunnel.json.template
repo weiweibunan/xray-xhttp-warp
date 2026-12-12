@@ -30,6 +30,9 @@
         "network": "xhttp",
         "security": "none",
         "sockopt": {
+          "tcpFastOpen": true,
+          "tcpKeepAliveIdle": 60,
+          "tcpNoDelay": true,
           "trustedXForwardedFor": [
             "CF-Connecting-IP"
           ]
@@ -49,7 +52,14 @@
   "outbounds": [
     {
       "tag": "direct",
-      "protocol": "freedom"
+      "protocol": "freedom",
+      "streamSettings": {
+        "sockopt": {
+          "tcpFastOpen": true,
+          "tcpKeepAliveIdle": 60,
+          "tcpNoDelay": true
+        }
+      }
     },
     {
       "tag": "warp-ipv6-out",
