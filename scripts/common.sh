@@ -577,7 +577,7 @@ _cf_common_now_ms() {
 
 _cf_common_pick_metrics_port() {
     local p
-    for p in $(seq 43120 43220); do
+    for p in $(seq 43120 43240); do
         if command -v ss >/dev/null 2>&1; then
             ss -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" || { echo "$p"; return 0; }
         elif command -v netstat >/dev/null 2>&1; then
@@ -590,163 +590,285 @@ _cf_common_pick_metrics_port() {
     echo "43199"
 }
 
-_cf_common_probe_proto() {
-    local proto="$1" token="$2" domain="${3:-}"
-    _PROBE_READY=0
-    _PROBE_REG_MS=99999
-    _PROBE_E2E_OK=0
-    _PROBE_E2E_MS=99999
+_cf_common_kill_pid() {
+    local p="${1:-}" _k
+    [ -n "$p" ] || return 0
+    kill "$p" 2>/dev/null || true
+    for _k in $(seq 1 20); do
+        kill -0 "$p" 2>/dev/null || break
+        sleep 0.05
+    done
+    kill -9 "$p" 2>/dev/null || true
+    wait "$p" 2>/dev/null || true
+}
+
+_cf_common_stop_existing_except() {
+    local keep_pid="${1:-}"
+    if is_systemd; then
+        systemctl stop cloudflared >/dev/null 2>&1 || true
+    else
+        local p
+        for p in $(pgrep -x cloudflared 2>/dev/null || true); do
+            [ -n "$keep_pid" ] && [ "$p" = "$keep_pid" ] && continue
+            _cf_common_kill_pid "$p"
+        done
+    fi
+}
+
+_cf_common_prewarm_dns() {
+    local domain="${1:-}" h
+    for h in region1.v2.argotunnel.com region2.v2.argotunnel.com $domain; do
+        [ -n "$h" ] || continue
+        if command -v getent >/dev/null 2>&1; then
+            getent ahosts "$h" >/dev/null 2>&1 || true
+        else
+            curl -sI --connect-timeout 1 --max-time 1 "https://${h}" >/dev/null 2>&1 || true
+        fi
+    done
+}
+
+_cf_common_start_connector() {
+    local proto="$1" token="$2"
+    _CUR_PID=""
+    _CUR_MPORT=""
+    _CUR_LOG=""
+    _CUR_READY=0
+    _CUR_REG_MS=99999
 
     local cf_bin="/usr/local/bin/cloudflared"
     [ -x "$cf_bin" ] || return 1
     [ -n "$token" ] || return 1
 
-    local mport tmp_log bpid="" t0 i wcode res r_code r_time r_ms sum_ms=0 ok_cnt=0
-    mport=$(_cf_common_pick_metrics_port)
-    tmp_log=$(mktemp /tmp/cf-probe-${proto}.XXXXXX.log)
+    local t0 i
+    _CUR_MPORT=$(_cf_common_pick_metrics_port)
+    _CUR_LOG=$(mktemp /tmp/cf-probe-${proto}.XXXXXX.log)
 
     t0=$(_cf_common_now_ms)
     TUNNEL_TOKEN="$token" "$cf_bin" tunnel --no-autoupdate --edge-ip-version auto \
-        --protocol "$proto" --metrics "127.0.0.1:${mport}" run >"$tmp_log" 2>&1 &
-    bpid=$!
+        --protocol "$proto" --metrics "127.0.0.1:${_CUR_MPORT}" run >"$_CUR_LOG" 2>&1 &
+    _CUR_PID=$!
 
-    for i in $(seq 1 55); do
-        kill -0 "$bpid" 2>/dev/null || break
-        if curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/ready" >/dev/null 2>&1; then
-            _PROBE_READY=1
-            _PROBE_REG_MS=$(( $(_cf_common_now_ms) - t0 ))
-            [ "$_PROBE_REG_MS" -lt 1 ] && _PROBE_REG_MS=1
+    for i in $(seq 1 110); do
+        kill -0 "$_CUR_PID" 2>/dev/null || break
+        if curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${_CUR_MPORT}/ready" >/dev/null 2>&1; then
+            _CUR_READY=1
+            _CUR_REG_MS=$(( $(_cf_common_now_ms) - t0 ))
+            [ "$_CUR_REG_MS" -lt 1 ] && _CUR_REG_MS=1
             break
+        fi
+        sleep 0.05
+    done
+    return 0
+}
+
+_cf_common_wait_ha() {
+    local bpid="$1" mport="$2" target_ha="${3:-2}" _hi _ha_cnt
+    for _hi in $(seq 1 25); do
+        kill -0 "$bpid" 2>/dev/null || return 1
+        _ha_cnt=$(curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
+            | awk '/^cloudflared_tunnel_ha_connections[[:space:]]/ {printf "%d", $2; exit}')
+        if [ "${_ha_cnt:-0}" -ge "$target_ha" ]; then
+            return 0
         fi
         sleep 0.1
     done
-
-    if [ "$_PROBE_READY" -eq 1 ] && [ -n "$domain" ]; then
-        local _hi _ha_cnt _wi warm_ok=0
-        for _hi in $(seq 1 15); do
-            kill -0 "$bpid" 2>/dev/null || break
-            _ha_cnt=$(curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
-                | awk '/^cloudflared_tunnel_ha_connections[[:space:]]/ {printf "%d", $2; exit}')
-            if [ "${_ha_cnt:-0}" -ge 2 ]; then
-                break
-            fi
-            sleep 0.1
-        done
-        for _wi in 1 2 3 4; do
-            wcode=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warmup_${proto}_${_wi}_$$" 2>/dev/null || echo "000")
-            if [[ "$wcode" =~ ^[234][0-9][0-9]$ ]] || [ "$wcode" = "500" ] || [ "$wcode" = "502" ] || [ "$wcode" = "503" ]; then
-                warm_ok=1
-                break
-            fi
-            [ "$wcode" = "000" ] && [ "$_wi" -ge 2 ] && break
-            sleep 0.5
-        done
-        if [ "$warm_ok" -eq 1 ]; then
-            for i in 1 2 3 4; do
-                res=$(curl -sS -o /dev/null -w '%{http_code} %{time_starttransfer}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_bench_${proto}_${i}_$$" 2>/dev/null || echo "000 0")
-                r_code="${res%% *}"
-                r_time="${res#* }"
-                if [[ "$r_code" =~ ^[234][0-9][0-9]$ ]] || [ "$r_code" = "500" ] || [ "$r_code" = "502" ] || [ "$r_code" = "503" ]; then
-                    r_ms=$(awk -v t="$r_time" 'BEGIN { ms = int((t + 0) * 1000 + 0.5); if (ms < 1) ms = 1; print ms }')
-                    sum_ms=$(( sum_ms + r_ms ))
-                    ok_cnt=$(( ok_cnt + 1 ))
-                fi
-            done
-            if [ "$ok_cnt" -gt 0 ]; then
-                _PROBE_E2E_OK="$ok_cnt"
-                _PROBE_E2E_MS=$(( sum_ms / ok_cnt ))
-            fi
-        fi
-    fi
-
-    if [ -n "$bpid" ]; then
-        kill "$bpid" 2>/dev/null || true
-        for i in $(seq 1 15); do
-            kill -0 "$bpid" 2>/dev/null || break
-            sleep 0.1
-        done
-        kill -9 "$bpid" 2>/dev/null || true
-        wait "$bpid" 2>/dev/null || true
-    fi
-    rm -f "$tmp_log"
     return 0
+}
+
+_cf_common_measure_keepalive_rtt() {
+    local proto="$1" domain="$2" bpid="$3" mport="$4"
+    _KA_OK=0
+    _KA_RTT_MS=99999
+    _KA_LOST_PKTS=0
+
+    [ -n "$domain" ] || return 0
+    kill -0 "$bpid" 2>/dev/null || return 0
+
+    local _wi wcode warm_ok=0 raw_out parsed
+    for _wi in 1 2 3 4 5 6; do
+        wcode=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://${domain}/__cf_warm_${proto}_${_wi}_$$" 2>/dev/null || echo "000")
+        if [[ "$wcode" =~ ^[234][0-9][0-9]$ ]] || [ "$wcode" = "500" ] || [ "$wcode" = "502" ] || [ "$wcode" = "503" ]; then
+            warm_ok=1
+            break
+        fi
+        [ "$wcode" = "000" ] && [ "$_wi" -ge 2 ] && break
+        sleep 0.4
+    done
+
+    if [ "$warm_ok" -eq 1 ]; then
+        raw_out=$(curl -sS \
+            -w 'CFPROBE %{http_code} %{time_pretransfer} %{time_starttransfer}\n' \
+            --connect-timeout 3 --max-time 14 \
+            -o /dev/null "https://${domain}/__cf_ka_${proto}_0_$$" \
+            -o /dev/null "https://${domain}/__cf_ka_${proto}_1_$$" \
+            -o /dev/null "https://${domain}/__cf_ka_${proto}_2_$$" \
+            -o /dev/null "https://${domain}/__cf_ka_${proto}_3_$$" \
+            -o /dev/null "https://${domain}/__cf_ka_${proto}_4_$$" \
+            -o /dev/null "https://${domain}/__cf_ka_${proto}_5_$$" \
+            -o /dev/null "https://${domain}/__cf_ka_${proto}_6_$$" 2>/dev/null || true)
+
+        parsed=$(printf '%s\n' "$raw_out" | awk '
+            /^CFPROBE / {
+                idx++
+                if (idx == 1) next
+                code = $2
+                pre = $3 + 0
+                st = $4 + 0
+                if ((code ~ /^[234][0-9][0-9]$/) || code == "500" || code == "502" || code == "503") {
+                    ms = int(((st - pre) * 1000) + 0.5)
+                    if (ms < 1) ms = int((st * 1000) + 0.5)
+                    if (ms < 1) ms = 1
+                    cnt++
+                    sum += ms
+                    if (ms > max_ms) max_ms = ms
+                }
+            }
+            END {
+                if (cnt >= 4) {
+                    avg = int(((sum - max_ms) / (cnt - 1)) + 0.5)
+                } else if (cnt > 0) {
+                    avg = int((sum / cnt) + 0.5)
+                } else {
+                    avg = 99999
+                }
+                if (avg < 1) avg = 1
+                printf "%d %d\n", cnt, avg
+            }
+        ')
+        _KA_OK="${parsed%% *}"
+        _KA_RTT_MS="${parsed#* }"
+    fi
+
+    if [ "$proto" = "quic" ] && kill -0 "$bpid" 2>/dev/null; then
+        _KA_LOST_PKTS=$(curl -fsS --connect-timeout 1 --max-time 1 "http://127.0.0.1:${mport}/metrics" 2>/dev/null \
+            | awk '/^quic_client_lost_packets/ {sum += $2} END {printf "%d", sum + 0}')
+    fi
 }
 
 benchmark_cf_tunnel_protocol_common() {
     local token="$1" domain="${2:-}"
     _CF_BENCH_WINNER="auto"
 
-    log_info ">>> 正在实测对比 Cloudflare Tunnel H2 (http2/TCP+BBR) 与 H3 (quic/UDP) 性能..."
-    local h2_ready=0 h2_reg=99999 h2_ok=0 h2_e2e=99999
-    local h3_ready=0 h3_reg=99999 h3_ok=0 h3_e2e=99999
+    log_info ">>> 正在实测对比 Cloudflare Tunnel H2 (http2/TCP+BBR) 与 H3 (quic/UDP) 性能 (ABBA 双轮消偏)..."
+    _cf_common_prewarm_dns "$domain"
+
     local cc_cur="" bbr_on=0
     cc_cur=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
     [[ "$cc_cur" == bbr* ]] && bbr_on=1
 
-    _cf_common_probe_proto "http2" "$token" "$domain" || true
-    h2_ready="$_PROBE_READY"; h2_reg="$_PROBE_REG_MS"; h2_ok="$_PROBE_E2E_OK"; h2_e2e="$_PROBE_E2E_MS"
-    if [ "$h2_ready" -eq 1 ]; then
-        if [ "$h2_ok" -gt 0 ]; then
-            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 边缘握手 ${CYAN}${h2_reg}ms${PLAIN} | 端到端往返 ${CYAN}${h2_e2e}ms${PLAIN} (${h2_ok}/4 成功)"
-        else
-            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 边缘握手 ${CYAN}${h2_reg}ms${PLAIN} (域名回环未就绪，按边缘连接评估)"
-        fi
-    else
-        echo -e "  ${RED}●${PLAIN} H2 (http2 / TCP+BBR) : ${RED}连接超时或失败${PLAIN}"
+    local h2_r1_ok=0 h2_r1_ms=0 h2_r2_ok=0 h2_r2_ms=0
+    local h3_r1_ok=0 h3_r1_ms=0 h3_r2_ok=0 h3_r2_ms=0
+    local h2_ok=0 h2_rtt=99999 h3_ok=0 h3_rtt=99999 h3_lost=0
+    local pid_h3="" mp_h3="" log_h3="" pid_h2="" mp_h2="" log_h2=""
+
+    _cf_common_start_connector "http2" "$token" || true
+    h2_r1_ok="$_CUR_READY"; h2_r1_ms="$_CUR_REG_MS"
+    _cf_common_kill_pid "$_CUR_PID"; rm -f "$_CUR_LOG"
+
+    _cf_common_start_connector "quic" "$token" || true
+    h3_r1_ok="$_CUR_READY"; h3_r1_ms="$_CUR_REG_MS"
+    _cf_common_kill_pid "$_CUR_PID"; rm -f "$_CUR_LOG"
+
+    _cf_common_start_connector "quic" "$token" || true
+    h3_r2_ok="$_CUR_READY"; h3_r2_ms="$_CUR_REG_MS"
+    pid_h3="$_CUR_PID"; mp_h3="$_CUR_MPORT"; log_h3="$_CUR_LOG"
+    if [ "$h3_r2_ok" -eq 1 ] && [ -n "$domain" ]; then
+        _cf_common_wait_ha "$pid_h3" "$mp_h3" 2 || true
+        _cf_common_stop_existing_except "$pid_h3"
+        sleep 0.3
+        _cf_common_measure_keepalive_rtt "quic" "$domain" "$pid_h3" "$mp_h3"
+        h3_ok="$_KA_OK"; h3_rtt="$_KA_RTT_MS"; h3_lost="$_KA_LOST_PKTS"
     fi
 
-    sleep 0.5
-    _cf_common_probe_proto "quic" "$token" "$domain" || true
-    h3_ready="$_PROBE_READY"; h3_reg="$_PROBE_REG_MS"; h3_ok="$_PROBE_E2E_OK"; h3_e2e="$_PROBE_E2E_MS"
-    if [ "$h3_ready" -eq 1 ]; then
-        if [ "$h3_ok" -gt 0 ]; then
-            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 边缘握手 ${CYAN}${h3_reg}ms${PLAIN} | 端到端往返 ${CYAN}${h3_e2e}ms${PLAIN} (${h3_ok}/4 成功)"
-        else
-            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 边缘握手 ${CYAN}${h3_reg}ms${PLAIN} (域名回环未就绪，按边缘连接评估)"
-        fi
-    else
-        echo -e "  ${YELLOW}●${PLAIN} H3 (quic  / UDP)     : ${YELLOW}连接失败或 UDP 7844 受限${PLAIN}"
+    _cf_common_start_connector "http2" "$token" || true
+    h2_r2_ok="$_CUR_READY"; h2_r2_ms="$_CUR_REG_MS"
+    pid_h2="$_CUR_PID"; mp_h2="$_CUR_MPORT"; log_h2="$_CUR_LOG"
+    if [ "$h2_r2_ok" -eq 1 ] && [ -n "$domain" ]; then
+        _cf_common_wait_ha "$pid_h2" "$mp_h2" 2 || true
+        _cf_common_kill_pid "$pid_h3"; pid_h3=""; rm -f "$log_h3"
+        _cf_common_stop_existing_except "$pid_h2"
+        sleep 0.3
+        _cf_common_measure_keepalive_rtt "http2" "$domain" "$pid_h2" "$mp_h2"
+        h2_ok="$_KA_OK"; h2_rtt="$_KA_RTT_MS"
     fi
 
-    if [ "$h2_ready" -eq 1 ] && [ "$h3_ready" -eq 0 ]; then
-        _CF_BENCH_WINNER="http2"
-        log_ok "✅ 自动优选结果: H2 (http2) — QUIC/UDP 不可达，已锁定稳定的 TCP+BBR 通道！"
-    elif [ "$h3_ready" -eq 1 ] && [ "$h2_ready" -eq 0 ]; then
-        _CF_BENCH_WINNER="quic"
-        log_ok "✅ 自动优选结果: H3 (quic) — H2 连接异常，已自动选用 QUIC 通道！"
-    elif [ "$h2_ready" -eq 0 ] && [ "$h3_ready" -eq 0 ]; then
+    _cf_common_kill_pid "$pid_h3"; [ -n "$log_h3" ] && rm -f "$log_h3"
+    _cf_common_kill_pid "$pid_h2"; [ -n "$log_h2" ] && rm -f "$log_h2"
+
+    local h2_rcnt=$(( h2_r1_ok + h2_r2_ok ))
+    local h3_rcnt=$(( h3_r1_ok + h3_r2_ok ))
+    local h2_reg=99999 h3_reg=99999
+    if [ "$h2_rcnt" -eq 2 ]; then
+        h2_reg=$(( (h2_r1_ms + h2_r2_ms) / 2 ))
+    elif [ "$h2_r1_ok" -eq 1 ]; then
+        h2_reg="$h2_r1_ms"
+    elif [ "$h2_r2_ok" -eq 1 ]; then
+        h2_reg="$h2_r2_ms"
+    fi
+    if [ "$h3_rcnt" -eq 2 ]; then
+        h3_reg=$(( (h3_r1_ms + h3_r2_ms) / 2 ))
+    elif [ "$h3_r1_ok" -eq 1 ]; then
+        h3_reg="$h3_r1_ms"
+    elif [ "$h3_r2_ok" -eq 1 ]; then
+        h3_reg="$h3_r2_ms"
+    fi
+
+    if [ "$h2_rcnt" -gt 0 ]; then
+        if [ "$h2_ok" -ge 4 ]; then
+            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 双轮握手均值 ${CYAN}${h2_reg}ms${PLAIN} (${h2_rcnt}/2) | 隧道纯流往返 ${CYAN}${h2_rtt}ms${PLAIN} (${h2_ok}/6 复用连接)"
+        else
+            echo -e "  ${GREEN}●${PLAIN} H2 (http2 / TCP+BBR) : 双轮握手均值 ${CYAN}${h2_reg}ms${PLAIN} (${h2_rcnt}/2)"
+        fi
+    else
+        echo -e "  ${RED}●${PLAIN} H2 (http2 / TCP+BBR) : ${RED}连接超时或失败 (0/2)${PLAIN}"
+    fi
+
+    if [ "$h3_rcnt" -gt 0 ]; then
+        local lost_note=""
+        [ "$h3_lost" -gt 0 ] && lost_note=", QUIC重传:${h3_lost}"
+        if [ "$h3_ok" -ge 4 ]; then
+            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 双轮握手均值 ${CYAN}${h3_reg}ms${PLAIN} (${h3_rcnt}/2) | 隧道纯流往返 ${CYAN}${h3_rtt}ms${PLAIN} (${h3_ok}/6 复用连接${lost_note})"
+        else
+            echo -e "  ${GREEN}●${PLAIN} H3 (quic  / UDP)     : 双轮握手均值 ${CYAN}${h3_reg}ms${PLAIN} (${h3_rcnt}/2${lost_note})"
+        fi
+    else
+        echo -e "  ${YELLOW}●${PLAIN} H3 (quic  / UDP)     : ${YELLOW}连接失败或 UDP 7844 受限 (0/2)${PLAIN}"
+    fi
+
+    if [ "$h2_rcnt" -eq 0 ] && [ "$h3_rcnt" -eq 0 ]; then
         _CF_BENCH_WINNER="auto"
         log_warn "⚠️ 两项探测均未在限时内就绪，已回退为 cloudflared 默认 auto 模式。"
+    elif [ "$h2_rcnt" -gt "$h3_rcnt" ]; then
+        _CF_BENCH_WINNER="http2"
+        log_ok "✅ 自动优选结果: H2 (http2) — QUIC/UDP 连接不稳定，已锁定 TCP+BBR 通道！"
+    elif [ "$h3_rcnt" -gt "$h2_rcnt" ]; then
+        _CF_BENCH_WINNER="quic"
+        log_ok "✅ 自动优选结果: H3 (quic) — H2 连接异常，已自动选用 QUIC 通道！"
     else
-        if [ "$h2_ok" -gt 0 ] || [ "$h3_ok" -gt 0 ]; then
-            if [ "$h2_ok" -gt 0 ] && [ "$h3_ok" -eq 0 ]; then
-                _CF_BENCH_WINNER="http2"
-            elif [ "$h3_ok" -gt 0 ] && [ "$h2_ok" -eq 0 ]; then
+        if [ "$h2_ok" -ge 4 ] && [ "$h3_ok" -ge 4 ]; then
+            local h2_score h3_score
+            h2_score=$(( (h2_rtt * 75 + h2_reg * 15) / 100 + (6 - h2_ok) * 120 ))
+            h3_score=$(( (h3_rtt * 75 + h3_reg * 15) / 100 + (6 - h3_ok) * 120 + h3_lost * 25 ))
+            if [ $(( h3_score + 5 )) -lt "$h2_score" ]; then
                 _CF_BENCH_WINNER="quic"
-            else
-                local h2_score h3_score
-                h2_score=$(( (h2_e2e * 80 + h2_reg * 20) / 100 + (4 - h2_ok) * 250 ))
-                h3_score=$(( (h3_e2e * 80 + h3_reg * 20) / 100 + (4 - h3_ok) * 250 ))
-                if [ $(( h3_score + 3 )) -lt "$h2_score" ]; then
-                    _CF_BENCH_WINNER="quic"
-                elif [ $(( h2_score + 3 )) -lt "$h3_score" ]; then
-                    _CF_BENCH_WINNER="http2"
-                elif [ "$bbr_on" -eq 1 ]; then
-                    _CF_BENCH_WINNER="http2"
-                elif [ "$h3_score" -lt "$h2_score" ]; then
-                    _CF_BENCH_WINNER="quic"
-                else
-                    _CF_BENCH_WINNER="http2"
-                fi
-            fi
-        else
-            if [ $(( h3_reg + 15 )) -lt "$h2_reg" ]; then
-                _CF_BENCH_WINNER="quic"
-            elif [ $(( h2_reg + 15 )) -lt "$h3_reg" ]; then
+            elif [ $(( h2_score + 5 )) -lt "$h3_score" ]; then
                 _CF_BENCH_WINNER="http2"
             elif [ "$bbr_on" -eq 1 ]; then
                 _CF_BENCH_WINNER="http2"
-            elif [ "$h3_reg" -lt "$h2_reg" ]; then
+            elif [ "$h3_score" -lt "$h2_score" ]; then
+                _CF_BENCH_WINNER="quic"
+            else
+                _CF_BENCH_WINNER="http2"
+            fi
+        else
+            local h3_eff_reg=$(( h3_reg + h3_lost * 25 ))
+            if [ $(( h3_eff_reg + 25 )) -lt "$h2_reg" ]; then
+                _CF_BENCH_WINNER="quic"
+            elif [ $(( h2_reg + 25 )) -lt "$h3_eff_reg" ]; then
+                _CF_BENCH_WINNER="http2"
+            elif [ "$bbr_on" -eq 1 ]; then
+                _CF_BENCH_WINNER="http2"
+            elif [ "$h3_eff_reg" -lt "$h2_reg" ]; then
                 _CF_BENCH_WINNER="quic"
             else
                 _CF_BENCH_WINNER="http2"
@@ -755,7 +877,7 @@ benchmark_cf_tunnel_protocol_common() {
         if [ "$_CF_BENCH_WINNER" = "http2" ]; then
             log_ok "✅ 自动优选结果: H2 (http2 / 内核 TCP+BBR 更快更稳)"
         else
-            log_ok "✅ 自动优选结果: H3 (quic / UDP 响应更快)"
+            log_ok "✅ 自动优选结果: H3 (quic / UDP 综合响应明显更快)"
         fi
     fi
 }
@@ -780,11 +902,6 @@ resolve_install_cf_tunnel_protocol() {
             CF_PROTO_MODE="manual"
             ;;
         auto_bench|*)
-            if is_systemd; then
-                systemctl stop cloudflared >/dev/null 2>&1 || true
-            else
-                pkill -x cloudflared >/dev/null 2>&1 || true
-            fi
             benchmark_cf_tunnel_protocol_common "$token" "$domain"
             CF_PROTO="$_CF_BENCH_WINNER"
             CF_PROTO_MODE="auto"
