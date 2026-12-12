@@ -382,6 +382,38 @@ install_cloudflared() {
     rm -f "$tmp_cf"
 }
 
+normalize_and_validate_cf_tunnel_token() {
+    local raw="${1:-}" tok="" pad_mod decoded=""
+    raw=$(printf '%s' "$raw" | tr -d '\r\n')
+    # 支持用户直接粘贴整条 "sudo cloudflared service install eyJh..." 命令，自动提取 eyJ 开头 Token
+    if [[ "$raw" =~ (eyJ[A-Za-z0-9+/=_-]{20,}) ]]; then
+        tok="${BASH_REMATCH[1]}"
+    else
+        tok=$(printf '%s' "$raw" | sed -E 's/^[[:space:]"'\'']+//; s/[[:space:]"'\'']+$//')
+    fi
+    [ -n "$tok" ] || return 1
+    [[ "$tok" =~ ^[A-Za-z0-9+/=_-]+$ ]] || return 1
+    # cloudflared ParseToken 使用严格标准 Base64 (StdEncoding)，自动转换 URL-safe 字符并补齐 '=' padding
+    tok=$(printf '%s' "$tok" | tr '_-' '/+')
+    pad_mod=$(( ${#tok} % 4 ))
+    if [ "$pad_mod" -eq 2 ]; then
+        tok="${tok}=="
+    elif [ "$pad_mod" -eq 3 ]; then
+        tok="${tok}="
+    elif [ "$pad_mod" -eq 1 ]; then
+        return 1
+    fi
+    decoded=$(printf '%s' "$tok" | base64 -d 2>/dev/null || { command -v openssl >/dev/null 2>&1 && printf '%s' "$tok" | openssl base64 -d -A 2>/dev/null; } || true)
+    [ -n "$decoded" ] || return 1
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$decoded" | jq -e 'type=="object" and ((.a // "") != "") and ((.t // "") != "") and ((.s // "") != "")' >/dev/null 2>&1 || return 1
+    else
+        printf '%s' "$decoded" | grep -q '"a"' && printf '%s' "$decoded" | grep -q '"t"' && printf '%s' "$decoded" | grep -q '"s"' || return 1
+    fi
+    printf '%s' "$tok"
+    return 0
+}
+
 load_saved_tunnel_params() {
     local default_port="${1:-8080}"
     CF_TOKEN=""
@@ -405,7 +437,12 @@ load_saved_tunnel_params() {
     fi
     [ -z "$LOCAL_PORT" ] && LOCAL_PORT="$default_port"
 
-    [[ "$CF_TOKEN" =~ ^[A-Za-z0-9+/=._-]+$ ]] || return 1
+    local norm_tok=""
+    if norm_tok=$(normalize_and_validate_cf_tunnel_token "$CF_TOKEN"); then
+        CF_TOKEN="$norm_tok"
+    else
+        return 1
+    fi
     [[ "$CF_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || return 1
     [[ "$LOCAL_PORT" =~ ^[0-9]+$ ]] && [ "$LOCAL_PORT" -ge 1 ] && [ "$LOCAL_PORT" -le 65535 ] || return 1
     return 0
@@ -434,12 +471,14 @@ prompt_tunnel_params() {
             read_tty -p "请输入 Cloudflare Tunnel Token (隧道密钥): " input_token || return 1
         fi
         CF_TOKEN=$(echo "$input_token" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+        local norm_tok=""
         if [ -z "$CF_TOKEN" ]; then
             log_err "❌ Token 不能为空，请从 Cloudflare Zero Trust 控制台复制！"
-        elif [[ ! "$CF_TOKEN" =~ ^[A-Za-z0-9+/=._-]+$ ]]; then
-            log_err "❌ Token 格式非法（请仅输入纯 Token，不要包含 cloudflared 命令、引号或空白字符），请重新检查！"
-        else
+        elif norm_tok=$(normalize_and_validate_cf_tunnel_token "$CF_TOKEN"); then
+            CF_TOKEN="$norm_tok"
             break
+        else
+            log_err "❌ Tunnel Token 无效！（注意：不要填成 Cloudflare DNS API Token 或隧道 UUID；请复制 Zero Trust -> Networks -> Tunnels -> Configure 中以 eyJh 开头的完整隧道 Token，也可直接粘贴整条 cloudflared service install 命令）"
         fi
     done
 
@@ -1380,12 +1419,11 @@ parse_install_cli_args() {
                 ;;
             --cf-token)
                 val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
-                val=$(printf '%s' "$val" | tr -d ' \t\r\n"'\''')
-                if [ -z "$val" ] || [[ ! "$val" =~ ^[A-Za-z0-9+/=._-]+$ ]]; then
-                    log_err "❌ --cf-token 格式无效！"
+                if ! norm=$(normalize_and_validate_cf_tunnel_token "$val"); then
+                    log_err "❌ --cf-token 不是有效的 Cloudflare Tunnel Token（需以 eyJ 开头的隧道凭据，勿填 DNS API Token 或 UUID）！"
                     exit 1
                 fi
-                export MIGRATE_CLI_MODE=1 MIGRATE_CF_TOKEN="$val"
+                export MIGRATE_CLI_MODE=1 MIGRATE_CF_TOKEN="$norm"
                 shift
                 ;;
             --path-xt)

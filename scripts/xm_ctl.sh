@@ -820,7 +820,11 @@ status_xray() {
         systemctl status xray --no-pager
         if is_tunnel_active; then
             echo -e "\n${CYAN}>>> Cloudflare Tunnel 状态 (Systemd):${PLAIN}"
-            systemctl status cloudflared --no-pager
+            systemctl status cloudflared --no-pager || true
+            if ! systemctl is-active --quiet cloudflared 2>/dev/null; then
+                echo -e "\n${YELLOW}>>> cloudflared 最近错误日志:${PLAIN}"
+                journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
+            fi
         fi
     else
         echo -e "${CYAN}>>> 进程运行状态 (容器环境):${PLAIN}"
@@ -1152,6 +1156,36 @@ is_tcp_port_occupied_by_other() {
     return 0
 }
 
+normalize_and_validate_cf_tunnel_token_xm() {
+    local raw="${1:-}" tok="" pad_mod decoded=""
+    raw=$(printf '%s' "$raw" | tr -d '\r\n')
+    if [[ "$raw" =~ (eyJ[A-Za-z0-9+/=_-]{20,}) ]]; then
+        tok="${BASH_REMATCH[1]}"
+    else
+        tok=$(printf '%s' "$raw" | sed -E 's/^[[:space:]"'\'']+//; s/[[:space:]"'\'']+$//')
+    fi
+    [ -n "$tok" ] || return 1
+    [[ "$tok" =~ ^[A-Za-z0-9+/=_-]+$ ]] || return 1
+    tok=$(printf '%s' "$tok" | tr '_-' '/+')
+    pad_mod=$(( ${#tok} % 4 ))
+    if [ "$pad_mod" -eq 2 ]; then
+        tok="${tok}=="
+    elif [ "$pad_mod" -eq 3 ]; then
+        tok="${tok}="
+    elif [ "$pad_mod" -eq 1 ]; then
+        return 1
+    fi
+    decoded=$(printf '%s' "$tok" | base64 -d 2>/dev/null || { command -v openssl >/dev/null 2>&1 && printf '%s' "$tok" | openssl base64 -d -A 2>/dev/null; } || true)
+    [ -n "$decoded" ] || return 1
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$decoded" | jq -e 'type=="object" and ((.a // "") != "") and ((.t // "") != "") and ((.s // "") != "")' >/dev/null 2>&1 || return 1
+    else
+        printf '%s' "$decoded" | grep -q '"a"' && printf '%s' "$decoded" | grep -q '"t"' && printf '%s' "$decoded" | grep -q '"s"' || return 1
+    fi
+    printf '%s' "$tok"
+    return 0
+}
+
 prompt_tunnel_fields() {
     local ask_port="${1:-0}"
     local default_port="${2:-${CF_LOCAL_PORT:-8080}}"
@@ -1167,12 +1201,14 @@ prompt_tunnel_fields() {
             read_tty -p "请输入 Cloudflare Tunnel Token (隧道密钥): " input_token || return 1
         fi
         _INPUT_CF_TOKEN=$(echo "$input_token" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+        local _norm_cf_tok=""
         if [ -z "$_INPUT_CF_TOKEN" ]; then
             echo -e "${RED}❌ Token 不能为空，请从 Cloudflare Zero Trust 控制台复制！${PLAIN}"
-        elif [[ ! "$_INPUT_CF_TOKEN" =~ ^[A-Za-z0-9+/=._-]+$ ]]; then
-            echo -e "${RED}❌ Token 格式非法（请仅输入纯 Token，不要包含 cloudflared 命令、引号或空白字符），请重新检查！${PLAIN}"
-        else
+        elif _norm_cf_tok=$(normalize_and_validate_cf_tunnel_token_xm "$_INPUT_CF_TOKEN"); then
+            _INPUT_CF_TOKEN="$_norm_cf_tok"
             break
+        else
+            echo -e "${RED}❌ Tunnel Token 无效！（注意：请勿填成 Cloudflare DNS API Token 或隧道 UUID；请复制 Zero Trust -> Networks -> Tunnels -> Configure 中以 eyJh 开头的完整隧道 Token，也可直接粘贴整条 cloudflared service install 命令）${PLAIN}"
         fi
     done
 
@@ -1256,10 +1292,19 @@ update_tunnel_token() {
         write_cloudflared_unit_local
         systemctl daemon-reload
         systemctl enable cloudflared 2>/dev/null || true
-        systemctl restart cloudflared
+        systemctl reset-failed cloudflared >/dev/null 2>&1 || true
+        if ! systemctl restart cloudflared || ! { sleep 1; systemctl is-active --quiet cloudflared; }; then
+            echo -e "${YELLOW}⚠️ cloudflared 启动异常，最近错误日志：${PLAIN}"
+            journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
+        fi
     else
         stop_proc_graceful cloudflared
         start_cloudflared_container
+        sleep 1
+        if ! is_proc_alive cloudflared; then
+            echo -e "${YELLOW}⚠️ cloudflared 进程启动异常，最近错误日志：${PLAIN}"
+            tail -n 15 /var/log/cloudflared.log 2>/dev/null || true
+        fi
     fi
 
     echo -e "${GREEN}✅ Cloudflare 隧道配置已更新并重启！${PLAIN}"
@@ -1332,6 +1377,10 @@ manage_native_tunnel() {
                 if is_systemd; then
                     echo -e "\n${CYAN}>>> cloudflared 服务状态:${PLAIN}"
                     systemctl status cloudflared --no-pager || true
+                    if ! systemctl is-active --quiet cloudflared 2>/dev/null; then
+                        echo -e "\n${YELLOW}>>> cloudflared 最近错误日志:${PLAIN}"
+                        journalctl -u cloudflared -n 15 --no-pager 2>/dev/null || true
+                    fi
                 else
                     echo -e "\n${CYAN}>>> cloudflared 进程状态:${PLAIN}"
                     local live_cf_st
