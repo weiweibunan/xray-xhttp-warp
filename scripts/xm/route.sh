@@ -495,6 +495,8 @@ JQ
         if [ "$target" = "IPIfNonMatch" ] && [ "$has_catchall" -eq 1 ]; then
             echo -e "${CYAN}ℹ️ 已自动移除阻塞 IPIfNonMatch 二次 DNS 匹配的末位 direct (tcp,udp) 规则（未匹配流量仍默认走 outbounds[0]: direct）。${PLAIN}"
         fi
+    else
+        return 1
     fi
 }
 
@@ -695,6 +697,8 @@ JQ
                 echo -e "${CYAN}💡 提示: 排在前面的规则 [$((earlier_geo_idx + 1))] 包含 geosite 宽泛匹配；若当前域名与其重叠且需优先命中 [${target}]，可执行 xm route move <新序号> $((earlier_geo_idx + 1))。${PLAIN}"
             fi
         fi
+    else
+        return 1
     fi
 }
 
@@ -792,6 +796,8 @@ JQ
 
     if route_apply_jq "$jq_prog" --arg tag "$target" --argjson nr "$new_rule_json" --arg new_strategy "$ROUTE_NEW_STRATEGY" --arg prio "$has_domain_or_in"; then
         echo -e "${GREEN}✅ 已添加组合规则 -> [${target}] (${spec_json}) 并重载 Xray！${PLAIN}"
+    else
+        return 1
     fi
 }
 
@@ -1042,6 +1048,8 @@ route_del() {
 
     if route_apply_jq "$jq_prog" --argjson specs "$item_specs" --argjson robjs "$rule_objs" --argjson rindices "$rule_indices"; then
         echo -e "${GREEN}✅ 已移除匹配的分流规则并重载 Xray！${PLAIN}"
+    else
+        return 1
     fi
 }
 
@@ -1089,6 +1097,8 @@ route_move() {
     if route_apply_jq "$jq_prog" --argjson f "$f0" --argjson t "$t0"; then
         echo -e "${GREEN}✅ 已将规则 [${from_idx}] 移动至 [${to_idx}] 并重载 Xray！${PLAIN}"
         route_list
+    else
+        return 1
     fi
 }
 
@@ -1280,6 +1290,8 @@ route_adapt_stack() {
         fi
 
         route_list
+    else
+        return 1
     fi
 }
 
@@ -1340,7 +1352,14 @@ EOF
 _route_resolve_domain_ips_sim() {
     local dom="$1" ips=""
     if command -v getent >/dev/null 2>&1; then
-        ips=$(getent ahosts "$dom" 2>/dev/null | awk '{print tolower($1)}' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+        local g4="" g6=""
+        g4=$(getent ahostsv4 "$dom" 2>/dev/null | awk '{print $1}' || true)
+        g6=$(getent ahostsv6 "$dom" 2>/dev/null | awk 'tolower($1) !~ /^::ffff:[0-9]+\./ {print $1}' || true)
+        if [ -n "$g4" ] || [ -n "$g6" ]; then
+            ips=$(printf '%s\n%s\n' "$g4" "$g6" | awk 'NF { s = tolower($1); sub(/%.*$/, "", s); if (s ~ /^::ffff:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) sub(/^::ffff:/, "", s); if (s !~ /^::ffff:/) print s }' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+        else
+            ips=$(getent ahosts "$dom" 2>/dev/null | awk 'NF { s = tolower($1); sub(/%.*$/, "", s); if (s ~ /^::ffff:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) sub(/^::ffff:/, "", s); print s }' | sort -u | tr '\n' ',' | sed 's/,$//' || true)
+        fi
     fi
     if [ -z "$ips" ] && command -v dig >/dev/null 2>&1; then
         local a4 a6
@@ -1583,6 +1602,10 @@ route_test() {
     function v6_to_bits(ip6, bits,   s, n_dc, halves, L, R, nL, nR, z, groups, gcnt, i, j, g, hv, b, k, v4p, o1, o2) {
         s = tolower(ip6)
         gsub(/^\[|\]$/, "", s)
+        if (s == "::") {
+            for (i = 1; i <= 128; i++) bits[i] = 0
+            return 1
+        }
         if (s ~ /\.[0-9]+$/) {
             # IPv4-mapped IPv6 tail e.g. ::ffff:192.0.2.1
             if (!match(s, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) return 0
@@ -1808,6 +1831,7 @@ route_test() {
         if (why == "") why = "无限制通配规则"
         return why
     }
+    $1 == "" { next }
     {
         CNT++
         R_NUM[CNT] = $1
@@ -2125,6 +2149,8 @@ JQ
     if route_apply_jq "$jq_prog"; then
         echo -e "${GREEN}✅ 已应用分流场景预设 [${preset}]: ${desc}${PLAIN}"
         route_list
+    else
+        return 1
     fi
 }
 

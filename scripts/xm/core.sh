@@ -1,6 +1,28 @@
 #!/bin/bash
 # xm 模块: 基础元数据读取、分享链接/订阅展示、Xray 启停/日志与 UUID 管理
 
+: "${RED:=\033[31m}"
+: "${GREEN:=\033[32m}"
+: "${YELLOW:=\033[33m}"
+: "${BLUE:=\033[34m}"
+: "${CYAN:=\033[36m}"
+: "${PLAIN:=\033[0m}"
+: "${XRAY_BIN:=/usr/local/bin/xray}"
+: "${XRAY_ASSET_DIR:=/usr/local/share/xray}"
+: "${CF_BIN:=/usr/local/bin/cloudflared}"
+: "${CONFIG:=/etc/xray/config.json}"
+: "${TUNNEL_CONF:=/etc/xray/tunnel.conf}"
+: "${TUNNEL_ENV:=/etc/xray/tunnel.env}"
+: "${ECH_CONF:=/etc/xray/ech.conf}"
+: "${ECH_DEFAULT_OUTER_SNI:=cloudflare-ech.com}"
+: "${ECH_DEFAULT_CF_CONFIG:=cloudflare-ech.com+https://dns.alidns.com/dns-query}"
+
+if ! declare -F is_systemd >/dev/null 2>&1; then
+    is_systemd() {
+        [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
+    }
+fi
+
 read_tty() {
     if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
         read "$@" </dev/tty
@@ -773,6 +795,15 @@ show_info() {
         ech_cf_txt="${GREEN}开启${PLAIN}"
     fi
 
+    local warp_route_desc="${YELLOW}全局直连 -> direct (当前未启用 WARP 分流)${PLAIN}"
+    if [ -f "$CONFIG" ]; then
+        if grep -q '"wireguard"' "$CONFIG" 2>/dev/null || grep -q '"warp-ipv6-out"' "$CONFIG" 2>/dev/null; then
+            warp_route_desc="${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out | 其余 -> direct${PLAIN}"
+        elif grep -q '"socks-warp"' "$CONFIG" 2>/dev/null; then
+            warp_route_desc="${YELLOW}AI/分流 -> socks-warp (官方 warp-cli 本地 SOCKS5) | 其余 -> direct${PLAIN}"
+        fi
+    fi
+
     echo -e "${BLUE}==================================================${PLAIN}"
     if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ -n "$path_xt" ]; then
         echo -e "  运行模式      : ${CYAN}标准原生 VPS + CF 隧道双模式${PLAIN}"
@@ -787,7 +818,7 @@ show_info() {
     echo -e "  SNI 证书域名  : ${CYAN}${sni}${PLAIN}"
     echo -e "  用户 UUID     : ${CYAN}${uuid}${PLAIN}"
     echo -e "  TLS ECH 状态  : 直连[${ech_dir_txt}] | Hy2[${ech_hy2_txt}] | 优选[${ech_cf_txt}]"
-    echo -e "  分流出站配置  : ${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out | 其余 -> direct${PLAIN}"
+    echo -e "  分流出站配置  : ${warp_route_desc}"
     echo -e "${BLUE}==================================================${PLAIN}"
     if [ "$is_ip_cert" -eq 1 ]; then
         echo -e "${YELLOW}ℹ️  节点 1 (CDN 优选) 已自动略过：当前使用裸 IP 证书 (${sni_eff})，Cloudflare CDN 禁止裸 IP 作为回源 SNI/Host (Error 1003)；如需 CDN 优选请绑定域名证书或开启 xm 8 隧道。${PLAIN}"

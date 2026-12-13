@@ -178,20 +178,21 @@ _hy2_extract_inbound_meta() {
         ' "$CONFIG" 2>/dev/null || true)
     fi
 
+    raw="${raw//$'\r'/}"
     [ -n "$raw" ] || return 1
     local _flag=""
     {
-        IFS= read -r _flag
-        IFS= read -r _HY2_META_PORT
-        IFS= read -r _HY2_META_AUTH
-        IFS= read -r _HY2_META_OBFS
-        IFS= read -r _HY2_META_CERT
-        IFS= read -r _HY2_META_KEY
-        IFS= read -r _HY2_META_ECH_KEYS
-        IFS= read -r _HY2_META_CC
-        IFS= read -r _HY2_META_BBR_PROF
-        IFS= read -r _HY2_META_BRUTAL_UP
-        IFS= read -r _HY2_META_BRUTAL_DOWN
+        IFS= read -r _flag || true
+        IFS= read -r _HY2_META_PORT || true
+        IFS= read -r _HY2_META_AUTH || true
+        IFS= read -r _HY2_META_OBFS || true
+        IFS= read -r _HY2_META_CERT || true
+        IFS= read -r _HY2_META_KEY || true
+        IFS= read -r _HY2_META_ECH_KEYS || true
+        IFS= read -r _HY2_META_CC || true
+        IFS= read -r _HY2_META_BBR_PROF || true
+        IFS= read -r _HY2_META_BRUTAL_UP || true
+        IFS= read -r _HY2_META_BRUTAL_DOWN || true
     } <<< "$raw"
     [ "$_flag" = "1" ] || return 1
     _HY2_META_FOUND=1
@@ -353,16 +354,18 @@ hy2_cert_is_trusted_domain() {
 
 hy2_ensure_cert() {
     local force_self="${1:-0}" ip="${2:-127.0.0.1}"
-    local cert_file key_file
-    cert_file=$(get_inbound_field "xhttp-cdn-443-in" "cert")
-    if [ -n "$cert_file" ] && [ -f "$cert_file" ]; then
-        key_file=$(jq -r '(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in") | .streamSettings.tlsSettings.certificates[0].keyFile // empty' "$CONFIG" 2>/dev/null | head -n1)
-        if [ -n "$key_file" ] && [ -f "$key_file" ]; then
-            HY2_CERT_FILE="$cert_file"
-            HY2_KEY_FILE="$key_file"
-            return 0
+    local cert_file="" key_file="" _tag
+    for _tag in "xhttp-cdn-443-in" "xhttp-direct-in"; do
+        cert_file=$(get_inbound_field "$_tag" "cert" 2>/dev/null || true)
+        if [ -n "$cert_file" ] && [ -f "$cert_file" ]; then
+            key_file=$(jq -r --arg t "$_tag" '(.inbounds // [])[] | select(.tag==$t) | .streamSettings.tlsSettings.certificates[0].keyFile // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
+            if [ -n "$key_file" ] && [ -f "$key_file" ]; then
+                HY2_CERT_FILE="$cert_file"
+                HY2_KEY_FILE="$key_file"
+                return 0
+            fi
         fi
-    fi
+    done
     if [ -f "/etc/xray/cert/cert.crt" ] && [ -f "/etc/xray/cert/private.key" ]; then
         HY2_CERT_FILE="/etc/xray/cert/cert.crt"
         HY2_KEY_FILE="/etc/xray/cert/private.key"
@@ -403,16 +406,28 @@ hy2_ensure_cert() {
         return 1
     fi
     mkdir -p /etc/xray/cert
-    local san_ext=""
+    local san_val="" _tmp_ocnf=""
     if [[ "$ip" == *:* ]] || [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        san_ext="subjectAltName=DNS:www.bing.com,IP:${ip}"
+        san_val="DNS:www.bing.com,IP:${ip}"
     else
-        san_ext="subjectAltName=DNS:${ip}"
+        san_val="DNS:${ip}"
     fi
-    if openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -nodes \
-        -subj "/CN=www.bing.com" -addext "$san_ext" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1 || \
-       openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -nodes \
-        -subj "/CN=www.bing.com" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1; then
+    _tmp_ocnf=$(mktemp)
+    cat > "$_tmp_ocnf" << EOF
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = v3_ext
+[dn]
+CN = www.bing.com
+[v3_ext]
+subjectAltName = ${san_val}
+EOF
+    if OPENSSL_CONF="$_tmp_ocnf" openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -days 3650 -nodes \
+        -config "$_tmp_ocnf" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1 || \
+       OPENSSL_CONF="$_tmp_ocnf" openssl req -x509 -newkey rsa:2048 -days 3650 -nodes \
+        -config "$_tmp_ocnf" -keyout /etc/xray/cert/hy2_self.key -out /etc/xray/cert/hy2_self.crt >/dev/null 2>&1; then
+        rm -f "$_tmp_ocnf"
         chmod 600 /etc/xray/cert/hy2_self.key
         chmod 644 /etc/xray/cert/hy2_self.crt
         HY2_CERT_FILE="/etc/xray/cert/hy2_self.crt"
@@ -420,6 +435,7 @@ hy2_ensure_cert() {
         echo -e "${GREEN}✅ 已生成 Hysteria2 自签名证书: /etc/xray/cert/hy2_self.crt${PLAIN}"
         return 0
     fi
+    rm -f "$_tmp_ocnf"
     echo -e "${RED}❌ 生成自签名证书失败！${PLAIN}"
     return 1
 }
@@ -801,9 +817,9 @@ apply_xtables_family() {
     "$b" -t nat -L PREROUTING >/dev/null 2>&1 || return 1
     "$b" -t nat -N XRAY_HY2_HOP 2>/dev/null || true
     "$b" -t nat -F XRAY_HY2_HOP
-    local IFS=',' seg seg_c
+    local seg seg_c
     local -a SEGS=()
-    read -r -a SEGS <<< "$RG"
+    IFS=',' read -r -a SEGS <<< "$RG"
     for seg in "${SEGS[@]}"; do
         seg_c="${seg//-/:}"
         "$b" -t nat -A XRAY_HY2_HOP -p udp --dport "$seg_c" -j REDIRECT --to-ports "$TG" || return 1
@@ -1112,7 +1128,24 @@ _hy2_extract_sni_from_cert() {
         return 0
     fi
     command -v openssl >/dev/null 2>&1 || return 0
-    openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*//p' | sed -E 's#[,/].*$##' | tr -d ' \r\n' || true
+    local san_raw san_list first_concrete first_any cn
+    san_raw=$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null || true)
+    if ! printf '%s\n' "$san_raw" | grep -qE 'DNS:|IP Address:'; then
+        san_raw=$(openssl x509 -in "$cert_file" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; print}' || true)
+    fi
+    san_list=$(printf '%s\n' "$san_raw" | tr -d '\r' | grep -oE '(DNS:[^,[:space:]]+|IP Address:[^,[:space:]]+)' | sed -E 's/^(DNS:|IP Address:)//' || true)
+    first_concrete=$(printf '%s\n' "$san_list" | grep -v '^\*\.' | head -n1 || true)
+    first_any=$(printf '%s\n' "$san_list" | head -n1 || true)
+    if [ -n "$first_concrete" ]; then
+        echo "$first_concrete"
+        return 0
+    fi
+    cn=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*//p' | sed -E 's#[,/].*$##' | tr -d ' \r\n' || true)
+    if [ -n "$cn" ] && [[ "$cn" != \*.* ]]; then
+        echo "$cn"
+        return 0
+    fi
+    [ -n "$first_any" ] && echo "$first_any"
 }
 
 _hy2_format_host_for_url() {
@@ -1480,6 +1513,7 @@ hy2_enable() {
     fi
     h3_port=$(get_inbound_field "xhttp-h3-in" "port")
     xc_port=$(get_inbound_field "xhttp-cdn-443-in" "port")
+    [ -z "$xc_port" ] && xc_port=$(get_inbound_field "xhttp-direct-in" "port")
     xt_port=$(get_inbound_field "xhttp-tunnel-in" "port")
     socks_port=$(jq -r '(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
     ip=$(fetch_public_ip)
@@ -2269,14 +2303,14 @@ hy2_build_test_client_config() {
             + (if ($ech | length) > 0 then {echConfigList:$ech} else {} end)
             + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)
         ')
-        inbs_json=$(jq -cn --argjson p "$socks_port" '[{tag:"in-hy2-direct", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
+        inbs_json=$(jq -cn --arg l "$addr" --argjson p "$socks_port" '[{tag:"in-hy2-direct", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
         outs_json=$(jq -cn --arg addr "$addr" --argjson port "$port" --arg auth "$_HY2_META_AUTH" --argjson tls "$tls_json" --argjson fm "$fm_json" '
             [{tag:"out-hy2-direct", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:{network:"hysteria", security:"tls", tlsSettings:$tls, hysteriaSettings:{version:2, auth:$auth}, finalmask:$fm}}]
         ')
         rules_json='[{"type":"field","inboundTag":["in-hy2-direct"],"outboundTag":"out-hy2-direct"}]'
 
         if [[ "$hop_socks_port" =~ ^[0-9]+$ ]] && [ -n "$hop_addr" ] && [[ "$hop_port" =~ ^[0-9]+$ ]]; then
-            inbs_json=$(jq -cn --argjson arr "$inbs_json" --argjson p "$hop_socks_port" '$arr + [{tag:"in-hy2-hop", listen:"127.0.0.1", port:$p, protocol:"socks", settings:{udp:true}}]')
+            inbs_json=$(jq -cn --argjson arr "$inbs_json" --arg l "$addr" --argjson p "$hop_socks_port" '$arr + [{tag:"in-hy2-hop", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
             outs_json=$(jq -cn --argjson arr "$outs_json" --arg addr "$hop_addr" --argjson port "$hop_port" --arg auth "$_HY2_META_AUTH" --argjson tls "$tls_json" --argjson fm "$fm_json" '
                 $arr + [{tag:"out-hy2-hop", protocol:"hysteria", settings:{version:2, address:$addr, port:$port}, streamSettings:{network:"hysteria", security:"tls", tlsSettings:$tls, hysteriaSettings:{version:2, auth:$auth}, finalmask:$fm}}]
             ')
@@ -2317,13 +2351,13 @@ hy2_build_test_client_config() {
         if [[ "$hop_socks_port" =~ ^[0-9]+$ ]] && [ -n "$hop_addr" ] && [[ "$hop_port" =~ ^[0-9]+$ ]]; then
             local e_haddr
             e_haddr=$(_hy2_json_escape "$hop_addr")
-            hop_inb=",{\"tag\":\"in-hy2-hop\",\"listen\":\"127.0.0.1\",\"port\":${hop_socks_port},\"protocol\":\"socks\",\"settings\":{\"udp\":true}}"
+            hop_inb=",{\"tag\":\"in-hy2-hop\",\"listen\":\"${e_addr}\",\"port\":${hop_socks_port},\"protocol\":\"socks\",\"settings\":{\"udp\":true}}"
             hop_out=",{\"tag\":\"out-hy2-hop\",\"protocol\":\"hysteria\",\"settings\":{\"version\":2,\"address\":\"${e_haddr}\",\"port\":${hop_port}},\"streamSettings\":{\"network\":\"hysteria\",\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"${e_sni}\",\"alpn\":[\"h3\"]${tls_extra}},\"hysteriaSettings\":{\"version\":2,\"auth\":\"${e_auth}\"},\"finalmask\":${fm_str}}}"
             hop_rule=",{\"type\":\"field\",\"inboundTag\":[\"in-hy2-hop\"],\"outboundTag\":\"out-hy2-hop\"}"
         fi
 
         cat > "$out_cfg" << EOF
-{"log":{"loglevel":"warning"},"inbounds":[{"tag":"in-hy2-direct","listen":"127.0.0.1","port":${socks_port},"protocol":"socks","settings":{"udp":true}}${hop_inb}],"outbounds":[{"tag":"out-hy2-direct","protocol":"hysteria","settings":{"version":2,"address":"${e_addr}","port":${port}},"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"${e_sni}","alpn":["h3"]${tls_extra}},"hysteriaSettings":{"version":2,"auth":"${e_auth}"},"finalmask":${fm_str}}}${hop_out}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["in-hy2-direct"],"outboundTag":"out-hy2-direct"}${hop_rule}]}}
+{"log":{"loglevel":"warning"},"inbounds":[{"tag":"in-hy2-direct","listen":"${e_addr}","port":${socks_port},"protocol":"socks","settings":{"udp":true}}${hop_inb}],"outbounds":[{"tag":"out-hy2-direct","protocol":"hysteria","settings":{"version":2,"address":"${e_addr}","port":${port}},"streamSettings":{"network":"hysteria","security":"tls","tlsSettings":{"serverName":"${e_sni}","alpn":["h3"]${tls_extra}},"hysteriaSettings":{"version":2,"auth":"${e_auth}"},"finalmask":${fm_str}}}${hop_out}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["in-hy2-direct"],"outboundTag":"out-hy2-direct"}${hop_rule}]}}
 EOF
     fi
     chmod 600 "$out_cfg" 2>/dev/null || true
@@ -2541,16 +2575,18 @@ NFT_PROBE6
             exit 1
         fi
 
+        local proxy_host
+        proxy_host=$(_hy2_format_host_for_url "$loop_addr")
         local probe_url="${HY2_TEST_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
         local fallback_url="https://1.1.1.1/cdn-cgi/trace"
         [ "$loop_addr" = "::1" ] && fallback_url="https://[2606:4700:4700::1111]/cdn-cgi/trace"
 
         local fail=0 res="" code="" t_sec="" rtt_ms=""
-        res=$(curl -sS -x "socks5h://127.0.0.1:${p_direct}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$probe_url" 2>/dev/null || true)
+        res=$(curl -sS -x "socks5h://${proxy_host}:${p_direct}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$probe_url" 2>/dev/null || true)
         code="${res%% *}"
         t_sec="${res#* }"
         if [ "$code" != "200" ] && [ "$code" != "204" ] && [ -z "${HY2_TEST_URL:-}" ]; then
-            res=$(curl -sS -x "socks5h://127.0.0.1:${p_direct}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$fallback_url" 2>/dev/null || true)
+            res=$(curl -sS -x "socks5h://${proxy_host}:${p_direct}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$fallback_url" 2>/dev/null || true)
             code="${res%% *}"
             t_sec="${res#* }"
         fi
@@ -2566,11 +2602,11 @@ NFT_PROBE6
 
         if [ -n "$p_hop" ] && [ -n "$_probe_mode" ]; then
             local h_res="" h_code="" h_sec="" h_ms=""
-            h_res=$(curl -sS -x "socks5h://127.0.0.1:${p_hop}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$probe_url" 2>/dev/null || true)
+            h_res=$(curl -sS -x "socks5h://${proxy_host}:${p_hop}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$probe_url" 2>/dev/null || true)
             h_code="${h_res%% *}"
             h_sec="${h_res#* }"
             if [ "$h_code" != "200" ] && [ "$h_code" != "204" ] && [ -z "${HY2_TEST_URL:-}" ]; then
-                h_res=$(curl -sS -x "socks5h://127.0.0.1:${p_hop}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$fallback_url" 2>/dev/null || true)
+                h_res=$(curl -sS -x "socks5h://${proxy_host}:${p_hop}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$fallback_url" 2>/dev/null || true)
                 h_code="${h_res%% *}"
                 h_sec="${h_res#* }"
             fi

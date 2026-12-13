@@ -18,6 +18,22 @@
 : "${GEO_CRON_TAG:=# xray-xhttp-warp-geo-update}"
 : "${GEO_CRON_CONF:=/etc/xray/geo_cron.conf}"
 
+if ! declare -F is_systemd >/dev/null 2>&1; then
+    is_systemd() {
+        [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
+    }
+fi
+
+if ! declare -F read_tty >/dev/null 2>&1; then
+    read_tty() {
+        if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
+            read "$@" </dev/tty
+        else
+            read "$@"
+        fi
+    }
+fi
+
 _geo_core_sha256() {
     local file="$1"
     if declare -F compute_sha256 >/dev/null 2>&1; then
@@ -626,7 +642,7 @@ geo_status_view() {
         if [ -f "${XRAY_ASSET_DIR}/${f}" ]; then
             local sz dt sha
             sz=$(ls -lh "${XRAY_ASSET_DIR}/${f}" | awk '{print $5}')
-            dt=$(date -r "${XRAY_ASSET_DIR}/${f}" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || stat -c '%y' "${XRAY_ASSET_DIR}/${f}" 2>/dev/null | cut -d'.' -f1)
+            dt=$(date -r "${XRAY_ASSET_DIR}/${f}" "+%Y-%m-%d %H:%M:%S" 2>/dev/null || stat -c '%y' "${XRAY_ASSET_DIR}/${f}" 2>/dev/null | cut -d'.' -f1 || echo "未知")
             sha=$(_geo_core_sha256 "${XRAY_ASSET_DIR}/${f}" | cut -c1-12)
             echo -e "  ${f}  : ${GREEN}${sz}${PLAIN} (更新于 ${dt}, sha256:${sha}...)"
         else

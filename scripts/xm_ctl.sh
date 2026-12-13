@@ -701,7 +701,11 @@ menu() {
             22) show_sub ;;
             23) export_migrate_command ;;
             24) uninstall_xray ;;
-            25|d|D|doctor|check) manage_doctor ;;
+            25|d|D|doctor|check)
+                local _doc_rc=0
+                manage_doctor --interactive || _doc_rc=$?
+                [ "$_doc_rc" -eq 2 ] && continue
+                ;;
             0) exit 0 ;;
             *) echo -e "${RED}输入无效，请重新输入！${PLAIN}" ;;
         esac

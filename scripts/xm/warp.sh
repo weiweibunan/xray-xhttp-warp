@@ -270,6 +270,64 @@ _warp_cli_apply_proxy_settings() {
     return 0
 }
 
+_warp_cli_is_legacy_reg() {
+    local cli="$1" out=""
+    out=$("$cli" --accept-tos registration show 2>&1 || true)
+    printf '%s' "$out" | grep -qiE 'unrecognized subcommand|invalid subcommand|unknown subcommand|found argument .registration.'
+}
+
+_warp_cli_has_registration() {
+    local cli="$1"
+    [ -n "$cli" ] || return 1
+    if "$cli" --accept-tos registration show >/dev/null 2>&1; then
+        return 0
+    fi
+    if _warp_cli_is_legacy_reg "$cli"; then
+        "$cli" --accept-tos account >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+_warp_cli_reg_show() {
+    local cli="$1"
+    [ -n "$cli" ] || return 1
+    if _warp_cli_is_legacy_reg "$cli"; then
+        "$cli" --accept-tos account
+        return $?
+    fi
+    "$cli" --accept-tos registration show
+}
+
+_warp_cli_reg_delete() {
+    local cli="$1"
+    [ -n "$cli" ] || return 1
+    if _warp_cli_is_legacy_reg "$cli"; then
+        "$cli" --accept-tos delete
+        return $?
+    fi
+    "$cli" --accept-tos registration delete
+}
+
+_warp_cli_reg_new() {
+    local cli="$1"
+    [ -n "$cli" ] || return 1
+    if _warp_cli_is_legacy_reg "$cli"; then
+        if ! "$cli" --accept-tos register 2>/dev/null; then
+            "$cli" --accept-tos delete >/dev/null 2>&1 || true
+            "$cli" --accept-tos register
+            return $?
+        fi
+        return 0
+    fi
+    if ! "$cli" --accept-tos registration new 2>/dev/null; then
+        "$cli" --accept-tos registration delete >/dev/null 2>&1 || true
+        "$cli" --accept-tos registration new
+        return $?
+    fi
+    return 0
+}
+
 _warp_wait_cli_connected() {
     local cli="$1" max_wait="${2:-12}" poll_int="${WARP_CLI_POLL_INTERVAL:-1}" settle_sec="${WARP_CLI_SETTLE_SEC:-1}"
     local _i st_out="" st_rc=0
@@ -1257,14 +1315,72 @@ warp_detect_socks_port() {
         echo "$custom"
         return 0
     fi
-    local port=""
+    local port="" settings_out=""
     if [ -n "$cli" ]; then
-        port=$("$cli" --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+        settings_out=$("$cli" --accept-tos settings 2>/dev/null || "$cli" settings 2>/dev/null || true)
+        if [ -n "$settings_out" ]; then
+            port=$(printf '%s\n' "$settings_out" | LC_ALL=C awk '
+                {
+                    gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+                    line = tolower($0)
+                    if (match(line, /warpproxy on port[[:space:]:=]+[0-9]+/)) {
+                        s = substr(line, RSTART, RLENGTH); sub(/^.*[^0-9]/, "", s)
+                        if ((s + 0) >= 1 && (s + 0) <= 65535) p = s + 0
+                    } else if (match(line, /(proxy|socks5?)[[:space:]_;,-]*port[[:space:]:=]+[0-9]+/)) {
+                        s = substr(line, RSTART, RLENGTH); sub(/^.*[^0-9]/, "", s)
+                        if ((s + 0) >= 1 && (s + 0) <= 65535) p = s + 0
+                    } else if (match(line, /mode:[[:space:]]*(warp)?proxy[^0-9]*port[[:space:]:=]+[0-9]+/)) {
+                        s = substr(line, RSTART, RLENGTH); sub(/^.*[^0-9]/, "", s)
+                        if ((s + 0) >= 1 && (s + 0) <= 65535) p = s + 0
+                    } else if (match(line, /127\.0\.0\.1:[0-9]+/)) {
+                        s = substr(line, RSTART, RLENGTH); sub(/^127\.0\.0\.1:/, "", s)
+                        if ((s + 0) >= 1 && (s + 0) <= 65535 && p == "") p = s + 0
+                    }
+                }
+                END { if (p != "") print p }
+            ' || true)
+        fi
     fi
-    if [ -z "$port" ] && [ -f "$CONFIG" ]; then
-        port=$(grep -A6 '"socks-warp"' "$CONFIG" 2>/dev/null | grep -oE '"port"[[:space:]]*:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -n1 || true)
+    if { [ -z "$port" ] || [[ ! "$port" =~ ^[0-9]+$ ]]; } && [ -f "$CONFIG" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            port=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d ' \t\r\n' || true)
+        fi
+        if [ -z "$port" ] || [[ ! "$port" =~ ^[0-9]+$ ]]; then
+            port=$(LC_ALL=C awk '
+                { full = full $0 "\n" }
+                END {
+                    in_str = 0; esc = 0; depth = 0; blk = ""
+                    for (i = 1; i <= length(full); i++) {
+                        c = substr(full, i, 1)
+                        if (in_str) {
+                            if (depth >= 2) blk = blk c
+                            if (esc) esc = 0
+                            else if (c == "\\") esc = 1
+                            else if (c == "\"") in_str = 0
+                            continue
+                        }
+                        if (c == "\"") { in_str = 1; if (depth >= 2) blk = blk c }
+                        else if (c == "{") { depth++; if (depth == 2) blk = "{"; else if (depth > 2) blk = blk c }
+                        else if (c == "}") {
+                            if (depth >= 2) blk = blk c
+                            if (depth == 2) {
+                                if (blk ~ /"tag"[[:space:]]*:[[:space:]]*"socks-warp"/ && match(blk, /"port"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+                                    s = substr(blk, RSTART, RLENGTH); sub(/^.*[^0-9]/, "", s)
+                                    if ((s + 0) >= 1 && (s + 0) <= 65535) { print s + 0; exit }
+                                }
+                                blk = ""
+                            }
+                            if (depth > 0) depth--
+                        } else if (depth >= 2) blk = blk c
+                    }
+                }
+            ' "$CONFIG" 2>/dev/null || true)
+        fi
     fi
-    echo "${port:-40000}"
+    if [[ ! "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        port="40000"
+    fi
+    echo "$port"
 }
 
 warp_sync_xray_socks_port() {
@@ -1341,12 +1457,14 @@ warp_upgrade_pkg() {
     fi
     is_systemd && systemctl restart warp-svc 2>/dev/null || true
     if [ -n "$cli" ]; then
-        local _i
-        for _i in $(seq 1 15); do
-            "$cli" --accept-tos status >/dev/null 2>&1 && break
-            sleep 1
-        done
-        "$cli" --accept-tos connect 2>/dev/null || true
+        _warp_wait_cli_ready "$cli" 15 || true
+        if [ "$(warp_detect_engine_mode)" = "client" ]; then
+            local _up_port
+            _up_port=$(warp_detect_socks_port "" "$cli")
+            _warp_cli_apply_proxy_settings "$cli" "$_up_port"
+            "$cli" --accept-tos connect 2>/dev/null || true
+            _warp_wait_cli_connected "$cli" 12 || true
+        fi
     fi
 }
 
@@ -1394,10 +1512,15 @@ warp_show_container_wireguard() {
 
 warp_show_info_details() {
     if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
-    local eng
+    local eng cli
     eng=$(warp_detect_engine_mode)
-    if [ "$eng" = "client" ] && command -v warp-cli >/dev/null 2>&1; then
-        warp-cli --accept-tos registration show
+    cli=$(command -v warp-cli || true)
+    if [ "$eng" = "client" ] && [ -n "$cli" ]; then
+        if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+            systemctl start warp-svc 2>/dev/null || true
+            _warp_wait_cli_ready "$cli" 12 || true
+        fi
+        _warp_cli_reg_show "$cli"
         return $?
     fi
     if ! warp_load_cache_json >/dev/null 2>&1; then
@@ -1507,7 +1630,7 @@ warp_set_license() {
         _warp_wait_cli_ready "$cli" 12 || true
         local cur_port
         cur_port=$(warp_detect_socks_port "" "$cli")
-        "$cli" --accept-tos registration show >/dev/null 2>&1 || "$cli" --accept-tos registration new >/dev/null 2>&1 || true
+        _warp_cli_has_registration "$cli" || _warp_cli_reg_new "$cli" >/dev/null 2>&1 || true
         if ! "$cli" --accept-tos registration license "$lic_key" 2>/dev/null && \
            ! "$cli" --accept-tos set-license "$lic_key" 2>/dev/null; then
             echo -e "${RED}❌ warp-cli 绑定 WARP+ 许可证失败，请确认密钥有效且关联设备未超上限 (最多 5 台)！${PLAIN}"
@@ -1523,7 +1646,7 @@ warp_set_license() {
             warp_save_cache_json
         fi
         echo -e "${GREEN}✅ 官方 warp-cli 已成功绑定 WARP+ 许可证 ($(_warp_mask_secret "$lic_key"))！${PLAIN}"
-        "$cli" --accept-tos registration show 2>/dev/null || true
+        _warp_cli_reg_show "$cli" 2>/dev/null || true
         return 0
     fi
 
@@ -1591,7 +1714,8 @@ _warp_ensure_autoconnect_unit() {
     local need_write=0
     if [ ! -f "$unit_path" ] || \
        ! grep -qF 'PartOf=warp-svc.service' "$unit_path" 2>/dev/null || \
-       ! grep -qF 'TimeoutStartSec=30s' "$unit_path" 2>/dev/null; then
+       ! grep -qF 'TimeoutStartSec=30s' "$unit_path" 2>/dev/null || \
+       ! grep -qF 'mode proxy' "$unit_path" 2>/dev/null; then
         need_write=1
     fi
     if [ "$need_write" -eq 1 ]; then
@@ -1608,7 +1732,8 @@ PartOf=warp-svc.service
 [Service]
 Type=oneshot
 TimeoutStartSec=30s
-ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec "\$CLI" --accept-tos connect'
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; "\$CLI" --accept-tos mode proxy >/dev/null 2>&1 || "\$CLI" --accept-tos set-mode proxy >/dev/null 2>&1 || true; exec "\$CLI" --accept-tos connect'
 ExecStop=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); "\$CLI" --accept-tos disconnect >/dev/null 2>&1 || true'
 RemainAfterExit=yes
 
@@ -1782,8 +1907,8 @@ warp_manage_mode() {
             systemctl enable --now warp-svc.service >/dev/null 2>&1 || systemctl start warp-svc >/dev/null 2>&1 || true
         fi
         _warp_wait_cli_ready "$cli" 12 || true
-        if ! "$cli" --accept-tos registration show >/dev/null 2>&1; then
-            "$cli" --accept-tos registration new >/dev/null 2>&1 || true
+        if ! _warp_cli_has_registration "$cli"; then
+            _warp_cli_reg_new "$cli" >/dev/null 2>&1 || true
         fi
         if [ -n "$opt_lic" ]; then
             if "$cli" --accept-tos registration license "$opt_lic" >/dev/null 2>&1 || \
@@ -2614,14 +2739,14 @@ _warp_heal_rotate_credentials() {
         _warp_wait_cli_ready "$cli" 12 || return 1
     fi
     "$cli" --accept-tos disconnect >/dev/null 2>&1 || true
-    "$cli" --accept-tos registration delete >/dev/null 2>&1 || true
-    if ! "$cli" --accept-tos registration new >/dev/null 2>&1; then
+    _warp_cli_reg_delete "$cli" >/dev/null 2>&1 || true
+    if ! _warp_cli_reg_new "$cli" >/dev/null 2>&1; then
         if is_systemd; then
             systemctl restart warp-svc >/dev/null 2>&1 || true
             _warp_wait_cli_ready "$cli" 12 || return 1
-            "$cli" --accept-tos registration delete >/dev/null 2>&1 || true
+            _warp_cli_reg_delete "$cli" >/dev/null 2>&1 || true
         fi
-        "$cli" --accept-tos registration new >/dev/null 2>&1 || return 1
+        _warp_cli_reg_new "$cli" >/dev/null 2>&1 || return 1
     fi
     if [ -n "$saved_lic" ]; then
         "$cli" --accept-tos registration license "$saved_lic" >/dev/null 2>&1 || \
@@ -3299,7 +3424,17 @@ manage_warp() {
             if [ "$eng" = "wg" ]; then
                 warp_show_wg_status
             elif [ -n "$cli" ]; then
-                "$cli" --accept-tos status
+                local _sp _slic _st_rc=0
+                _sp=$(warp_detect_socks_port "" "$cli")
+                _slic=$(_warp_load_client_license)
+                echo -e "${BLUE}==================================================${PLAIN}"
+                echo -e "${GREEN}          Cloudflare WARP 官方客户端状态          ${PLAIN}"
+                echo -e "${BLUE}==================================================${PLAIN}"
+                echo -e "  当前引擎 : ${CYAN}[warp-cli] 本地 SOCKS5 (127.0.0.1:${_sp})${PLAIN}"
+                [ -n "$_slic" ] && echo -e "  已存许可 : ${GREEN}WARP+ ($(_warp_mask_secret "$_slic"))${PLAIN}"
+                "$cli" --accept-tos status || _st_rc=$?
+                echo -e "${BLUE}==================================================${PLAIN}"
+                return "$_st_rc"
             elif [ -f "$WARP_CACHE_FILE" ]; then
                 warp_show_wg_status
             else
@@ -3322,15 +3457,15 @@ manage_warp() {
             _warp_wait_cli_ready "$cli" 12 || true
             cur_port=$(warp_detect_socks_port "" "$cli")
             saved_lic=$(_warp_load_client_license)
-            if "$cli" --accept-tos registration show >/dev/null 2>&1; then
+            if _warp_cli_has_registration "$cli"; then
                 echo -e "${CYAN}>>> 检测到已有 WARP 注册信息，正在注销旧设备并重新注册...${PLAIN}"
                 "$cli" --accept-tos disconnect >/dev/null 2>&1 || true
-                if ! "$cli" --accept-tos registration delete; then
+                if ! _warp_cli_reg_delete "$cli"; then
                     echo -e "${RED}❌ 注销旧 WARP 注册信息失败！${PLAIN}"
                     return 1
                 fi
             fi
-            if ! "$cli" --accept-tos registration new; then
+            if ! _warp_cli_reg_new "$cli"; then
                 echo -e "${RED}❌ 注册新 WARP 设备失败！${PLAIN}"
                 return 1
             fi
@@ -3359,7 +3494,7 @@ manage_warp() {
             fi
             rm -f "$(_warp_client_license_file)" 2>/dev/null || true
             "$cli" --accept-tos disconnect >/dev/null 2>&1 || true
-            "$cli" --accept-tos registration delete
+            _warp_cli_reg_delete "$cli"
             ;;
         start|connect)
             if [ "$eng" = "wg" ]; then
@@ -3367,8 +3502,11 @@ manage_warp() {
             elif [ -n "$cli" ]; then
                 if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
                     systemctl start warp-svc 2>/dev/null || true
-                    _warp_wait_cli_ready "$cli" 12 || true
                 fi
+                _warp_wait_cli_ready "$cli" 12 || true
+                local _start_p
+                _start_p=$(warp_detect_socks_port "" "$cli")
+                _warp_cli_apply_proxy_settings "$cli" "$_start_p"
                 "$cli" --accept-tos connect
                 _warp_wait_cli_connected "$cli" 12 || true
             else
@@ -3392,8 +3530,11 @@ manage_warp() {
                     systemctl start warp-svc 2>/dev/null || true
                 fi
                 _warp_wait_cli_ready "$cli" 12 || true
+                local _rst_p
+                _rst_p=$(warp_detect_socks_port "" "$cli")
                 "$cli" --accept-tos disconnect || true
                 sleep "${WARP_CLI_POLL_INTERVAL:-1}"
+                _warp_cli_apply_proxy_settings "$cli" "$_rst_p"
                 "$cli" --accept-tos connect
                 _warp_wait_cli_connected "$cli" 12 || true
             else
@@ -3422,6 +3563,11 @@ manage_warp() {
                 echo -e "${RED}❌ TCP 端口 ${target_port} 已被其他进程占用: ${conflict}${PLAIN}"
                 return 1
             fi
+            if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+                systemctl start warp-svc 2>/dev/null || true
+            fi
+            _warp_wait_cli_ready "$cli" 12 || true
+            "$cli" --accept-tos mode proxy >/dev/null 2>&1 || "$cli" --accept-tos set-mode proxy >/dev/null 2>&1 || true
             if ! "$cli" --accept-tos proxy port "$target_port" 2>/dev/null && \
                ! "$cli" --accept-tos set-proxy-port "$target_port"; then
                 echo -e "${RED}❌ 设置 WARP SOCKS5 端口为 ${target_port} 失败！${PLAIN}"

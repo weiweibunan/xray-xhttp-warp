@@ -1683,7 +1683,8 @@ PartOf=warp-svc.service
 [Service]
 Type=oneshot
 TimeoutStartSec=30s
-ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec "\$CLI" --accept-tos connect'
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; "\$CLI" --accept-tos mode proxy >/dev/null 2>&1 || "\$CLI" --accept-tos set-mode proxy >/dev/null 2>&1 || true; exec "\$CLI" --accept-tos connect'
 ExecStop=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${cli_bin}); "\$CLI" --accept-tos disconnect >/dev/null 2>&1 || true'
 RemainAfterExit=yes
 
@@ -3714,9 +3715,31 @@ EOF
     is_cert_key_pair_usable "$out_cert" "$out_key" 0
 }
 
+_resolve_acme_home_common() {
+    if [ -n "${ACME_HOME:-}" ]; then
+        printf '%s' "${ACME_HOME%/}"
+        return 0
+    fi
+    if [ -x "/root/.acme.sh/acme.sh" ]; then
+        printf '/root/.acme.sh'
+        return 0
+    fi
+    local cand=""
+    for cand in \
+        ${SUDO_USER:+"/home/${SUDO_USER}/.acme.sh/acme.sh"} \
+        ${HOME:+"${HOME%/}/.acme.sh/acme.sh"} \
+        /home/*/.acme.sh/acme.sh; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        dirname "$cand"
+        return 0
+    done
+    printf '/root/.acme.sh'
+}
+
 write_cert_renew_systemd_units_common() {
     local unit_dir="${1:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}}"
-    local acme_home="${ACME_HOME:-/root/.acme.sh}"
+    local acme_home
+    acme_home="$(_resolve_acme_home_common)"
     local acme_bin="${ACME_BIN:-${acme_home}/acme.sh}"
     mkdir -p "$unit_dir" 2>/dev/null || return 1
     local svc_path="${unit_dir%/}/xray-cert-renew.service"
@@ -3731,6 +3754,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=/bin/sh -c '[ -x "${acme_bin}" ] && "${acme_bin}" --cron --home "${acme_home}" >/dev/null 2>&1 || true'
 EOF
 
@@ -4383,7 +4407,9 @@ resolve_or_issue_xray_cert() {
     local caller_dir="${1:-}"
     local cert="${CERT_PATH:-}"
     local key="${KEY_PATH:-}"
-    local acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
+    local acme_home
+    acme_home="$(_resolve_acme_home_common)"
+    local acme_bin="${ACME_BIN:-${acme_home}/acme.sh}"
 
     if [ "${MIGRATE_REISSUE_CERT:-0}" = "1" ] && [ "${_CERT_REISSUED_DONE:-0}" != "1" ]; then
         cert=""
@@ -4397,7 +4423,7 @@ resolve_or_issue_xray_cert() {
         fi
         if [ -x "$acme_bin" ]; then
             log_warn "⚠️ 检测到指定证书已过期或公私钥不匹配，正在尝试通过 acme.sh 自动续期..."
-            "$acme_bin" --cron --force >/dev/null 2>&1 || true
+            "$acme_bin" --cron --force --home "$acme_home" >/dev/null 2>&1 || true
             if is_cert_key_pair_usable "$cert" "$key" 0; then
                 export CERT_PATH="$cert" KEY_PATH="$key"
                 log_ok "✅ 证书已自动续期并通过校验: ${CERT_PATH}"
@@ -4432,7 +4458,7 @@ resolve_or_issue_xray_cert() {
             fi
             if [ -x "$acme_bin" ]; then
                 log_warn "⚠️ [一键重装] 检测到现有证书已过期或异常，正在尝试 acme.sh --cron --force 自动续期..."
-                "$acme_bin" --cron --force >/dev/null 2>&1 || true
+                "$acme_bin" --cron --force --home "$acme_home" >/dev/null 2>&1 || true
                 if is_cert_key_pair_usable "$cfg_cert" "$cfg_key" 0; then
                     export CERT_PATH="$cfg_cert" KEY_PATH="$cfg_key"
                     log_ok "✅ [一键重装] 已自动续期并复用现有 TLS 证书: ${CERT_PATH}"
@@ -4457,7 +4483,7 @@ resolve_or_issue_xray_cert() {
             _auto_issue_once=1
         elif [ -f "$default_cert" ] && [ -f "$default_key" ]; then
             if ! is_cert_key_pair_usable "$default_cert" "$default_key" 0 && [ -x "$acme_bin" ]; then
-                "$acme_bin" --cron --force >/dev/null 2>&1 || true
+                "$acme_bin" --cron --force --home "$acme_home" >/dev/null 2>&1 || true
             fi
             if is_cert_key_pair_usable "$default_cert" "$default_key" 0; then
                 export CERT_PATH="$default_cert" KEY_PATH="$default_key"

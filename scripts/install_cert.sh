@@ -62,12 +62,38 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     require_root
 fi
 
-ACME_HOME="${ACME_HOME:-/root/.acme.sh}"
+_resolve_default_acme_home() {
+    if [ -n "${ACME_HOME:-}" ]; then
+        printf '%s' "${ACME_HOME%/}"
+        return 0
+    fi
+    if [ -x "/root/.acme.sh/acme.sh" ]; then
+        printf '/root/.acme.sh'
+        return 0
+    fi
+    local cand=""
+    for cand in \
+        ${SUDO_USER:+"/home/${SUDO_USER}/.acme.sh/acme.sh"} \
+        ${HOME:+"${HOME%/}/.acme.sh/acme.sh"} \
+        /home/*/.acme.sh/acme.sh; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        dirname "$cand"
+        return 0
+    done
+    printf '/root/.acme.sh'
+}
+
+ACME_HOME="$(_resolve_default_acme_home)"
 ACME_SH="${ACME_BIN:-${ACME_HOME}/acme.sh}"
 CERT_OUT_DIR="${CERT_OUT_DIR:-/etc/xray/cert}"
 CERT_FILE="${CERT_OUT_DIR}/cert.crt"
 KEY_FILE="${CERT_OUT_DIR}/private.key"
 PORT80_HOOK_SCRIPT="${CERT_OUT_DIR}/acme-port80-hook.sh"
+
+_has_active_acme_cronjob() {
+    command -v crontab >/dev/null 2>&1 || return 1
+    crontab -l 2>/dev/null | grep -vE '^[[:space:]]*#' | grep -qE 'acme\.sh.*--cron'
+}
 
 ensure_acme_deps() {
     log_info ">>> 安装证书申请必要依赖 (curl, socat, openssl, cron)..."
@@ -99,6 +125,9 @@ ensure_acme_installed() {
         elif is_systemd; then
             systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
         fi
+        if command -v crontab >/dev/null 2>&1 && ! _has_active_acme_cronjob; then
+            "$ACME_SH" --install-cronjob --home "$ACME_HOME" >/dev/null 2>&1 || true
+        fi
         return 0
     fi
 
@@ -125,7 +154,7 @@ ensure_acme_installed() {
         return 1
     fi
 
-    local install_args=(--install-online)
+    local install_args=(--install-online --home "$ACME_HOME")
     [ -n "$email" ] && install_args+=(-m "$email")
     command -v crontab >/dev/null 2>&1 || install_args+=(--force)
     sh "$tmp_script" "${install_args[@]}"
@@ -135,8 +164,11 @@ ensure_acme_installed() {
         log_err "❌ 官方 acme.sh 安装失败！"
         return 1
     fi
-    "$ACME_SH" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
-    log_ok "✅ 官方 acme.sh 安装完成（默认 CA: Let's Encrypt）。"
+    if command -v crontab >/dev/null 2>&1 && ! _has_active_acme_cronjob; then
+        "$ACME_SH" --install-cronjob --home "$ACME_HOME" >/dev/null 2>&1 || true
+    fi
+    "$ACME_SH" --home "$ACME_HOME" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+    log_ok "✅ 官方 acme.sh 安装完成（路径: ${ACME_HOME}，默认 CA: Let's Encrypt）。"
 }
 
 get_vps_ips() {
@@ -489,6 +521,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=/bin/sh -c '[ -x "${acme_bin}" ] && "${acme_bin}" --cron --home "${acme_home}" >/dev/null 2>&1 || true'
 EOF
             cat > "${unit_dir%/}/xray-cert-renew.timer" << 'EOF'
@@ -541,17 +574,18 @@ install_issued_cert() {
     local main_domain="$1"
     # 停用此前指向同一 Xray 证书路径的旧域名托管，防止 --cron 续期时反向覆盖当前证书
     local old_conf old_dom
-    for old_conf in /root/.acme.sh/*/*.conf; do
+    for old_conf in "${ACME_HOME}"/*/*.conf; do
         [ -f "$old_conf" ] || continue
         old_dom=$(basename "$(dirname "$old_conf")" | sed -E 's/_ecc$//')
         [ "$old_dom" = "$main_domain" ] && continue
         if grep -qE "Le_RealFullChainPath=['\"]?${CERT_FILE}['\"]?" "$old_conf" 2>/dev/null; then
-            "$ACME_SH" --remove -d "$old_dom" --ecc >/dev/null 2>&1 || "$ACME_SH" --remove -d "$old_dom" >/dev/null 2>&1 || true
+            "$ACME_SH" --home "$ACME_HOME" --remove -d "$old_dom" --ecc >/dev/null 2>&1 || \
+                "$ACME_SH" --home "$ACME_HOME" --remove -d "$old_dom" >/dev/null 2>&1 || true
         fi
     done
 
     mkdir -p "$CERT_OUT_DIR"
-    if ! "$ACME_SH" --install-cert -d "$main_domain" --ecc \
+    if ! "$ACME_SH" --home "$ACME_HOME" --install-cert -d "$main_domain" --ecc \
         --fullchain-file "$CERT_FILE" \
         --key-file "$KEY_FILE" \
         --reloadcmd "/usr/local/bin/xm reload >/dev/null 2>&1 || systemctl restart xray >/dev/null 2>&1 || rc-service xray restart >/dev/null 2>&1 || true"; then
@@ -600,7 +634,7 @@ run_acme_issue() {
         fi
     fi
     local rc=0
-    "$ACME_SH" --issue "${hook_args[@]}" "$@" || rc=$?
+    "$ACME_SH" --home "$ACME_HOME" --issue "${hook_args[@]}" "$@" || rc=$?
     if [ "$rc" -eq 0 ]; then
         if install_issued_cert "$domain"; then
             return 0
@@ -837,8 +871,8 @@ show_cert_status() {
     fi
 
     if [ -x "$ACME_SH" ]; then
-        echo -e "\n${CYAN}>>> acme.sh 托管列表：${PLAIN}"
-        "$ACME_SH" --list
+        echo -e "\n${CYAN}>>> acme.sh 托管列表 (${ACME_HOME})：${PLAIN}"
+        "$ACME_SH" --home "$ACME_HOME" --list
     else
         echo -e "\n  acme.sh 状态 : ${YELLOW}未安装${PLAIN}"
     fi
@@ -850,9 +884,12 @@ renew_certs() {
         log_err "❌ 未检测到 acme.sh，请先申请证书！"
         return 1
     fi
+    if command -v crontab >/dev/null 2>&1 && ! _has_active_acme_cronjob; then
+        "$ACME_SH" --install-cronjob --home "$ACME_HOME" >/dev/null 2>&1 || true
+    fi
     ensure_cert_renew_timer || true
     log_info ">>> 正在强制触发 acme.sh 证书续期检查..."
-    "$ACME_SH" --cron --force
+    "$ACME_SH" --home "$ACME_HOME" --cron --force
 }
 
 issue_menu() {

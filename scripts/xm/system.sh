@@ -35,6 +35,16 @@ if ! declare -F is_tunnel_active >/dev/null 2>&1; then
     }
 fi
 
+if ! declare -F read_tty >/dev/null 2>&1; then
+    read_tty() {
+        if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
+            read "$@" </dev/tty
+        else
+            read "$@"
+        fi
+    }
+fi
+
 _xm_etc_dir() {
     if [ -n "${XM_ETC_DIR:-}" ]; then
         printf '%s' "${XM_ETC_DIR%/}"
@@ -1014,13 +1024,22 @@ export_migrate_command() {
     socks_port=$(jq -r '([(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
     for warp_cache_path in "${WARP_CACHE_FILE:-}" "$(_xm_etc_dir)/warp-tunnel.json" "/etc/xray/warp-tunnel.json"; do
         if [ -n "$warp_cache_path" ] && [ -f "$warp_cache_path" ]; then
-            warp_lic=$(jq -r '.license_key // empty' "$warp_cache_path" 2>/dev/null || true)
+            warp_lic=$(jq -r '.license_key // empty' "$warp_cache_path" 2>/dev/null | tr -d '\r' || true)
             if [ -z "$wg_ep" ] && [ "$has_wg_warp" -eq 1 ]; then
-                wg_ep=$(jq -r '.endpoint // empty' "$warp_cache_path" 2>/dev/null || true)
+                wg_ep=$(jq -r '.endpoint // empty' "$warp_cache_path" 2>/dev/null | tr -d '\r' || true)
             fi
             break
         fi
     done
+    if [ -z "$warp_lic" ]; then
+        local _clic_path=""
+        for _clic_path in "${WARP_CLIENT_LICENSE_FILE:-}" "$(_xm_etc_dir)/.warp_client_license" "/etc/xray/.warp_client_license"; do
+            if [ -n "$_clic_path" ] && [ -f "$_clic_path" ]; then
+                warp_lic=$(head -n1 "$_clic_path" 2>/dev/null | tr -d ' \t\r\n"'\''' || true)
+                [ -n "$warp_lic" ] && break
+            fi
+        done
+    fi
 
     if [ "$TUNNEL_MODE" = "1" ]; then
         local local_port path_xt
@@ -1328,7 +1347,11 @@ _system_is_cert_key_usable() {
 
 _system_ensure_cert_renew_timer() {
     local unit_dir="${1:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}}"
-    local acme_bin="${ACME_BIN:-${ACME_HOME:-/root/.acme.sh}/acme.sh}"
+    local resolved_acme="${2:-}"
+    if [ -z "$resolved_acme" ] && declare -F _doctor_resolve_acme_bin >/dev/null 2>&1; then
+        resolved_acme=$(_doctor_resolve_acme_bin 2>/dev/null || true)
+    fi
+    local acme_bin="${resolved_acme:-${ACME_BIN:-${ACME_HOME:-/root/.acme.sh}/acme.sh}}"
     local acme_home="${ACME_HOME:-$(dirname "$acme_bin")}"
     if is_systemd || [ -n "${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ] || [ "$#" -ge 1 ]; then
         mkdir -p "$unit_dir" 2>/dev/null || return 1
@@ -1437,11 +1460,13 @@ cert_show_status() {
 
         local timer_badge="${YELLOW}未配置${PLAIN}"
         local u_dir="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+        local acme_bin_st=""
+        acme_bin_st=$(_doctor_resolve_acme_bin "$active_cert" 2>/dev/null || true)
         if is_systemd && systemctl is-active --quiet xray-cert-renew.timer 2>/dev/null; then
             timer_badge="${GREEN}xray-cert-renew.timer 运行中 (每 6 小时自动巡检)${PLAIN}"
         elif [ -f "${u_dir%/}/xray-cert-renew.timer" ]; then
             timer_badge="${CYAN}xray-cert-renew.timer 已部署${PLAIN}"
-        elif command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -qE 'acme\.sh.*--cron'; then
+        elif _doctor_has_active_acme_cron "$acme_bin_st"; then
             timer_badge="${GREEN}cron 定时续期已配置${PLAIN}"
         fi
 
@@ -1455,10 +1480,12 @@ cert_show_status() {
     else
         echo -e "  ${YELLOW}⚠️ 当前未检测到已安装证书。${PLAIN}"
     fi
-    local acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
+    local acme_bin=""
+    acme_bin=$(_doctor_resolve_acme_bin "${active_cert:-}" 2>/dev/null || true)
+    [ -z "$acme_bin" ] && acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
     if [ -x "$acme_bin" ]; then
-        echo -e "\n${CYAN}>>> acme.sh 托管列表：${PLAIN}"
-        "$acme_bin" --list
+        echo -e "\n${CYAN}>>> acme.sh 托管列表 ($(dirname "$acme_bin"))：${PLAIN}"
+        "$acme_bin" --home "$(dirname "$acme_bin")" --list 2>/dev/null || "$acme_bin" --list
     fi
     echo -e "${BLUE}==================================================${PLAIN}"
 }
@@ -1528,13 +1555,16 @@ _cert_run_subcommand() {
             cert_show_status
             ;;
         renew)
-            local acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
+            local _r_cert="" acme_bin=""
+            _r_cert=$(_doctor_resolve_cert_file 2>/dev/null || true)
+            acme_bin=$(_doctor_resolve_acme_bin "$_r_cert" 2>/dev/null || true)
+            [ -z "$acme_bin" ] && acme_bin="${ACME_BIN:-/root/.acme.sh/acme.sh}"
             if [ ! -x "$acme_bin" ]; then
                 echo -e "${RED}❌ 未检测到 acme.sh，请先使用 xm cert issue 申请证书！${PLAIN}"
                 return 1
             fi
-            _system_ensure_cert_renew_timer >/dev/null 2>&1 || true
-            "$acme_bin" --cron --force
+            _system_ensure_cert_renew_timer "" "$acme_bin" >/dev/null 2>&1 || true
+            "$acme_bin" --cron --home "$(dirname "$acme_bin")" --force || "$acme_bin" --cron --force
             if { is_systemd && systemctl is-active --quiet xray 2>/dev/null; } || { declare -F is_proc_alive >/dev/null 2>&1 && is_proc_alive xray; }; then
                 declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only
             fi
@@ -1627,25 +1657,26 @@ manage_cert() {
 doctor_print_help() {
     cat << 'EOF'
 用法:
-  xm doctor [--fix] [--deep] [--json]
-  xm check  [--fix] [--deep] [--json]
+  xm doctor [--fix] [--deep] [--interactive] [--json]
+  xm check  [--fix] [--deep] [--interactive] [--json]
 
 功能:
   一键穿透体检全栈 8 大核心模块，并支持自动自愈修复：
     1. 内核 TCP BBR、内存分级 UDP/TCP 缓冲、低延迟参数 (slow_start_after_idle/notsent_lowat) 与 nf_conntrack 饱和度
     2. Xray 内核可执行性、config.json 语法校验、服务存活与监听端口
     3. GeoSite / GeoIP 分流规则库完整性
-    4. SSL / 短期 IP 证书公私钥匹配、剩余有效期、rejectUnknownSni 防探测一致性、ECH 密钥同步与 6 小时续期定时器
+    4. SSL / 短期 IP 证书公私钥匹配、剩余有效期、rejectUnknownSni 防探测一致性、ECH 密钥同步与自动续期守护
     5. 持久化 nftables 防火墙放行与 Hysteria2 端口跳跃内核 NAT 转发状态
     6. Cloudflare Tunnel 边缘连接 (/ready & HA 连接数) 与残留维护锁
     7. WARP 双引擎凭据文件 0600 权限、进程就绪度，以及 --deep 真实出口连通性探针与自动自愈
     8. OpenSSH StrictModes 目录与公钥权限安全审计
 
 选项:
-  --fix       自动修复可自愈的异常项（拉起服务、同步 rejectUnknownSni/ECH/续期定时器、补刷 NAT/缓冲、修正 0600 权限等）并复检
-  --deep      执行端到端深度网络探针（实测 WARP 真实出口连通性，配合 --fix 自动调用 xm warp heal 切换优选 Endpoint / 自愈恢复）
-  --json      输出标准 JSON 结构报告（含 status、summary 与 checks 数组，便于自动化监控采集）
-  -h, --help  显示本帮助信息
+  --fix          自动修复可自愈的异常项（拉起服务、同步 rejectUnknownSni/ECH/续期定时器、补刷 NAT/缓冲、修正权限等）并复检
+  --deep         执行端到端深度网络探针（实测 WARP 真实出口连通性，配合 --fix 自动调用 xm warp heal 切换优选 Endpoint / 自愈恢复）
+  --interactive  交互式体检（检测到可修复提示项时，直接询问是否立即一键自动修复）
+  --json         输出标准 JSON 结构报告（含 status、summary 与 checks 数组，便于自动化监控采集）
+  -h, --help     显示本帮助信息
 EOF
 }
 
@@ -1728,7 +1759,47 @@ _doctor_resolve_key_file() {
     printf '%s' "$key_f"
 }
 
+_doctor_extract_cert_primary_domain() {
+    local cert_f="${1:-}" san_raw="" dom="" cn=""
+    [ -n "$cert_f" ] && [ -f "$cert_f" ] && command -v openssl >/dev/null 2>&1 || return 1
+    san_raw=$(openssl x509 -in "$cert_f" -noout -ext subjectAltName 2>/dev/null | tr '\r\n' ' ' || true)
+    dom=$(printf '%s\n' "$san_raw" | grep -oE 'DNS:[^,[:space:]]+' | head -n1 | sed 's/^DNS://; s/^\*\.//' | tr -d ' \t\r\n' || true)
+    if [ -n "$dom" ] && ! _system_is_bare_ip_literal "$dom"; then
+        printf '%s' "$dom"
+        return 0
+    fi
+    cn=$(openssl x509 -in "$cert_f" -noout -subject 2>/dev/null | sed -nE 's/.*(^|[,/[:space:]])CN[[:space:]]*=[[:space:]]*([^,/\r\n]+).*/\2/p' | head -n1 | sed 's/^\*\.//' | tr -d ' \t\r\n"'\''' || true)
+    if [ -n "$cn" ] && ! _system_is_bare_ip_literal "$cn"; then
+        printf '%s' "$cn"
+        return 0
+    fi
+    return 1
+}
+
+_doctor_acme_home_has_domain() {
+    local acme_home="${1:-}" dom="${2:-}" d=""
+    [ -n "$acme_home" ] && [ -d "$acme_home" ] && [ -n "$dom" ] || return 1
+    for d in "${acme_home%/}/${dom}" "${acme_home%/}/${dom}_ecc" "${acme_home%/}/"*"${dom}"*; do
+        if [ -d "$d" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+_doctor_is_public_acme_cert() {
+    local cert_f="${1:-}" acme_bin="${2:-}" dom="" iss="" acme_home=""
+    [ -n "$cert_f" ] && [ -f "$cert_f" ] && command -v openssl >/dev/null 2>&1 || return 1
+    iss=$(openssl x509 -in "$cert_f" -noout -issuer 2>/dev/null || true)
+    printf '%s' "$iss" | grep -qiE "Let's Encrypt|ZeroSSL|Google Trust Services|Buypass|SSL\.com" || return 1
+    [ -n "$acme_bin" ] || return 1
+    acme_home=$(dirname "$acme_bin")
+    dom=$(_doctor_extract_cert_primary_domain "$cert_f" || true)
+    [ -n "$dom" ] && _doctor_acme_home_has_domain "$acme_home" "$dom"
+}
+
 _doctor_resolve_acme_bin() {
+    local cert_f="${1:-}"
     if [ -n "${ACME_BIN+x}" ]; then
         if [ -n "$ACME_BIN" ] && [ -x "$ACME_BIN" ]; then
             printf '%s' "$ACME_BIN"
@@ -1743,24 +1814,103 @@ _doctor_resolve_acme_bin() {
         fi
         return 1
     fi
-    if [ -x "/root/.acme.sh/acme.sh" ]; then
-        printf '/root/.acme.sh/acme.sh'
-        return 0
+
+    local search_root="${XM_ACME_SEARCH_ROOT:-}" sudo_home="" cand="" cert_dom=""
+    local -a cands=()
+    if [ -n "$cert_f" ]; then
+        cert_dom=$(_doctor_extract_cert_primary_domain "$cert_f" 2>/dev/null || true)
     fi
-    if [ -n "${HOME:-}" ] && [ -x "${HOME%/}/.acme.sh/acme.sh" ]; then
-        printf '%s' "${HOME%/}/.acme.sh/acme.sh"
-        return 0
+
+    if [ -n "$search_root" ]; then
+        search_root="${search_root%/}"
+        [ -x "${search_root}/root/.acme.sh/acme.sh" ] && cands+=("${search_root}/root/.acme.sh/acme.sh")
+        if [ -n "${SUDO_USER:-}" ] && [ -x "${search_root}/home/${SUDO_USER}/.acme.sh/acme.sh" ]; then
+            cands+=("${search_root}/home/${SUDO_USER}/.acme.sh/acme.sh")
+        fi
+        for cand in "${search_root}"/home/*/.acme.sh/acme.sh; do
+            [ -x "$cand" ] && cands+=("$cand")
+        done
+    else
+        [ -x "/root/.acme.sh/acme.sh" ] && cands+=("/root/.acme.sh/acme.sh")
+        if [ -n "${HOME:-}" ] && [ -x "${HOME%/}/.acme.sh/acme.sh" ]; then
+            cands+=("${HOME%/}/.acme.sh/acme.sh")
+        fi
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+            if command -v getent >/dev/null 2>&1; then
+                sudo_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+            fi
+            [ -z "$sudo_home" ] && sudo_home="/home/${SUDO_USER}"
+            [ -x "${sudo_home%/}/.acme.sh/acme.sh" ] && cands+=("${sudo_home%/}/.acme.sh/acme.sh")
+        fi
+        for cand in /home/*/.acme.sh/acme.sh; do
+            [ -x "$cand" ] && cands+=("$cand")
+        done
+        if command -v acme.sh >/dev/null 2>&1; then
+            cand=$(command -v acme.sh)
+            [ -n "$cand" ] && [ -x "$cand" ] && cands+=("$cand")
+        fi
     fi
-    return 1
+
+    if [ "${#cands[@]}" -eq 0 ]; then
+        return 1
+    fi
+    if [ -n "$cert_dom" ]; then
+        for cand in "${cands[@]}"; do
+            if _doctor_acme_home_has_domain "$(dirname "$cand")" "$cert_dom"; then
+                printf '%s' "$cand"
+                return 0
+            fi
+        done
+    fi
+    printf '%s' "${cands[0]}"
+    return 0
+}
+
+_doctor_stream_has_acme_cron() {
+    awk '
+        /^[[:space:]]*#/ { next }
+        (/acme\.sh/ && /(--cron|--renew)/) || /xray-cert-renew/ { found = 1; exit 0 }
+        END { exit(found ? 0 : 1) }
+    ' 2>/dev/null
 }
 
 _doctor_has_active_acme_cron() {
-    command -v crontab >/dev/null 2>&1 || return 1
-    crontab -l 2>/dev/null | awk '
-        /^[[:space:]]*#/ { next }
-        /acme\.sh/ && /--cron/ { found = 1; exit 0 }
-        END { exit(found ? 0 : 1) }
-    '
+    local acme_bin="${1:-}" cron_root="${XM_CRON_SEARCH_ROOT:-}" owner_user="" f=""
+    if command -v crontab >/dev/null 2>&1; then
+        if crontab -l 2>/dev/null | _doctor_stream_has_acme_cron; then
+            return 0
+        fi
+        if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+            if crontab -u "$SUDO_USER" -l 2>/dev/null | _doctor_stream_has_acme_cron; then
+                return 0
+            fi
+        fi
+        if [[ "$acme_bin" =~ /home/([^/]+)/\.acme\.sh/acme\.sh$ ]]; then
+            owner_user="${BASH_REMATCH[1]}"
+            if [ -n "$owner_user" ] && [ "$owner_user" != "${SUDO_USER:-}" ]; then
+                if crontab -u "$owner_user" -l 2>/dev/null | _doctor_stream_has_acme_cron; then
+                    return 0
+                fi
+            fi
+        fi
+    fi
+
+    local base="${cron_root%/}"
+    for f in \
+        "${base}/etc/crontab" \
+        "${base}"/etc/cron.d/* \
+        "${base}"/etc/cron.daily/* \
+        "${base}"/var/spool/cron/crontabs/* \
+        "${base}"/var/spool/cron/*; do
+        [ -f "$f" ] && [ -r "$f" ] || continue
+        case "$(basename "$f")" in
+            .*|*~|*.dpkg-*|*.rpm*|*.bak) continue ;;
+        esac
+        if _doctor_stream_has_acme_cron < "$f"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 _doctor_check_sni_sync() {
@@ -2155,7 +2305,7 @@ _doctor_is_cf_alive() {
 }
 
 manage_doctor() {
-    local do_fix=0 json_mode=0 deep_mode=0 _darg
+    local do_fix=0 json_mode=0 deep_mode=0 interactive_mode=0 _darg
     for _darg in "$@"; do
         case "$_darg" in
             help|-h|--help)
@@ -2172,6 +2322,9 @@ manage_doctor() {
                 ;;
             --deep|deep)
                 deep_mode=1
+                ;;
+            --interactive|interactive|-i)
+                interactive_mode=1
                 ;;
             --json|json)
                 json_mode=1
@@ -2225,10 +2378,11 @@ manage_doctor() {
          [ -e "${proc_sys1}/net/netfilter/nf_conntrack_max" ]; then
         local _kn_issues_before=0 _kn_issues_after=0 _kn_p=""
         local cc="" rmem=0 wmem=0 ss_idle="" lowat="" ct_max=0 ct_cnt=0 ct_pct=0
-        local -a _kn_probs=() _kn_ok_parts=()
+        local -a _kn_probs=() _kn_soft_notes=() _kn_ok_parts=()
 
         _doctor_probe_kernel_net() {
             _kn_probs=()
+            _kn_soft_notes=()
             _kn_ok_parts=()
             cc=""; rmem=0; wmem=0; ss_idle=""; lowat=""; ct_max=0; ct_cnt=0; ct_pct=0
 
@@ -2258,7 +2412,7 @@ manage_doctor() {
             if [ -e "${proc_sys1}/net/ipv4/tcp_slow_start_after_idle" ]; then
                 ss_idle=$(_xm_sysctl_get "net.ipv4.tcp_slow_start_after_idle" "$proc_sys1")
                 if [ "$ss_idle" != "0" ]; then
-                    _kn_probs+=("tcp_slow_start_after_idle=${ss_idle:-unknown} (应为 0)")
+                    _kn_soft_notes+=("tcp_slow_start_after_idle=${ss_idle:-unknown}")
                 else
                     _kn_ok_parts+=("slow_start_after_idle=0")
                 fi
@@ -2267,7 +2421,7 @@ manage_doctor() {
             if [ -e "${proc_sys1}/net/ipv4/tcp_notsent_lowat" ]; then
                 lowat=$(_xm_sysctl_get "net.ipv4.tcp_notsent_lowat" "$proc_sys1")
                 if [[ ! "$lowat" =~ ^[0-9]+$ ]] || [ "$lowat" -le 0 ] || [ "$lowat" -gt 32768 ]; then
-                    _kn_probs+=("tcp_notsent_lowat=${lowat:-unknown} (建议 <=32768)")
+                    _kn_soft_notes+=("tcp_notsent_lowat=${lowat:-unknown}")
                 else
                     _kn_ok_parts+=("notsent_lowat=${lowat}")
                 fi
@@ -2292,12 +2446,12 @@ manage_doctor() {
         }
 
         _doctor_probe_kernel_net
-        _kn_issues_before="${#_kn_probs[@]}"
+        _kn_issues_before=$(( ${#_kn_probs[@]} + ${#_kn_soft_notes[@]} ))
         if [ "$_kn_issues_before" -gt 0 ] && [ "$do_fix" -eq 1 ]; then
             enable_bbr >/dev/null 2>&1 || apply_net_tuning >/dev/null 2>&1 || true
             apply_conntrack_tuning >/dev/null 2>&1 || true
             _doctor_probe_kernel_net
-            _kn_issues_after="${#_kn_probs[@]}"
+            _kn_issues_after=$(( ${#_kn_probs[@]} + ${#_kn_soft_notes[@]} ))
             if [ "$_kn_issues_after" -lt "$_kn_issues_before" ]; then
                 fx1="true"
             fi
@@ -2311,6 +2465,9 @@ manage_doctor() {
                 det1+="${det1:+, }${_kn_p}"
             done
             [ -n "$det1" ] || det1="内核网络参数与系统时钟正常"
+            if [ "${#_kn_soft_notes[@]}" -gt 0 ]; then
+                det1="${det1}；可运行 xm bbr 同步最新 TFO/低延迟参数"
+            fi
         else
             st1="warn"
             det1=""
@@ -2436,13 +2593,16 @@ manage_doctor() {
                 fi
             fi
 
-            local timer_missing4=0 has_acme_cron4=0 cron_covers_domain4=0
+            local timer_missing4=0 has_acme_cron4=0 cron_covers_domain4=0 is_acme_ca4=0
             local u_dir4="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}" acme_bin4=""
-            acme_bin4=$(_doctor_resolve_acme_bin || true)
+            acme_bin4=$(_doctor_resolve_acme_bin "$cert4" || true)
+            if _doctor_has_active_acme_cron "$acme_bin4"; then
+                has_acme_cron4=1
+            fi
+            if _doctor_is_public_acme_cert "$cert4" "$acme_bin4"; then
+                is_acme_ca4=1
+            fi
             if [ -n "$acme_bin4" ]; then
-                if _doctor_has_active_acme_cron; then
-                    has_acme_cron4=1
-                fi
                 if is_systemd || [ -n "${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
                     if [ ! -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
                         timer_missing4=1
@@ -2455,8 +2615,8 @@ manage_doctor() {
                 fi
             fi
 
-            if [ "$do_fix" -eq 1 ] && [ "$timer_missing4" -eq 1 ]; then
-                if _system_ensure_cert_renew_timer "$u_dir4" >/dev/null 2>&1 && [ -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
+            if [ "$do_fix" -eq 1 ] && [ "$timer_missing4" -eq 1 ] && [ -n "$acme_bin4" ]; then
+                if _system_ensure_cert_renew_timer "$u_dir4" "$acme_bin4" >/dev/null 2>&1 && [ -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
                     if ! is_systemd || systemctl is-enabled --quiet xray-cert-renew.timer 2>/dev/null; then
                         timer_missing4=0
                         fx4="true"
@@ -2469,7 +2629,7 @@ manage_doctor() {
             fi
 
             if [ "$do_fix" -eq 1 ] && [ "$need_renew4" -gt 0 ] && [ -n "$acme_bin4" ]; then
-                "$acme_bin4" --cron --force >/dev/null 2>&1 || true
+                "$acme_bin4" --cron --home "$(dirname "$acme_bin4")" --force >/dev/null 2>&1 || "$acme_bin4" --cron --force >/dev/null 2>&1 || true
                 if openssl x509 -in "$cert4" -noout -checkend 172800 >/dev/null 2>&1; then
                     need_reload4=1
                     fx4="true"
@@ -2519,6 +2679,19 @@ manage_doctor() {
             else
                 local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
                 local -a _tls_warns=() _tls_hints=()
+                local sni_state4="false" renew_note4="" cert_ok_prefix4=""
+                if _system_cert_has_dns_san "$cert4"; then sni_state4="true"; fi
+                if [ "$cron_covers_domain4" -eq 1 ]; then
+                    renew_note4="，续期: acme.sh cron 已就绪"
+                elif [ -n "$acme_bin4" ] && [ "$timer_missing4" -eq 0 ] && [ -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
+                    renew_note4="，续期: xray-cert-renew.timer 已就绪"
+                elif [ "$has_acme_cron4" -eq 1 ]; then
+                    renew_note4="，续期: acme.sh cron 已就绪"
+                fi
+                if [ "$is_acme_ca4" -eq 1 ] && [ -z "$renew_note4" ]; then
+                    renew_note4="，acme.sh 托管证书"
+                fi
+
                 if [ "$need_renew4" -eq 1 ]; then
                     if [ "$is_short4" -eq 1 ]; then
                         _tls_warns+=("短期 IP 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<48h])")
@@ -2531,13 +2704,20 @@ manage_doctor() {
                     if [ "$is_short4" -eq 1 ]; then
                         _tls_warns+=("短期 IP 证书尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)")
                     else
-                        _tls_warns+=("尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)")
+                        _tls_warns+=("尚未启用自动续期守护 (未检测到 xray-cert-renew.timer 或 acme.sh cron 续期任务)")
                     fi
                     _tls_hints+=("执行 xm doctor --fix 自动部署并启用续期定时器")
                 fi
                 if [ "$sni_desync4" -eq 1 ]; then
-                    _tls_warns+=("TLS 入站 rejectUnknownSni 与当前证书类型失步 (${sni_msg4})")
-                    _tls_hints+=("执行 xm doctor --fix 自动同步 rejectUnknownSni 防探测策略")
+                    if [ "$need_renew4" -eq 0 ] && { [ "$timer_missing4" -eq 0 ] || [ "$cron_covers_domain4" -eq 1 ]; }; then
+                        cert_ok_prefix4="证书与自动续期正常 (剩余 ${d4} 天 ${h4} 小时${renew_note4})；"
+                    fi
+                    if [ "$sni_state4" = "true" ]; then
+                        _tls_warns+=("${cert_ok_prefix4}旧版 config.json 尚未同步新版防裸 IP 扫描项 rejectUnknownSni=true (${sni_msg4})")
+                    else
+                        _tls_warns+=("${cert_ok_prefix4}当前裸 IP 证书下 TLS 入站尚未同步 rejectUnknownSni=false (${sni_msg4})")
+                    fi
+                    _tls_hints+=("直接确认修复或执行 xm doctor --fix 自动同步 rejectUnknownSni 防探测配置")
                 fi
                 if [ "$ech_desync4" -eq 1 ]; then
                     _tls_warns+=("TLS 入站 ECH 密钥失步 (${ech_msg4})")
@@ -2554,13 +2734,6 @@ manage_doctor() {
                         hint4+="${hint4:+；}${_th}"
                     done
                 else
-                    local sni_state4="false" renew_note4=""
-                    if _system_cert_has_dns_san "$cert4"; then sni_state4="true"; fi
-                    if [ "$cron_covers_domain4" -eq 1 ]; then
-                        renew_note4="，续期: acme.sh cron 已就绪"
-                    elif [ -n "$acme_bin4" ] && [ "$timer_missing4" -eq 0 ] && [ -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
-                        renew_note4="，续期: xray-cert-renew.timer 已就绪"
-                    fi
                     st4="ok"
                     det4="公私钥匹配，证书有效 (剩余 ${d4} 天 ${h4} 小时，rejectUnknownSni=${sni_state4}${renew_note4})"
                 fi
@@ -2916,6 +3089,24 @@ manage_doctor() {
         echo -e "  💡 一键自动修复可自愈项: ${GREEN}xm doctor --fix${PLAIN} (深度出口自愈: ${GREEN}xm doctor --deep --fix${PLAIN} | JSON: ${CYAN}xm doctor --json${PLAIN})"
     fi
     echo -e "${BLUE}====================================================================${PLAIN}"
+
+    if [ "$interactive_mode" -eq 1 ] && [ "$do_fix" -eq 0 ] && { [ "$warn_cnt" -gt 0 ] || [ "$fail_cnt" -gt 0 ]; }; then
+        local _fix_ans=""
+        echo ""
+        if read_tty -r -p "是否立即一键自动修复以上提示项 (等价于 xm doctor --fix)？[Y/n]: " _fix_ans; then
+            _fix_ans=$(printf '%s' "$_fix_ans" | tr -d ' \t\r\n')
+            if [[ -z "$_fix_ans" || "$_fix_ans" == "y" || "$_fix_ans" == "Y" ]]; then
+                echo ""
+                if [ "$deep_mode" -eq 1 ]; then
+                    manage_doctor --fix --deep
+                else
+                    manage_doctor --fix
+                fi
+                return $?
+            fi
+            return 2
+        fi
+    fi
 
     if [ "$fail_cnt" -eq 0 ]; then
         return 0

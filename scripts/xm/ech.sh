@@ -627,7 +627,7 @@ _ech_cert_is_trusted_domain_safe() {
     local subj iss
     subj=$(openssl x509 -in "$cert_f" -noout -subject 2>/dev/null || true)
     iss=$(openssl x509 -in "$cert_f" -noout -issuer 2>/dev/null || true)
-    [ -n "$subj" ] && [ -n "$iss" ] && [ "${subj#*=}" != "${iss#*=}" ]
+    [ -n "$iss" ] && [ "${subj#*=}" != "${iss#*=}" ]
 }
 
 _ech_cert_der_sha256_safe() {

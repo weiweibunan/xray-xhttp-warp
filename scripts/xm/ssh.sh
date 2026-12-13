@@ -1,6 +1,13 @@
 #!/bin/bash
 # xm 模块: 防火墙端口放行/持久化辅助 (ufw/firewalld/iptables/nftables) 与 SSH 端口/密钥/StrictModes 防锁死安全中心
 
+: "${RED:=\033[31m}"
+: "${GREEN:=\033[32m}"
+: "${YELLOW:=\033[33m}"
+: "${BLUE:=\033[34m}"
+: "${CYAN:=\033[36m}"
+: "${PLAIN:=\033[0m}"
+
 _xm_fw_parse_args() {
     _XM_FW_PROTO=""
     _XM_FW_SEGS=()
@@ -391,11 +398,19 @@ ssh_find_sshd_bin() {
         echo "$XM_SSHD_BIN"
         return 0
     fi
-    local b
-    for b in /usr/sbin/sshd /sbin/sshd; do
-        [ -x "$b" ] && { echo "$b"; return 0; }
+    local found="" b
+    found=$(command -v sshd 2>/dev/null || true)
+    if [ -n "$found" ] && [ -x "$found" ]; then
+        echo "$found"
+        return 0
+    fi
+    for b in /usr/sbin/sshd /usr/local/sbin/sshd /sbin/sshd; do
+        if [ -x "$b" ]; then
+            echo "$b"
+            return 0
+        fi
     done
-    command -v sshd 2>/dev/null || true
+    return 0
 }
 
 ssh_ensure_privsep_dir() {
@@ -430,11 +445,27 @@ ssh_is_socket_activated() {
 _ssh_enum_candidate_auth_files() {
     local root_home="${XM_SSH_ROOT_HOME:-/root}"
     local home_base="${XM_SSH_HOME_BASE:-/home}"
-    local f
-    [ -f "${root_home}/.ssh/authorized_keys" ] && printf '%s\n' "${root_home}/.ssh/authorized_keys"
+    local f sudo_home="" seen=" "
+    if [ -f "${root_home}/.ssh/authorized_keys" ]; then
+        printf '%s\n' "${root_home}/.ssh/authorized_keys"
+        seen="${seen}${root_home}/.ssh/authorized_keys "
+    fi
     for f in "${home_base}"/*/.ssh/authorized_keys; do
-        [ -f "$f" ] && printf '%s\n' "$f"
+        if [ -f "$f" ]; then
+            case "$seen" in *" ${f} "*) ;; *)
+                printf '%s\n' "$f"
+                seen="${seen}${f} "
+                ;;
+            esac
+        fi
     done
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        sudo_home=$(_ssh_home_for_user "$SUDO_USER" 2>/dev/null || true)
+        if [ -n "$sudo_home" ] && [ -f "${sudo_home}/.ssh/authorized_keys" ]; then
+            f="${sudo_home}/.ssh/authorized_keys"
+            case "$seen" in *" ${f} "*) ;; *) printf '%s\n' "$f" ;; esac
+        fi
+    fi
 }
 
 _ssh_user_for_home() {
@@ -558,10 +589,10 @@ _ssh_stat_owner() {
     printf '%s' "$o" | tr -d ' \t\r\n'
 }
 
-# OpenSSH StrictModes 权限审计与自动修复:
-#   - 主目录: 禁止 group/other 写权限 ((mode & 022) == 0，如拒绝 0775/0777)，属主为对应用户或 root
-#   - ~/.ssh: 必须 0700 ((mode & 077) == 0)，属主为对应用户
-#   - ~/.ssh/authorized_keys: 必须 0600 ((mode & 077) == 0，拒绝 0644/0664)，属主为对应用户
+# OpenSSH StrictModes (auth.c:auth_secure_path) 权限审计与自动加固:
+#   - --check 模式: 严格对齐 OpenSSH auth_secure_path 真实判定逻辑，仅当存在 group/other 写权限 ((mode & 022) != 0)
+#     或属主异常时判定为违规（兼容 Ubuntu/Debian/AWS/Oracle cloud-init 默认 0755 ~/.ssh 与 0644 authorized_keys，零误报）
+#   - --fix 模式: 主目录剥离 go-w (0755/0700)，并将 ~/.ssh 收紧至 0700、~/.ssh/authorized_keys 收紧至 0600
 # 用法: ssh_validate_or_fix_strict_modes [--check|--fix] [--quiet] [路径或用户名...]
 ssh_validate_or_fix_strict_modes() {
     local do_fix=1 quiet=0 arg
@@ -668,34 +699,48 @@ ssh_validate_or_fix_strict_modes() {
             fi
         fi
 
-        # 2. ~/.ssh directory: 0700 ((mode & 077) == 0) + owner user
+        # 2. ~/.ssh directory: OpenSSH StrictModes rejects (mode & 022) != 0; --fix tightens to 0700
         if [ -d "$ssh_dir" ]; then
             mode=$(_ssh_stat_mode "$ssh_dir")
-            if [ -n "$mode" ] && [ $(( 8#${mode} & 8#077 )) -ne 0 ]; then
-                issues=$((issues + 1))
-                [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ [StrictModes] 目录 ${ssh_dir} 权限异常 (${mode}，期望 0700)！${PLAIN}"
-                if [ "$do_fix" -eq 1 ]; then
+            if [ -n "$mode" ]; then
+                if [ $(( 8#${mode} & 8#022 )) -ne 0 ]; then
+                    issues=$((issues + 1))
+                    [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ [StrictModes] 目录 ${ssh_dir} 含组/其他用户写权限 (${mode}，OpenSSH 将拒绝公钥登录)！${PLAIN}"
+                    if [ "$do_fix" -eq 1 ]; then
+                        chmod 700 "$ssh_dir" 2>/dev/null || true
+                        mode=$(_ssh_stat_mode "$ssh_dir")
+                        if [ -n "$mode" ] && [ $(( 8#${mode} & 8#022 )) -eq 0 ]; then
+                            fixed_cnt=$((fixed_cnt + 1))
+                            [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ [StrictModes] 已修复目录权限: ${ssh_dir} -> ${mode}${PLAIN}"
+                        else
+                            unfixed=$((unfixed + 1))
+                        fi
+                    else
+                        unfixed=$((unfixed + 1))
+                    fi
+                elif [ "$do_fix" -eq 1 ] && [ $(( 8#${mode} & 8#077 )) -ne 0 ]; then
+                    issues=$((issues + 1))
                     chmod 700 "$ssh_dir" 2>/dev/null || true
                     mode=$(_ssh_stat_mode "$ssh_dir")
                     if [ -n "$mode" ] && [ $(( 8#${mode} & 8#077 )) -eq 0 ]; then
                         fixed_cnt=$((fixed_cnt + 1))
-                        [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ [StrictModes] 已修复目录权限: ${ssh_dir} -> ${mode}${PLAIN}"
-                    else
-                        unfixed=$((unfixed + 1))
+                        [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ [StrictModes] 已收紧目录权限: ${ssh_dir} -> ${mode}${PLAIN}"
                     fi
-                else
-                    unfixed=$((unfixed + 1))
                 fi
             fi
             if [ "$check_owner" -eq 1 ] && [ "$user_exists" -eq 1 ]; then
                 owner=$(_ssh_stat_owner "$ssh_dir")
-                if [ -n "$owner" ] && [ "$owner" != "UNKNOWN" ] && [ "$owner" != "$user" ]; then
+                if [ -n "$owner" ] && [ "$owner" != "UNKNOWN" ] && [ "$owner" != "$user" ] && [ "$owner" != "root" ]; then
                     issues=$((issues + 1))
                     [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ [StrictModes] 目录 ${ssh_dir} 属主异常 (${owner}，期望 ${user})！${PLAIN}"
                     if [ "$do_fix" -eq 1 ]; then
                         chown "${user}:${grp}" "$ssh_dir" 2>/dev/null || true
                         owner=$(_ssh_stat_owner "$ssh_dir")
-                        [ "$owner" = "$user" ] && fixed_cnt=$((fixed_cnt + 1)) || unfixed=$((unfixed + 1))
+                        if [ "$owner" = "$user" ] || [ "$owner" = "root" ]; then
+                            fixed_cnt=$((fixed_cnt + 1))
+                        else
+                            unfixed=$((unfixed + 1))
+                        fi
                     else
                         unfixed=$((unfixed + 1))
                     fi
@@ -703,34 +748,48 @@ ssh_validate_or_fix_strict_modes() {
             fi
         fi
 
-        # 3. ~/.ssh/authorized_keys: 0600 ((mode & 077) == 0) + owner user
+        # 3. ~/.ssh/authorized_keys: OpenSSH StrictModes rejects (mode & 022) != 0; --fix tightens to 0600
         if [ -f "$ak_file" ]; then
             mode=$(_ssh_stat_mode "$ak_file")
-            if [ -n "$mode" ] && [ $(( 8#${mode} & 8#077 )) -ne 0 ]; then
-                issues=$((issues + 1))
-                [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ [StrictModes] 公钥文件 ${ak_file} 权限异常 (${mode}，期望 0600)！${PLAIN}"
-                if [ "$do_fix" -eq 1 ]; then
+            if [ -n "$mode" ]; then
+                if [ $(( 8#${mode} & 8#022 )) -ne 0 ]; then
+                    issues=$((issues + 1))
+                    [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ [StrictModes] 公钥文件 ${ak_file} 含组/其他用户写权限 (${mode}，OpenSSH 将拒绝公钥登录)！${PLAIN}"
+                    if [ "$do_fix" -eq 1 ]; then
+                        chmod 600 "$ak_file" 2>/dev/null || true
+                        mode=$(_ssh_stat_mode "$ak_file")
+                        if [ -n "$mode" ] && [ $(( 8#${mode} & 8#022 )) -eq 0 ]; then
+                            fixed_cnt=$((fixed_cnt + 1))
+                            [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ [StrictModes] 已修复公钥文件权限: ${ak_file} -> ${mode}${PLAIN}"
+                        else
+                            unfixed=$((unfixed + 1))
+                        fi
+                    else
+                        unfixed=$((unfixed + 1))
+                    fi
+                elif [ "$do_fix" -eq 1 ] && [ $(( 8#${mode} & 8#077 )) -ne 0 ]; then
+                    issues=$((issues + 1))
                     chmod 600 "$ak_file" 2>/dev/null || true
                     mode=$(_ssh_stat_mode "$ak_file")
                     if [ -n "$mode" ] && [ $(( 8#${mode} & 8#077 )) -eq 0 ]; then
                         fixed_cnt=$((fixed_cnt + 1))
-                        [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ [StrictModes] 已修复公钥文件权限: ${ak_file} -> ${mode}${PLAIN}"
-                    else
-                        unfixed=$((unfixed + 1))
+                        [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ [StrictModes] 已收紧公钥文件权限: ${ak_file} -> ${mode}${PLAIN}"
                     fi
-                else
-                    unfixed=$((unfixed + 1))
                 fi
             fi
             if [ "$check_owner" -eq 1 ] && [ "$user_exists" -eq 1 ]; then
                 owner=$(_ssh_stat_owner "$ak_file")
-                if [ -n "$owner" ] && [ "$owner" != "UNKNOWN" ] && [ "$owner" != "$user" ]; then
+                if [ -n "$owner" ] && [ "$owner" != "UNKNOWN" ] && [ "$owner" != "$user" ] && [ "$owner" != "root" ]; then
                     issues=$((issues + 1))
                     [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ [StrictModes] 公钥文件 ${ak_file} 属主异常 (${owner}，期望 ${user})！${PLAIN}"
                     if [ "$do_fix" -eq 1 ]; then
                         chown "${user}:${grp}" "$ak_file" 2>/dev/null || true
                         owner=$(_ssh_stat_owner "$ak_file")
-                        [ "$owner" = "$user" ] && fixed_cnt=$((fixed_cnt + 1)) || unfixed=$((unfixed + 1))
+                        if [ "$owner" = "$user" ] || [ "$owner" = "root" ]; then
+                            fixed_cnt=$((fixed_cnt + 1))
+                        else
+                            unfixed=$((unfixed + 1))
+                        fi
                     else
                         unfixed=$((unfixed + 1))
                     fi
@@ -938,9 +997,9 @@ ssh_show_status() {
             echo -e "    - ${GREEN}${u}${PLAIN} (${cnt} 把有效公钥: ${p})"
         done <<< "$key_rows"
         if ssh_validate_or_fix_strict_modes --check --quiet; then
-            echo -e "  目录权限审计 : ${GREEN}StrictModes 合规 (home go-w / .ssh 0700 / authorized_keys 0600)${PLAIN}"
+            echo -e "  目录权限审计 : ${GREEN}StrictModes 合规 (无 group/other 写权限隐患)${PLAIN}"
         else
-            echo -e "  目录权限审计 : ${RED}⚠️ 存在 StrictModes 权限隐患 (请运行 'xm ssh fix-perms' 自动修复)${PLAIN}"
+            echo -e "  目录权限审计 : ${RED}⚠️ 存在 StrictModes 写权限或属主隐患 (请运行 'xm ssh fix-perms' 自动修复)${PLAIN}"
         fi
         _ssh_warn_if_sudo_user_keyless "$key_rows" || true
     else
@@ -1518,8 +1577,10 @@ EOF
             service "$svc" restart 2>/dev/null || true
         elif [ -x "/etc/init.d/${svc}" ]; then
             "/etc/init.d/${svc}" restart 2>/dev/null || true
-        elif pidof sshd >/dev/null 2>&1; then
+        elif command -v pidof >/dev/null 2>&1 && pidof sshd >/dev/null 2>&1; then
             kill -HUP "$(pidof sshd | awk '{print $1}')" 2>/dev/null || true
+        elif [ -x /sbin/pidof ] && /sbin/pidof sshd >/dev/null 2>&1; then
+            kill -HUP "$(/sbin/pidof sshd | awk '{print $1}')" 2>/dev/null || true
         else
             echo -e "${YELLOW}⚠️ 非 Systemd/受限容器环境，已更新 SSH 配置，请确认容器管理面板的 SSH 守护方式。${PLAIN}"
         fi
