@@ -326,6 +326,21 @@ if [ "$WARP_READY" = "true" ]; then
     RESERVED_LINE=""
     [ -n "$WARP_RESERVED_JSON" ] && RESERVED_LINE="\"reserved\": ${WARP_RESERVED_JSON},"
 
+    _WG_STACK_HINT="${XM_FORCE_HOST_STACK:-${XM_TEST_HOST_STACK:-auto}}"
+    case "$_WG_STACK_HINT" in
+        "1 0"|v4|ipv4|4) _WG_HV4=1; _WG_HV6=0 ;;
+        "0 1"|v6|ipv6|6) _WG_HV4=0; _WG_HV6=1 ;;
+        "1 1"|dual|v4v6|both) _WG_HV4=1; _WG_HV6=1 ;;
+        *) read -r _WG_HV4 _WG_HV6 <<< "$(detect_host_ip_stack)" ;;
+    esac
+    if [ "${_WG_HV4:-1}" -eq 0 ] && [ "${_WG_HV6:-0}" -eq 1 ]; then
+        _WG_DOMAIN_STRATEGY="ForceIPv6"
+    elif [ "${_WG_HV4:-1}" -eq 1 ] && [ "${_WG_HV6:-0}" -eq 1 ]; then
+        _WG_DOMAIN_STRATEGY="ForceIPv4v6"
+    else
+        _WG_DOMAIN_STRATEGY="ForceIPv4"
+    fi
+
     WARP_OUTBOUND_JSON="{
       \"tag\": \"warp-ipv6-out\",
       \"protocol\": \"freedom\",
@@ -361,6 +376,7 @@ if [ "$WARP_READY" = "true" ]; then
       \"protocol\": \"wireguard\",
       \"settings\": {
         \"noKernelTun\": true,
+        \"domainStrategy\": \"${_WG_DOMAIN_STRATEGY}\",
         \"secretKey\": \"${WARP_SECRET_KEY}\",
         \"address\": [
           \"${WARP_IPV4}/32\",

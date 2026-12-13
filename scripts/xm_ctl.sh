@@ -80,14 +80,14 @@ _xm_args_want_help() {
     for _a in "$@"; do
         _idx=$((_idx + 1))
         case "$_prev" in
-            --auth|-a|--obfs|--token|--license|--key|--ech-keys)
+            --auth|-a|--obfs|--token|--license|--key|--ech-keys|--interval|--sni|-s|--user|-u|--build-only|--wrong-ech)
                 _prev=""
                 continue
                 ;;
         esac
         case "$_a" in
             -h|--help) return 0 ;;
-            help) [ "$_idx" -le 2 ] && return 0 ;;
+            help) [ "$_idx" -le 4 ] && return 0 ;;
         esac
         _prev="$_a"
     done
@@ -109,11 +109,31 @@ if _xm_all_modules_present || [ -w "$_XM_MOD_DIR" ] || [ -w "$(dirname "$_XM_MOD
         case "${1:-}" in
             ""|help|-h|--help) _NEEDS_ROOT=0 ;;
             status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
+            *)
+                case "${2:-}" in
+                    help|-h|--help) _NEEDS_ROOT=0 ;;
+                    *)
+                        case "${3:-}" in
+                            help|-h|--help) _NEEDS_ROOT=0 ;;
+                        esac
+                        ;;
+                esac
+                ;;
         esac
     elif [ "${1:-}" = "warp" ] || [ "${1:-}" = "15" ]; then
         case "${2:-}" in
             help|-h|--help) _NEEDS_ROOT=0 ;;
             status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
+            *)
+                case "${3:-}" in
+                    help|-h|--help) _NEEDS_ROOT=0 ;;
+                    *)
+                        case "${4:-}" in
+                            help|-h|--help) _NEEDS_ROOT=0 ;;
+                        esac
+                        ;;
+                esac
+                ;;
         esac
     elif [ "${1:-}" = "ssh" ] || [ "${1:-}" = "ssh-port" ] || [ "${1:-}" = "18" ]; then
         case "${2:-}" in
@@ -230,18 +250,19 @@ xm_print_help() {
   test (11)                     校验 Xray 配置文件语法
   bbr (12)                      开启 TCP BBR + fq 与 UDP/TCP 缓冲区调优
   loglevel [级别] (13)          切换 Xray 日志级别 (error|warning|info|debug)
-  cert [status|issue|renew](14) 管理 SSL 证书 (acme.sh)
-  warp [子命令] (15)            管理双引擎 WARP (mode [wg|client]|test [--ai]|endpoint [auto]|license|register|--help)
+  cert [status|issue|renew](14) 管理 SSL 与短期 IP 证书 (acme.sh + 6h 自动续期)
+  warp [子命令] (15)            管理双引擎 WARP 分流与自愈 (mode [wg|client]|heal [--ai]|watchdog [on|off|status])
+                                (支持: test [--ai]|endpoint [auto]|license|register|status|--help)
   update-script (16)            在线热更新 xm 管理脚本与子模块
   reinstall [--yes] (17)        保持当前参数一键重装并同步最新配置结构
   ssh [子命令|端口] (18)        SSH 安全加固与密钥管理中心 (status|port|key|password|fix-perms|--help)
   route [test|preset|...] (19)  分流路由管理、规则命中模拟器与场景预设 (xm route --help)
   hy2 [子命令] (20)             管理 Hysteria2 节点、端口跳跃自愈与真机自检 (status|test|enable|cc|hop|disable|--help)
-  ech [子命令] (21)             管理 TLS ECH 加密 SNI 三开关与自检 (xm ech --help)
+  ech [子命令] (21)             管理 TLS ECH 加密 SNI 三开关与 HPKE 密码学自检 (xm ech --help)
   sub [base64|raw|--no-ech](22) 导出全节点聚合订阅串或原始链接列表
   migrate [--help] (23)         导出跨机迁移 / 明文带参重装一键命令
   uninstall [--yes] (24)        彻底卸载清理 Xray、隧道服务与相关组件
-  doctor [--fix] [--json] (25)  全栈健康体检与一键自愈修复 (快捷键: d，别名: xm check)
+  doctor [--fix] [--deep] [--json] (25) 全栈健康体检、深度出口探测与一键自愈 (快捷键: d，别名: xm check)
   help / -h / --help            显示本帮助信息
 ====================================================================
 EOF
@@ -714,6 +735,10 @@ if _xm_args_want_help "$@"; then
             ;;
         21|ech|tls-ech)
             ech_print_help
+            exit 0
+            ;;
+        25|doctor|check|d)
+            doctor_print_help
             exit 0
             ;;
     esac

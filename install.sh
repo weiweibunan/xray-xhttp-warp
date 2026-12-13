@@ -293,8 +293,12 @@ uninstall_all() {
         warp-cli --accept-tos registration delete 2>/dev/null || true
     fi
     if is_systemd; then
-        systemctl stop warp-proxy-autoconnect.service warp-svc.service xray-nft-ports.service 2>/dev/null || true
-        systemctl disable warp-proxy-autoconnect.service warp-svc.service xray-nft-ports.service 2>/dev/null || true
+        systemctl stop warp-proxy-autoconnect.service warp-svc.service xray-nft-ports.service \
+            xray-warp-watchdog.timer xray-warp-watchdog.service \
+            xray-cert-renew.timer xray-cert-renew.service 2>/dev/null || true
+        systemctl disable warp-proxy-autoconnect.service warp-svc.service xray-nft-ports.service \
+            xray-warp-watchdog.timer xray-warp-watchdog.service \
+            xray-cert-renew.timer xray-cert-renew.service 2>/dev/null || true
         if [ "$_cf_unit_managed" -eq 1 ] || grep -qF '/etc/xray/tunnel.env' /etc/systemd/system/cloudflared.service 2>/dev/null; then
             systemctl stop cloudflared.service 2>/dev/null || true
             systemctl disable cloudflared.service 2>/dev/null || true
@@ -327,8 +331,8 @@ uninstall_all() {
     cleanup_autostart_hooks
     if command -v crontab >/dev/null 2>&1; then
         _EXIST_GEO_CRON=$(crontab -l 2>/dev/null || true)
-        if echo "$_EXIST_GEO_CRON" | grep -qF "# xray-xhttp-warp-geo-update"; then
-            _FILTERED_GEO_CRON=$(echo "$_EXIST_GEO_CRON" | grep -vF "# xray-xhttp-warp-geo-update" || true)
+        if printf '%s\n' "$_EXIST_GEO_CRON" | grep -qE '(# xray-xhttp-warp-geo-update|# xray-xhttp-warp-watchdog|# xray-cert-renew)'; then
+            _FILTERED_GEO_CRON=$(printf '%s\n' "$_EXIST_GEO_CRON" | grep -vE '(# xray-xhttp-warp-geo-update|# xray-xhttp-warp-watchdog|# xray-cert-renew)' || true)
             if [ -n "$_FILTERED_GEO_CRON" ]; then
                 printf '%s\n' "$_FILTERED_GEO_CRON" | crontab - 2>/dev/null || true
             else
@@ -348,14 +352,18 @@ uninstall_all() {
           /etc/systemd/system/xray.service \
           /etc/systemd/system/xray-geo-update.service \
           /etc/systemd/system/xray-geo-update.timer \
+          /etc/systemd/system/xray-warp-watchdog.service \
+          /etc/systemd/system/xray-warp-watchdog.timer \
+          /etc/systemd/system/xray-cert-renew.service \
+          /etc/systemd/system/xray-cert-renew.timer \
           /etc/systemd/system/xray-nft-ports.service \
           /etc/apt/sources.list.d/cloudflare-client.list \
           /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \
           /usr/local/bin/warp /usr/bin/warp \
           /usr/local/bin/xm /usr/bin/xm /usr/local/bin/xinfo \
           /usr/local/bin/xray \
-          /var/log/xray.log /var/log/xray-geo-update.log \
-          /etc/xray/.cf_maint.lock /etc/xray/nft_ports*
+          /var/log/xray.log /var/log/xray-geo-update.log /var/log/xray-warp-watchdog.log \
+          /etc/xray/.cf_maint.lock /etc/xray/.warp_heal* /etc/xray/nft_ports*
     if [ "$_cf_has_external" -eq 0 ]; then
         rm -f /usr/local/bin/cloudflared /var/log/cloudflared.log
     else

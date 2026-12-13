@@ -1,6 +1,40 @@
 #!/bin/bash
 # xm 模块: 配置校验、BBR 网络调优、卸载、热更新、无损重装、跨机迁移导出与 SSL 证书
 
+: "${RED:=\033[31m}"
+: "${GREEN:=\033[32m}"
+: "${YELLOW:=\033[33m}"
+: "${BLUE:=\033[34m}"
+: "${CYAN:=\033[36m}"
+: "${PLAIN:=\033[0m}"
+: "${XRAY_BIN:=/usr/local/bin/xray}"
+: "${XRAY_ASSET_DIR:=/usr/local/share/xray}"
+: "${CONFIG:=/etc/xray/config.json}"
+: "${TUNNEL_CONF:=/etc/xray/tunnel.conf}"
+: "${TUNNEL_ENV:=/etc/xray/tunnel.env}"
+: "${ECH_CONF:=/etc/xray/ech.conf}"
+: "${GEO_LOG:=/var/log/xray-geo-update.log}"
+: "${TUNNEL_MODE:=0}"
+: "${ECH_DEFAULT_OUTER_SNI:=cloudflare-ech.com}"
+
+if ! declare -F is_systemd >/dev/null 2>&1; then
+    is_systemd() {
+        [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
+    }
+fi
+
+if ! declare -F is_proc_alive >/dev/null 2>&1; then
+    is_proc_alive() {
+        pgrep -x "$1" >/dev/null 2>&1
+    }
+fi
+
+if ! declare -F is_tunnel_active >/dev/null 2>&1; then
+    is_tunnel_active() {
+        [ "${TUNNEL_MODE:-0}" = "1" ] || [ "${CF_TUNNEL_ENABLED:-0}" = "1" ]
+    }
+fi
+
 _xm_etc_dir() {
     if [ -n "${XM_ETC_DIR:-}" ]; then
         printf '%s' "${XM_ETC_DIR%/}"
@@ -489,6 +523,9 @@ uninstall_xray() {
         systemctl stop xray-cert-renew.timer xray-cert-renew.service 2>/dev/null || true
         systemctl disable xray-cert-renew.timer xray-cert-renew.service 2>/dev/null || true
         rm -f /etc/systemd/system/xray-cert-renew.timer /etc/systemd/system/xray-cert-renew.service
+        systemctl stop xray-warp-watchdog.timer xray-warp-watchdog.service 2>/dev/null || true
+        systemctl disable xray-warp-watchdog.timer xray-warp-watchdog.service 2>/dev/null || true
+        rm -f /etc/systemd/system/xray-warp-watchdog.timer /etc/systemd/system/xray-warp-watchdog.service
         if [ "$_cf_unit_managed" -eq 1 ]; then
             systemctl stop cloudflared 2>/dev/null || true
             systemctl disable cloudflared 2>/dev/null || true
@@ -505,8 +542,25 @@ uninstall_xray() {
             rm -f /etc/init.d/cloudflared
         fi
     fi
+    local _u_dir_clean="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+    rm -f "${_u_dir_clean%/}/xray-warp-watchdog.timer" "${_u_dir_clean%/}/xray-warp-watchdog.service" \
+          /etc/systemd/system/xray-warp-watchdog.timer /etc/systemd/system/xray-warp-watchdog.service 2>/dev/null || true
+    if command -v crontab >/dev/null 2>&1; then
+        local _wd_ex _wd_fl
+        _wd_ex=$(crontab -l 2>/dev/null || true)
+        if printf '%s\n' "$_wd_ex" | grep -qF "# xray-xhttp-warp-watchdog"; then
+            _wd_fl=$(printf '%s\n' "$_wd_ex" | grep -vF "# xray-xhttp-warp-watchdog" || true)
+            if [ -n "$_wd_fl" ]; then
+                printf '%s\n' "$_wd_fl" | crontab - 2>/dev/null || true
+            else
+                crontab -r 2>/dev/null || true
+            fi
+        fi
+    fi
     cleanup_autostart_hooks
-    rm -f /etc/xray/.cf_maint.lock /etc/xray/nft_ports* 2>/dev/null || true
+    local _etc_u
+    _etc_u=$(_xm_etc_dir)
+    rm -f /etc/xray/.cf_maint.lock /etc/xray/.warp_heal* "${_etc_u}/.warp_heal"* /etc/xray/nft_ports* 2>/dev/null || true
     if [ -d /etc/xray ]; then
         find /etc/xray -mindepth 1 -maxdepth 1 ! -name cert -exec rm -rf {} + 2>/dev/null || true
         rmdir /etc/xray 2>/dev/null || true
@@ -514,7 +568,7 @@ uninstall_xray() {
     rm -rf /usr/local/share/xray /usr/local/lib/xm
     rm -f /usr/local/bin/xray \
           /usr/local/bin/xm /usr/bin/xm /usr/local/bin/xinfo \
-          /var/log/xray.log "$GEO_LOG"
+          /var/log/xray.log /var/log/xray-warp-watchdog.log "$GEO_LOG"
     if [ "$_cf_has_external" -eq 0 ]; then
         rm -f /usr/local/bin/cloudflared /var/log/cloudflared.log
     else
@@ -1274,8 +1328,8 @@ _system_is_cert_key_usable() {
 
 _system_ensure_cert_renew_timer() {
     local unit_dir="${1:-${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}}"
-    local acme_home="${ACME_HOME:-/root/.acme.sh}"
-    local acme_bin="${ACME_BIN:-${acme_home}/acme.sh}"
+    local acme_bin="${ACME_BIN:-${ACME_HOME:-/root/.acme.sh}/acme.sh}"
+    local acme_home="${ACME_HOME:-$(dirname "$acme_bin")}"
     if is_systemd || [ -n "${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ] || [ "$#" -ge 1 ]; then
         mkdir -p "$unit_dir" 2>/dev/null || return 1
         local svc_p="${unit_dir%/}/xray-cert-renew.service"
@@ -1573,22 +1627,23 @@ manage_cert() {
 doctor_print_help() {
     cat << 'EOF'
 用法:
-  xm doctor [--fix] [--json]
-  xm check  [--fix] [--json]
+  xm doctor [--fix] [--deep] [--json]
+  xm check  [--fix] [--deep] [--json]
 
 功能:
   一键穿透体检全栈 8 大核心模块，并支持自动自愈修复：
     1. 内核 TCP BBR、内存分级 UDP/TCP 缓冲、低延迟参数 (slow_start_after_idle/notsent_lowat) 与 nf_conntrack 饱和度
     2. Xray 内核可执行性、config.json 语法校验、服务存活与监听端口
     3. GeoSite / GeoIP 分流规则库完整性
-    4. SSL / 短期 IP 证书公私钥匹配、剩余有效期预警与自动续期
+    4. SSL / 短期 IP 证书公私钥匹配、剩余有效期、rejectUnknownSni 防探测一致性、ECH 密钥同步与 6 小时续期定时器
     5. 持久化 nftables 防火墙放行与 Hysteria2 端口跳跃内核 NAT 转发状态
     6. Cloudflare Tunnel 边缘连接 (/ready & HA 连接数) 与残留维护锁
-    7. WARP 双引擎凭据文件 0600 权限、进程与代理端口就绪度
+    7. WARP 双引擎凭据文件 0600 权限、进程就绪度，以及 --deep 真实出口连通性探针与自动自愈
     8. OpenSSH StrictModes 目录与公钥权限安全审计
 
 选项:
-  --fix       自动修复可自愈的异常项（拉起服务、补刷 NAT/缓冲区、修正 0600 权限、清理死锁等）并二次复检
+  --fix       自动修复可自愈的异常项（拉起服务、同步 rejectUnknownSni/ECH/续期定时器、补刷 NAT/缓冲、修正 0600 权限等）并复检
+  --deep      执行端到端深度网络探针（实测 WARP 真实出口连通性，配合 --fix 自动调用 xm warp heal 切换优选 Endpoint / 自愈恢复）
   --json      输出标准 JSON 结构报告（含 status、summary 与 checks 数组，便于自动化监控采集）
   -h, --help  显示本帮助信息
 EOF
@@ -1624,11 +1679,42 @@ _doctor_validate_json_file() {
     grep -q '{' "$f" 2>/dev/null && grep -q '}' "$f" 2>/dev/null
 }
 
+_doctor_resolve_cert_file() {
+    local cert_f="" etc_dir
+    etc_dir=$(_xm_etc_dir)
+    if [ -f "$CONFIG" ]; then
+        if declare -F get_inbound_field >/dev/null 2>&1; then
+            cert_f=$(get_inbound_field "xhttp-cdn-443-in" "cert" 2>/dev/null | tr -d '\r' || true)
+        fi
+        if [ -z "$cert_f" ] && command -v jq >/dev/null 2>&1; then
+            cert_f=$(jq -r '([(.inbounds // [])[] | select(((.streamSettings.security // "") == "tls") or ((.streamSettings.tlsSettings.certificates? | length) > 0)) | .streamSettings.tlsSettings.certificates[0].certificateFile // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+        fi
+        if [ -z "$cert_f" ]; then
+            cert_f=$(grep -oE '"certificateFile"[[:space:]]*:[[:space:]]*"[^"]+"' "$CONFIG" 2>/dev/null | head -n1 | cut -d'"' -f4 | tr -d '\r' || true)
+        fi
+    fi
+    if [ -z "$cert_f" ] && [ -f "${etc_dir}/cert/cert.crt" ]; then
+        cert_f="${etc_dir}/cert/cert.crt"
+    fi
+    if [ -z "$cert_f" ] && [ -f "/etc/xray/cert/cert.crt" ]; then
+        cert_f="/etc/xray/cert/cert.crt"
+    fi
+    printf '%s' "$cert_f"
+}
+
 _doctor_resolve_key_file() {
     local cert_f="${1:-}" key_f="" etc_dir
     etc_dir=$(_xm_etc_dir)
     if [ -f "$CONFIG" ]; then
-        key_f=$(get_inbound_field "xhttp-cdn-443-in" "key" 2>/dev/null || true)
+        if declare -F get_inbound_field >/dev/null 2>&1; then
+            key_f=$(get_inbound_field "xhttp-cdn-443-in" "key" 2>/dev/null | tr -d '\r' || true)
+        fi
+        if [ -z "$key_f" ] && command -v jq >/dev/null 2>&1; then
+            key_f=$(jq -r '([(.inbounds // [])[] | select(((.streamSettings.security // "") == "tls") or ((.streamSettings.tlsSettings.certificates? | length) > 0)) | .streamSettings.tlsSettings.certificates[0].keyFile // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+        fi
+        if [ -z "$key_f" ]; then
+            key_f=$(grep -oE '"keyFile"[[:space:]]*:[[:space:]]*"[^"]+"' "$CONFIG" 2>/dev/null | head -n1 | cut -d'"' -f4 | tr -d '\r' || true)
+        fi
     fi
     if [ -z "$key_f" ] && [ -n "$cert_f" ] && [ -f "$(dirname "$cert_f")/private.key" ]; then
         key_f="$(dirname "$cert_f")/private.key"
@@ -1640,6 +1726,371 @@ _doctor_resolve_key_file() {
         key_f="/etc/xray/cert/private.key"
     fi
     printf '%s' "$key_f"
+}
+
+_doctor_resolve_acme_bin() {
+    if [ -n "${ACME_BIN+x}" ]; then
+        if [ -n "$ACME_BIN" ] && [ -x "$ACME_BIN" ]; then
+            printf '%s' "$ACME_BIN"
+            return 0
+        fi
+        return 1
+    fi
+    if [ -n "${ACME_HOME+x}" ]; then
+        if [ -n "$ACME_HOME" ] && [ -x "${ACME_HOME%/}/acme.sh" ]; then
+            printf '%s' "${ACME_HOME%/}/acme.sh"
+            return 0
+        fi
+        return 1
+    fi
+    if [ -x "/root/.acme.sh/acme.sh" ]; then
+        printf '/root/.acme.sh/acme.sh'
+        return 0
+    fi
+    if [ -n "${HOME:-}" ] && [ -x "${HOME%/}/.acme.sh/acme.sh" ]; then
+        printf '%s' "${HOME%/}/.acme.sh/acme.sh"
+        return 0
+    fi
+    return 1
+}
+
+_doctor_check_sni_sync() {
+    local cert_f="$1" exp_bool="false" bad_tags=""
+    [ -f "$CONFIG" ] && [ -f "$cert_f" ] && command -v jq >/dev/null 2>&1 || return 0
+    if _system_cert_has_dns_san "$cert_f"; then
+        exp_bool="true"
+    fi
+    bad_tags=$(jq -r --argjson exp "$exp_bool" '
+        [(.inbounds // [])[]
+         | select(((.streamSettings.security // "") == "tls") or ((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in" or .tag == "hysteria2-in") and (.streamSettings.tlsSettings != null)))
+         | select((.streamSettings.tlsSettings.rejectUnknownSni // false) != $exp)
+         | (.tag // "tls-in")] | join(",")
+    ' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+    if [ -n "$bad_tags" ]; then
+        printf '期望 rejectUnknownSni=%s，失步入站: %s' "$exp_bool" "$bad_tags"
+        return 1
+    fi
+    return 0
+}
+
+_doctor_check_ech_parity() {
+    [ "${TUNNEL_MODE:-0}" = "1" ] && return 0
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 0
+
+    local d_flag="" h_flag=""
+    if [ -n "${ECH_CONF:-}" ] && [ -f "$ECH_CONF" ]; then
+        d_flag=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        h_flag=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+
+    local has_tcp=0 has_h3=0 has_hy2=0 tcp_ek="" h3_ek="" hy2_ek="" distinct_dir_cnt=0 _ech_meta=""
+    _ech_meta=$(jq -r '
+        [
+            ([(.inbounds // [])[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") and ((.streamSettings.security // "") == "tls"))] | length),
+            ([(.inbounds // [])[] | select(.tag == "xhttp-h3-in" and ((.streamSettings.security // "") == "tls"))] | length),
+            ([(.inbounds // [])[] | select(.tag == "hysteria2-in" and ((.streamSettings.security // "") == "tls"))] | length),
+            ([(.inbounds // [])[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in") and ((.streamSettings.security // "") == "tls")) | (.streamSettings.tlsSettings.echServerKeys // "")] | unique | length),
+            (([(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
+            (([(.inbounds // [])[] | select(.tag == "xhttp-h3-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
+            (([(.inbounds // [])[] | select(.tag == "hysteria2-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-")
+        ] | @tsv
+    ' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+    if [ -n "$_ech_meta" ]; then
+        IFS=$'\t' read -r has_tcp has_h3 has_hy2 distinct_dir_cnt tcp_ek h3_ek hy2_ek <<< "$_ech_meta" || true
+        [ "$tcp_ek" = "-" ] && tcp_ek=""
+        [ "$h3_ek" = "-" ] && h3_ek=""
+        [ "$hy2_ek" = "-" ] && hy2_ek=""
+    fi
+
+    local -a probs=()
+    if [ "$d_flag" = "1" ]; then
+        if [ -n "$tcp_ek" ] || [ -n "$h3_ek" ]; then
+            probs+=("直连 ECH 已关闭但入站残留 echServerKeys")
+        fi
+    else
+        if [ "$distinct_dir_cnt" -gt 1 ]; then
+            if [ -z "$tcp_ek" ] || [ -z "$h3_ek" ]; then
+                probs+=("直连 TCP 与 xhttp-h3-in 入站 echServerKeys 缺失失步")
+            else
+                probs+=("直连 TCP 与 xhttp-h3-in 入站 echServerKeys 密钥不一致")
+            fi
+        elif [ "$((has_tcp + has_h3))" -gt 0 ] && [ -z "$tcp_ek" ] && [ -z "$h3_ek" ] && [ "$d_flag" = "0" ]; then
+            probs+=("ech.conf 已启用直连 ECH 但直连入站缺失 echServerKeys")
+        fi
+    fi
+
+    if [ "$has_hy2" -gt 0 ]; then
+        if [ "$h_flag" = "1" ] && [ -n "$hy2_ek" ]; then
+            probs+=("Hy2 ECH 已关闭但 hysteria2-in 残留 echServerKeys")
+        elif [ "$h_flag" = "0" ] && [ -z "$hy2_ek" ]; then
+            probs+=("ech.conf 已启用 Hy2 ECH 但 hysteria2-in 缺失 echServerKeys")
+        fi
+    fi
+
+    if [ "${#probs[@]}" -gt 0 ]; then
+        local joined="" p
+        for p in "${probs[@]}"; do
+            joined+="${joined:+; }${p}"
+        done
+        printf '%s' "$joined"
+        return 1
+    fi
+    return 0
+}
+
+_doctor_fix_ech_parity() {
+    [ "${TUNNEL_MODE:-0}" = "1" ] && return 0
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 1
+
+    local d_flag="" h_flag=""
+    if [ -n "${ECH_CONF:-}" ] && [ -f "$ECH_CONF" ]; then
+        d_flag=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+        h_flag=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+    fi
+
+    local tcp_ek="" h3_ek="" hy2_ek="" seed_ek="" dir_target="" hy2_target="__KEEP__" _ech_fmeta=""
+    _ech_fmeta=$(jq -r '
+        [
+            (([(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
+            (([(.inbounds // [])[] | select(.tag == "xhttp-h3-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
+            (([(.inbounds // [])[] | select(.tag == "hysteria2-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-")
+        ] | @tsv
+    ' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+    if [ -n "$_ech_fmeta" ]; then
+        IFS=$'\t' read -r tcp_ek h3_ek hy2_ek <<< "$_ech_fmeta" || true
+        [ "$tcp_ek" = "-" ] && tcp_ek=""
+        [ "$h3_ek" = "-" ] && h3_ek=""
+        [ "$hy2_ek" = "-" ] && hy2_ek=""
+    fi
+    seed_ek="${tcp_ek:-${h3_ek:-$hy2_ek}}"
+
+    if [ -z "$seed_ek" ] && { [ "$d_flag" = "0" ] || [ "$h_flag" = "0" ]; }; then
+        if declare -F ech_generate_pair >/dev/null 2>&1 && ech_generate_pair "${ECH_DEFAULT_OUTER_SNI:-cloudflare-ech.com}" >/dev/null 2>&1; then
+            seed_ek="${_ECH_GEN_KEYS:-}"
+        elif [ -x "$XRAY_BIN" ]; then
+            local raw_gen=""
+            raw_gen=$("$XRAY_BIN" tls ech --serverName "${ECH_DEFAULT_OUTER_SNI:-cloudflare-ech.com}" 2>/dev/null || true)
+            seed_ek=$(printf '%s\n' "$raw_gen" | awk -F': *' 'tolower($1) ~ /server key/ {print $2; exit}' | tr -d ' \t\r\n')
+        fi
+    fi
+
+    if [ "$d_flag" = "1" ]; then
+        dir_target="__DEL__"
+    elif [ -n "${tcp_ek:-$h3_ek}" ] || [ "$d_flag" = "0" ]; then
+        dir_target="${tcp_ek:-${h3_ek:-$seed_ek}}"
+        [ -n "$dir_target" ] || dir_target="__KEEP__"
+    else
+        dir_target="__KEEP__"
+    fi
+
+    if [ "$h_flag" = "1" ]; then
+        hy2_target="__DEL__"
+    elif [ "$h_flag" = "0" ] && [ -z "$hy2_ek" ]; then
+        hy2_target="${seed_ek:-__KEEP__}"
+    fi
+
+    local tmp_dir tmp_cfg
+    tmp_dir=$(mktemp -d)
+    tmp_cfg="${tmp_dir}/config.json"
+    if jq --arg dt "$dir_target" --arg ht "$hy2_target" '
+        .inbounds |= map(
+            if (.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in") and ((.streamSettings.security // "") == "tls") then
+                if $dt == "__DEL__" then
+                    .streamSettings.tlsSettings |= del(.echServerKeys)
+                elif $dt != "__KEEP__" then
+                    .streamSettings.tlsSettings.echServerKeys = $dt
+                else . end
+            elif .tag == "hysteria2-in" and ((.streamSettings.security // "") == "tls") then
+                if $ht == "__DEL__" then
+                    .streamSettings.tlsSettings |= del(.echServerKeys)
+                elif $ht != "__KEEP__" then
+                    .streamSettings.tlsSettings.echServerKeys = $ht
+                else . end
+            else . end
+        )
+    ' "$CONFIG" > "$tmp_cfg" 2>/dev/null && \
+       { [ ! -x "${XRAY_BIN:-}" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; }; then
+        chmod 600 "$tmp_cfg" 2>/dev/null || true
+        mv -f "$tmp_cfg" "$CONFIG"
+        rm -rf "$tmp_dir"
+        return 0
+    fi
+    rm -rf "$tmp_dir"
+    return 1
+}
+
+_doctor_snapshot_tcp_listeners() {
+    if [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
+        LC_ALL=C awk '
+            function hex2dec(h,   i, v, c) {
+                h = toupper(h); v = 0
+                for (i = 1; i <= length(h); i++) {
+                    c = index("0123456789ABCDEF", substr(h, i, 1))
+                    if (c == 0) return -1
+                    v = v * 16 + (c - 1)
+                }
+                return v
+            }
+            FNR > 1 && toupper($4) == "0A" {
+                n = split($2, a, ":")
+                p = hex2dec(a[n])
+                if (p > 0) printf ":%d\n", p
+            }
+        ' /proc/net/tcp /proc/net/tcp6 2>/dev/null || true
+    elif command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | awk '{print $4}'
+    elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; then
+        netstat -tln 2>/dev/null | awk '{print $4}'
+    fi
+}
+
+_doctor_is_local_tcp_listening() {
+    local port="$1"
+    local snap
+    snap=$(_doctor_snapshot_tcp_listeners)
+    [ -n "$snap" ] && printf '%s\n' "$snap" | grep -qE "[:.]${port}$"
+}
+
+_doctor_pick_free_local_port() {
+    if declare -F _warp_pick_free_local_ports >/dev/null 2>&1; then
+        local wp
+        wp=$(_warp_pick_free_local_ports 1 2>/dev/null || true)
+        if [[ "$wp" =~ ^[0-9]+$ ]]; then
+            printf '%s' "$wp"
+            return 0
+        fi
+    fi
+    local snap p
+    snap=$(_doctor_snapshot_tcp_listeners)
+    for p in $(seq 43510 43590); do
+        if [ -z "$snap" ] || ! printf '%s\n' "$snap" | grep -qE "[:.]${p}$"; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    printf '43589'
+}
+
+_doctor_probe_trace_via_socks() {
+    local sp="$1" ch_label="$2"
+    local v4_url="${WARP_TEST_V4_URL:-${WARP_SCAN_TRACE_URL:-https://1.1.1.1/cdn-cgi/trace}}"
+    local v6_url="${WARP_TEST_V6_URL:-https://[2606:4700:4700::1111]/cdn-cgi/trace}"
+    local u out w_st="" colo="" ip_v=""
+    for u in "$v4_url" "$v6_url"; do
+        [ -n "$u" ] || continue
+        out=$(XM_WARP_PROBE_ENDPOINT="$ch_label" curl -fsS --connect-timeout 4 --max-time 6 -x "socks5h://127.0.0.1:${sp}" "$u" 2>/dev/null || true)
+        if printf '%s\n' "$out" | grep -qE '^warp=(on|plus)$'; then
+            w_st=$(printf '%s\n' "$out" | sed -n 's/^warp=//p' | head -n1 | tr -d '\r\n')
+            colo=$(printf '%s\n' "$out" | sed -n 's/^colo=//p' | head -n1 | tr -d '\r\n')
+            ip_v=$(printf '%s\n' "$out" | sed -n 's/^ip=//p' | head -n1 | tr -d '\r\n')
+            printf '%s|%s|%s|%s' "$w_st" "$colo" "$ip_v" "$ch_label"
+            return 0
+        fi
+    done
+    return 1
+}
+
+_doctor_probe_live_warp_egress() {
+    local uses_wg="$1" uses_socks="$2" wcache="${3:-}"
+    if [ "$uses_wg" -eq 1 ]; then
+        [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 1
+        [ -x "$XRAY_BIN" ] || return 1
+        local p_probe
+        p_probe=$(_doctor_pick_free_local_port)
+        (
+            set +e
+            local tmp_dir="" tmp_cfg="" tmp_log="" tmp_pid="" ep_cur="" _cleaned=0
+            _doc_wg_cleanup() {
+                [ "$_cleaned" -eq 1 ] && return 0
+                _cleaned=1
+                if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
+                    kill "$tmp_pid" 2>/dev/null || true
+                    wait "$tmp_pid" 2>/dev/null || true
+                fi
+                [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+            }
+            trap '_doc_wg_cleanup; exit 130' INT TERM
+            trap '_doc_wg_cleanup' EXIT
+
+            tmp_dir=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/xm-doc-wg.XXXXXX" 2>/dev/null || mktemp -d)
+            tmp_cfg="${tmp_dir}/probe.json"
+            tmp_log="${tmp_dir}/probe.log"
+
+            ep_cur=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+            if ! jq --argjson sp "$p_probe" '
+                ([.outbounds[]? | select(.protocol=="wireguard")][0]) as $w
+                | if ($w == null) or (($w.settings.secretKey // "") == "") or (($w.settings.peers[0].publicKey // "") == "") or (($w.settings.peers[0].endpoint // "") == "") then
+                    error("missing_wg")
+                  else
+                    {
+                        log: {loglevel: "error"},
+                        inbounds: [{tag: "doc-socks-in", listen: "127.0.0.1", port: $sp, protocol: "socks", settings: {udp: true}}],
+                        outbounds: [($w | .tag = "doc-wg-out")],
+                        routing: {domainStrategy: "AsIs", rules: [{type: "field", inboundTag: ["doc-socks-in"], outboundTag: "doc-wg-out"}]}
+                    }
+                  end
+            ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
+                if [ -n "$wcache" ] && [ -f "$wcache" ]; then
+                    ep_cur=$(jq -r '.endpoint // empty' "$wcache" 2>/dev/null | tr -d '\r' || true)
+                    jq --argjson sp "$p_probe" '
+                        if ((.private_key // "") == "") or ((.peer_public_key // "") == "") or ((.endpoint // "") == "") then
+                            error("missing_cache_wg")
+                        else
+                            {
+                                log: {loglevel: "error"},
+                                inbounds: [{tag: "doc-socks-in", listen: "127.0.0.1", port: $sp, protocol: "socks", settings: {udp: true}}],
+                                outbounds: [{
+                                    tag: "doc-wg-out",
+                                    protocol: "wireguard",
+                                    settings: (
+                                        {
+                                            noKernelTun: true,
+                                            secretKey: .private_key,
+                                            address: [((.ipv4 // "172.16.0.2") + "/32"), ((.ipv6 // "2606:4700:110::2") + "/128")],
+                                            peers: [{publicKey: .peer_public_key, endpoint: .endpoint, keepAlive: 25}],
+                                            mtu: 1280
+                                        } + (if (.reserved | type) == "array" and (.reserved | length) == 3 then {reserved: .reserved} else {} end)
+                                    )
+                                }],
+                                routing: {domainStrategy: "AsIs", rules: [{type: "field", inboundTag: ["doc-socks-in"], outboundTag: "doc-wg-out"}]}
+                            }
+                        end
+                    ' "$wcache" > "$tmp_cfg" 2>/dev/null || exit 1
+                else
+                    exit 1
+                fi
+            fi
+            chmod 600 "$tmp_cfg" 2>/dev/null || true
+            if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+                exit 1
+            fi
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
+            tmp_pid=$!
+
+            if [ -r /proc/net/tcp ] || command -v ss >/dev/null 2>&1 || { [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; }; then
+                local _t
+                for _t in $(seq 1 15); do
+                    kill -0 "$tmp_pid" 2>/dev/null || break
+                    _doctor_is_local_tcp_listening "$p_probe" && break
+                    sleep 0.1
+                done
+            else
+                sleep 0.1
+            fi
+            _doctor_probe_trace_via_socks "$p_probe" "${ep_cur:-wg}"
+            exit $?
+        )
+        return $?
+    elif [ "$uses_socks" -eq 1 ]; then
+        local sp=40000
+        if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
+            sp=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // 40000' "$CONFIG" 2>/dev/null | tr -d '\r' || echo 40000)
+        fi
+        [[ "$sp" =~ ^[0-9]+$ ]] || sp=40000
+        _doctor_probe_trace_via_socks "$sp" "127.0.0.1:${sp}"
+        return $?
+    fi
+    return 0
 }
 
 _doctor_check_cert_key_match() {
@@ -1695,16 +2146,23 @@ _doctor_is_cf_alive() {
 }
 
 manage_doctor() {
-    local do_fix=0 json_mode=0 _darg
+    local do_fix=0 json_mode=0 deep_mode=0 _darg
     for _darg in "$@"; do
         case "$_darg" in
-            "") ;;
             help|-h|--help)
                 doctor_print_help
                 return 0
                 ;;
+        esac
+    done
+    for _darg in "$@"; do
+        case "$_darg" in
+            "") ;;
             --fix|fix|--heal|heal)
                 do_fix=1
+                ;;
+            --deep|deep)
+                deep_mode=1
                 ;;
             --json|json)
                 json_mode=1
@@ -1716,8 +2174,8 @@ manage_doctor() {
         esac
     done
 
-    load_tunnel_meta 2>/dev/null || true
-    load_ech_meta 2>/dev/null || true
+    if declare -F load_tunnel_meta >/dev/null 2>&1; then load_tunnel_meta 2>/dev/null || true; fi
+    if declare -F load_ech_meta >/dev/null 2>&1; then load_ech_meta 2>/dev/null || true; fi
 
     local etc_dir
     etc_dir=$(_xm_etc_dir)
@@ -1927,22 +2385,14 @@ manage_doctor() {
     fi
     _doc_record "geo_assets" "GeoSite / GeoIP 规则库完整性" "$st3" "$fx3" "$det3" "$hint3"
 
-    # --- [4/8] SSL / 短期 IP 证书有效性与公私钥匹配 ---
+    # --- [4/8] SSL / 短期 IP 证书有效性、rejectUnknownSni 防探测一致性与 ECH 密钥同步 ---
     local st4="ok" fx4="false" det4="" hint4=""
     if [ "$TUNNEL_MODE" = "1" ]; then
         st4="ok"
         det4="容器/隧道穿透模式由 Cloudflare 边缘自动托管公网 TLS，本地免证书"
     else
         local cert4="" key4=""
-        if [ -f "$CONFIG" ]; then
-            cert4=$(get_inbound_field "xhttp-cdn-443-in" "cert" || true)
-        fi
-        if [ -z "$cert4" ] && [ -f "${etc_dir}/cert/cert.crt" ]; then
-            cert4="${etc_dir}/cert/cert.crt"
-        fi
-        if [ -z "$cert4" ] && [ -f "/etc/xray/cert/cert.crt" ]; then
-            cert4="/etc/xray/cert/cert.crt"
-        fi
+        cert4=$(_doctor_resolve_cert_file)
         key4=$(_doctor_resolve_key_file "$cert4")
 
         if [ -z "$cert4" ] || [ ! -f "$cert4" ] || [ -z "$key4" ] || [ ! -f "$key4" ]; then
@@ -1954,7 +2404,7 @@ manage_doctor() {
             det4="SSL 证书与私钥公钥不匹配 (${cert4} <-> ${key4})"
             hint4="请执行 xm cert issue 重新签发并应用证书"
         else
-            local s_raw4 e_raw4 s_ep4="" e_ep4="" san4="" is_short4=0 rem4=0 need_renew4=0
+            local s_raw4 e_raw4 s_ep4="" e_ep4="" san4="" is_short4=0 rem4=0 need_renew4=0 need_reload4=0
             s_raw4=$(openssl x509 -in "$cert4" -noout -startdate 2>/dev/null | cut -d= -f2 || true)
             e_raw4=$(openssl x509 -in "$cert4" -noout -enddate 2>/dev/null | cut -d= -f2 || true)
             san4=$(openssl x509 -in "$cert4" -noout -ext subjectAltName 2>/dev/null | tr '\n' ' ' || true)
@@ -1977,30 +2427,34 @@ manage_doctor() {
                 fi
             fi
 
-            local timer_missing4=0 u_dir4="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
-            if [ -x "${ACME_BIN:-/root/.acme.sh/acme.sh}" ]; then
+            local timer_missing4=0 u_dir4="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}" acme_bin4=""
+            acme_bin4=$(_doctor_resolve_acme_bin || true)
+            if [ -n "$acme_bin4" ]; then
                 if is_systemd || [ -n "${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
                     if [ ! -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
                         timer_missing4=1
-                    elif is_systemd && ! systemctl is-active --quiet xray-cert-renew.timer 2>/dev/null; then
-                        timer_missing4=1
+                    elif is_systemd; then
+                        if ! systemctl is-enabled --quiet xray-cert-renew.timer 2>/dev/null || \
+                           ! systemctl is-active --quiet xray-cert-renew.timer 2>/dev/null; then
+                            timer_missing4=1
+                        fi
                     fi
                 fi
             fi
 
             if [ "$do_fix" -eq 1 ] && [ "$timer_missing4" -eq 1 ]; then
-                if _system_ensure_cert_renew_timer "$u_dir4" >/dev/null 2>&1; then
-                    timer_missing4=0
-                    fx4="true"
+                if _system_ensure_cert_renew_timer "$u_dir4" >/dev/null 2>&1 && [ -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
+                    if ! is_systemd || systemctl is-enabled --quiet xray-cert-renew.timer 2>/dev/null; then
+                        timer_missing4=0
+                        fx4="true"
+                    fi
                 fi
             fi
 
-            if [ "$do_fix" -eq 1 ] && [ "$need_renew4" -gt 0 ] && [ -x "${ACME_BIN:-/root/.acme.sh/acme.sh}" ]; then
-                "${ACME_BIN:-/root/.acme.sh/acme.sh}" --cron --force >/dev/null 2>&1 || true
+            if [ "$do_fix" -eq 1 ] && [ "$need_renew4" -gt 0 ] && [ -n "$acme_bin4" ]; then
+                "$acme_bin4" --cron --force >/dev/null 2>&1 || true
                 if openssl x509 -in "$cert4" -noout -checkend 172800 >/dev/null 2>&1; then
-                    if _doctor_is_xray_alive; then
-                        restart_xray_only >/dev/null 2>&1 || true
-                    fi
+                    need_reload4=1
                     fx4="true"
                     need_renew4=0
                     e_raw4=$(openssl x509 -in "$cert4" -noout -enddate 2>/dev/null | cut -d= -f2 || true)
@@ -2011,32 +2465,83 @@ manage_doctor() {
                 fi
             fi
 
+            local sni_desync4=0 sni_msg4=""
+            if ! sni_msg4=$(_doctor_check_sni_sync "$cert4"); then
+                sni_desync4=1
+                if [ "$do_fix" -eq 1 ]; then
+                    if cert_apply_to_config "$cert4" "$key4" 1 >/dev/null 2>&1 && sni_msg4=$(_doctor_check_sni_sync "$cert4"); then
+                        sni_desync4=0
+                        need_reload4=1
+                        fx4="true"
+                    fi
+                fi
+            fi
+
+            local ech_desync4=0 ech_msg4=""
+            if ! ech_msg4=$(_doctor_check_ech_parity); then
+                ech_desync4=1
+                if [ "$do_fix" -eq 1 ]; then
+                    if _doctor_fix_ech_parity >/dev/null 2>&1 && ech_msg4=$(_doctor_check_ech_parity); then
+                        ech_desync4=0
+                        need_reload4=1
+                        fx4="true"
+                    fi
+                fi
+            fi
+
+            if [ "$need_reload4" -eq 1 ] && _doctor_is_xray_alive; then
+                if declare -F restart_xray_only >/dev/null 2>&1; then
+                    restart_xray_only >/dev/null 2>&1 || true
+                fi
+            fi
+
             if ! openssl x509 -in "$cert4" -noout -checkend 0 >/dev/null 2>&1; then
                 st4="fail"
                 det4="SSL 证书已过期 (${e_raw4:-expired})"
                 hint4="请立即运行 xm cert renew 或 xm cert issue 重新签发"
-            elif [ "$need_renew4" -eq 1 ]; then
-                local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
-                st4="warn"
-                if [ "$is_short4" -eq 1 ]; then
-                    det4="短期 IP 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<48h])"
-                else
-                    det4="SSL 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<14天])"
-                fi
-                hint4="请运行 xm cert renew 检查自动续期状态"
-            elif [ "$timer_missing4" -eq 1 ] && [ "$is_short4" -eq 1 ]; then
-                local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
-                st4="warn"
-                det4="短期 IP 证书有效 (剩余 ${d4} 天 ${h4} 小时)，但尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)"
-                hint4="请执行 xm doctor --fix 自动部署并启用 6 小时周期续期定时器"
             else
                 local d4=$((rem4 / 86400)) h4=$(( (rem4 % 86400) / 3600 ))
-                st4="ok"
-                det4="公私钥匹配，证书有效 (剩余 ${d4} 天 ${h4} 小时)"
+                local -a _tls_warns=() _tls_hints=()
+                if [ "$need_renew4" -eq 1 ]; then
+                    if [ "$is_short4" -eq 1 ]; then
+                        _tls_warns+=("短期 IP 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<48h])")
+                    else
+                        _tls_warns+=("SSL 证书即将到期 (仅剩 ${d4} 天 ${h4} 小时 [<14天])")
+                    fi
+                    _tls_hints+=("运行 xm cert renew 检查续期")
+                fi
+                if [ "$timer_missing4" -eq 1 ]; then
+                    _tls_warns+=("尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)")
+                    _tls_hints+=("执行 xm doctor --fix 自动部署并启用续期定时器")
+                fi
+                if [ "$sni_desync4" -eq 1 ]; then
+                    _tls_warns+=("TLS 入站 rejectUnknownSni 与当前证书类型失步 (${sni_msg4})")
+                    _tls_hints+=("执行 xm doctor --fix 自动同步 rejectUnknownSni 防探测策略")
+                fi
+                if [ "$ech_desync4" -eq 1 ]; then
+                    _tls_warns+=("TLS 入站 ECH 密钥失步 (${ech_msg4})")
+                    _tls_hints+=("执行 xm doctor --fix 自动同步 echServerKeys")
+                fi
+
+                if [ "${#_tls_warns[@]}" -gt 0 ]; then
+                    st4="warn"
+                    local _tw="" _th=""
+                    for _tw in "${_tls_warns[@]}"; do
+                        det4+="${det4:+; }${_tw}"
+                    done
+                    for _th in "${_tls_hints[@]}"; do
+                        hint4+="${hint4:+；}${_th}"
+                    done
+                else
+                    local sni_state4="false"
+                    if _system_cert_has_dns_san "$cert4"; then sni_state4="true"; fi
+                    st4="ok"
+                    det4="公私钥匹配，证书有效 (剩余 ${d4} 天 ${h4} 小时，rejectUnknownSni=${sni_state4})"
+                fi
             fi
         fi
     fi
-    _doc_record "tls_cert" "SSL / 短期 IP 证书有效性与续期" "$st4" "$fx4" "$det4" "$hint4"
+    _doc_record "tls_cert" "SSL / 短期 IP 证书、SNI 防探测与 ECH 同步" "$st4" "$fx4" "$det4" "$hint4"
 
     # --- [5/8] nftables 持久化与 Hysteria2 端口跳跃内核 NAT ---
     local st5="ok" fx5="false" det5="" hint5=""
@@ -2197,7 +2702,7 @@ manage_doctor() {
         elif is_proc_alive warp-svc; then
             warp_alive7=1
         fi
-        if [ "$warp_alive7" -eq 0 ] && [ "$do_fix" -eq 1 ]; then
+        if [ "$warp_alive7" -eq 0 ] && [ "$do_fix" -eq 1 ] && [ "$deep_mode" -eq 0 ]; then
             if is_systemd; then systemctl restart warp-svc >/dev/null 2>&1 || true; fi
             if command -v warp-cli >/dev/null 2>&1; then warp-cli --accept-tos connect >/dev/null 2>&1 || true; fi
             if { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; } || is_proc_alive warp-svc; then
@@ -2225,6 +2730,67 @@ manage_doctor() {
         else
             st7="ok"
             det7="当前为纯直连出站配置 (未启用 WARP 分流)"
+        fi
+    fi
+
+    if [ "$deep_mode" -eq 1 ] && { [ "$uses_wg7" -eq 1 ] || [ "$uses_socks7" -eq 1 ]; }; then
+        local deep_res7="" deep_ok7=0 healed_via_fn7=0
+        if [ "$uses_wg7" -eq 1 ] || [ "${warp_alive7:-0}" -eq 1 ]; then
+            if deep_res7=$(_doctor_probe_live_warp_egress "$uses_wg7" "$uses_socks7" "$wfile7" 2>/dev/null); then
+                deep_ok7=1
+            fi
+        fi
+        if [ "$deep_ok7" -eq 0 ] && [ "$do_fix" -eq 1 ]; then
+            if ! declare -F warp_self_heal >/dev/null 2>&1; then
+                local _self_mod_dir=""
+                _self_mod_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)
+                if [ -n "$_self_mod_dir" ] && [ -f "${_self_mod_dir}/warp.sh" ]; then
+                    . "${_self_mod_dir}/warp.sh" 2>/dev/null || true
+                elif [ -f "${XM_LIB_DIR:-/usr/local/lib/xm}/warp.sh" ]; then
+                    . "${XM_LIB_DIR:-/usr/local/lib/xm}/warp.sh" 2>/dev/null || true
+                fi
+            fi
+            if declare -F warp_self_heal >/dev/null 2>&1; then
+                if warp_self_heal --quiet >/dev/null 2>&1; then
+                    healed_via_fn7=1
+                    fx7="true"
+                    if deep_res7=$(_doctor_probe_live_warp_egress "$uses_wg7" "$uses_socks7" "$wfile7" 2>/dev/null); then
+                        deep_ok7=1
+                    else
+                        deep_ok7=1
+                    fi
+                fi
+            fi
+        fi
+
+        if [ "$deep_ok7" -eq 1 ]; then
+            local dw7="" dc7="" dip7="" dep7="" deep_badge7=""
+            if [ -n "$deep_res7" ]; then
+                IFS='|' read -r dw7 dc7 dip7 dep7 <<< "$deep_res7"
+                deep_badge7="warp=${dw7:-on}${dc7:+, 机房=${dc7}}${dep7:+, 通道=${dep7}}"
+            elif [ "$healed_via_fn7" -eq 1 ]; then
+                deep_badge7="已通过 xm warp heal 自动自愈恢复连通"
+            fi
+            if [ "$bad_wperm7" -eq 0 ]; then
+                st7="ok"
+                hint7=""
+                if [ "$uses_wg7" -eq 1 ]; then
+                    det7="内置用户态 WireGuard WARP 深度实测连通 (${deep_badge7:-warp=on})"
+                else
+                    det7="官方 warp-svc 深度实测连通 (${deep_badge7:-warp=on})"
+                fi
+            else
+                det7="${det7} [深度探针已连通: ${deep_badge7:-warp=on}]"
+            fi
+        else
+            st7="warn"
+            if [ "$do_fix" -eq 1 ]; then
+                det7="WARP 深度出口探针未连通，且自动自愈 (xm warp heal) 未能恢复可用隧道"
+                hint7="请检查宿主机 UDP 出站防火墙或执行 xm warp heal 查看详细排障日志"
+            else
+                det7="WARP 本地配置存在，但 --deep 真实出口连通性探针失败 (可能为 UDP 2408 阻断或出口失联)"
+                hint7="请执行 xm doctor --deep --fix 或 xm warp heal 自动扫描切换可用 Endpoint 并自愈"
+            fi
         fi
     fi
     _doc_record "warp_egress" "WARP 双引擎凭据与服务就绪度" "$st7" "$fx7" "$det7" "$hint7"
@@ -2291,8 +2857,16 @@ manage_doctor() {
         return 1
     fi
 
+    local _doc_mode_tag=""
+    if [ "$deep_mode" -eq 1 ] && [ "$do_fix" -eq 1 ]; then
+        _doc_mode_tag=" (深度自愈 --deep --fix)"
+    elif [ "$deep_mode" -eq 1 ]; then
+        _doc_mode_tag=" (深度探针 --deep)"
+    elif [ "$do_fix" -eq 1 ]; then
+        _doc_mode_tag=" (自愈模式 --fix)"
+    fi
     echo -e "${BLUE}====================================================================${PLAIN}"
-    echo -e "${GREEN}          xm doctor 全栈健康诊断与自愈中心$([ "$do_fix" -eq 1 ] && printf ' (自愈模式 --fix)' || true)          ${PLAIN}"
+    echo -e "${GREEN}          xm doctor 全栈健康诊断与自愈中心${_doc_mode_tag}          ${PLAIN}"
     echo -e "${BLUE}====================================================================${PLAIN}"
     for ((i = 0; i < total_cnt; i++)); do
         local badge="" fx_tag=""
@@ -2313,7 +2887,7 @@ manage_doctor() {
     echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
     echo -e "  诊断汇总: ${GREEN}正常 ${ok_cnt}${PLAIN} | ${YELLOW}预警 ${warn_cnt}${PLAIN} | ${RED}故障 ${fail_cnt}${PLAIN}$([ "$fixed_cnt" -gt 0 ] && printf " | ${CYAN}本次自愈修复 ${fixed_cnt}${PLAIN}" || true)"
     if [ "$do_fix" -eq 0 ] && { [ "$warn_cnt" -gt 0 ] || [ "$fail_cnt" -gt 0 ]; }; then
-        echo -e "  💡 一键自动修复可自愈项: ${GREEN}xm doctor --fix${PLAIN} (JSON 输出: ${CYAN}xm doctor --json${PLAIN})"
+        echo -e "  💡 一键自动修复可自愈项: ${GREEN}xm doctor --fix${PLAIN} (深度出口自愈: ${GREEN}xm doctor --deep --fix${PLAIN} | JSON: ${CYAN}xm doctor --json${PLAIN})"
     fi
     echo -e "${BLUE}====================================================================${PLAIN}"
 

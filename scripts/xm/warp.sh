@@ -35,7 +35,7 @@ _warp_args_want_help() {
     local _prev="" _a
     for _a in "$@"; do
         case "$_prev" in
-            --license|--key|--endpoint|-e)
+            --license|--key|--endpoint|-e|--interval)
                 _prev=""
                 continue
                 ;;
@@ -46,6 +46,47 @@ _warp_args_want_help() {
         _prev="$_a"
     done
     return 1
+}
+
+warp_heal_print_help() {
+    cat << 'EOF'
+用法:
+  xm warp heal [--ai] [--quiet] [--force]
+
+功能:
+  自动探测当前 WARP (wg / warp-cli) 出口健康度并执行无人值守故障自愈：
+    1. 连通性自愈 : 若当前 UDP 2408 等接入点断流，自动并发扫描 2408/500/1701/4500
+                    官方 Anycast 端口并毫秒级切换至最低延迟可用 Endpoint；
+                    若凭据失效则自动重注册全新 WireGuard 凭据并自动续绑已存 WARP+ 许可证。
+    2. AI 抗封自愈: 加 --ai 时额外探测 ChatGPT/OpenAI 与 Claude 出口状态，遇到 HTTP 403/429
+                    风控封禁时自动轮换全新 WARP 设备与出口 IP（完整保留 WARP+ 许可证）。
+
+选项:
+  --ai, -a       开启 OpenAI/Claude 风控检测与 HTTP 403/429 自动换 IP 自愈
+  --quiet, -q    静默模式（供定时器/看门狗调用，内置 10 分钟重注册防抖冷却与 PID 互斥锁）
+  --force, -f    跳过静默模式重注册冷却限制
+  -h, --help     显示本帮助信息
+EOF
+}
+
+warp_watchdog_print_help() {
+    cat << 'EOF'
+用法:
+  xm warp watchdog [on|off|status] [--ai] [--interval <5..120>]
+
+功能:
+  管理后台无人值守 WARP 出口定时巡检与自愈守护任务：
+    - Systemd 环境 : 自动部署并启用 xray-warp-watchdog.service + xray-warp-watchdog.timer
+    - OpenRC/容器  : 自动写入 crontab (# xray-xhttp-warp-watchdog) 定时执行自愈巡检
+
+选项:
+  on             开启定时自愈看门狗（默认每 15 分钟巡检一次）
+  off            关闭并移除定时自愈看门狗
+  status         查看当前看门狗运行状态、巡检周期与 AI 模式（默认动作）
+  --ai, -a       巡检时同步检测 OpenAI/Claude 403/429 风控并自动换 IP
+  --interval <N> 自定义巡检间隔分钟数（范围 5..120，默认 15）
+  -h, --help     显示本帮助信息
+EOF
 }
 
 warp_print_help() {
@@ -69,6 +110,9 @@ warp_print_help() {
   xm warp endpoint [auto|<HOST:PORT>] [--apply]
                                            切换或自动并发优选最低延迟 WARP Endpoint (绕过 UDP 2408 封锁)
   xm warp test [--ai] [端口]               真机实测双栈 WARP 连通性 (加 --ai 并发探测 ChatGPT/Claude/Gemini/Netflix/YouTube)
+  xm warp heal [--ai] [--quiet]            一键探测并自动自愈断流 Endpoint (2408->500/1701/4500) 或 403/429 自动换 IP (保留 WARP+)
+  xm warp watchdog [on|off|status] [--ai] [--interval <5..120>]
+                                           配置后台无人值守 WARP 定时自愈看门狗 (Systemd Timer / Cron)
   xm warp register                         重新向 Cloudflare 注册刷新干净 WARP 设备与出口 IP
   xm warp unregister [--yes]               注销当前 WARP 设备凭据
   xm warp start / stop / restart           启动 / 停止 / 重启或重载当前 WARP 引擎连接
@@ -158,12 +202,27 @@ warp_detect_engine_mode() {
     fi
 }
 
+_warp_etc_dir() {
+    if [ -n "${XM_ETC_DIR:-}" ]; then
+        printf '%s' "${XM_ETC_DIR%/}"
+    elif [ -n "${CONFIG:-}" ] && [ "$CONFIG" != "/etc/xray/config.json" ]; then
+        dirname "$CONFIG"
+    elif [ -n "${WARP_CACHE_FILE:-}" ] && [ "$WARP_CACHE_FILE" != "/etc/xray/warp-tunnel.json" ]; then
+        dirname "$WARP_CACHE_FILE"
+    else
+        printf '/etc/xray'
+    fi
+}
+
 _warp_detect_host_stack() {
-    local hint="${1:-${XM_FORCE_HOST_STACK:-auto}}"
+    local hint="${1:-}"
+    if [ -z "$hint" ] || [ "$hint" = "auto" ]; then
+        hint="${XM_FORCE_HOST_STACK:-${XM_TEST_HOST_STACK:-auto}}"
+    fi
     case "$hint" in
-        "1 0"|v4|ipv4|4) echo "1 0"; return 0 ;;
-        "0 1"|v6|ipv6|6) echo "0 1"; return 0 ;;
-        "1 1"|dual|v4v6|both) echo "1 1"; return 0 ;;
+        "1 0"|v4|ipv4|4|ForceIPv4) echo "1 0"; return 0 ;;
+        "0 1"|v6|ipv6|6|ForceIPv6) echo "0 1"; return 0 ;;
+        "1 1"|dual|v4v6|both|ForceIPv4v6) echo "1 1"; return 0 ;;
     esac
     if declare -F xm_detect_host_ip_stack >/dev/null 2>&1; then
         xm_detect_host_ip_stack "auto"
@@ -192,6 +251,18 @@ _warp_detect_host_stack() {
     fi
     [ "$v4" -eq 0 ] && [ "$v6" -eq 0 ] && v4=1
     echo "${v4} ${v6}"
+}
+
+warp_wg_domain_strategy() {
+    local hv4=1 hv6=0
+    read -r hv4 hv6 <<< "$(_warp_detect_host_stack "${1:-auto}")"
+    if [ "$hv4" -eq 0 ] && [ "$hv6" -eq 1 ]; then
+        printf 'ForceIPv6'
+    elif [ "$hv4" -eq 1 ] && [ "$hv6" -eq 1 ]; then
+        printf 'ForceIPv4v6'
+    else
+        printf 'ForceIPv4'
+    fi
 }
 
 warp_wg_decode_reserved() {
@@ -729,6 +800,17 @@ _warp_generate_wg_keypair() {
         _WG_GEN_PRIV=$(wg genkey 2>/dev/null | tr -d '\r\n' || true)
         [ -n "$_WG_GEN_PRIV" ] && _WG_GEN_PUB=$(printf '%s' "$_WG_GEN_PRIV" | wg pubkey 2>/dev/null | tr -d '\r\n' || true)
     fi
+    if { [ -z "$_WG_GEN_PRIV" ] || [ -z "$_WG_GEN_PUB" ]; } && command -v openssl >/dev/null 2>&1; then
+        local _ocnf _opem
+        _ocnf=$(mktemp)
+        _opem=$(mktemp)
+        printf '[req]\ndistinguished_name=dn\n[dn]\n' > "$_ocnf"
+        if OPENSSL_CONF="$_ocnf" openssl genpkey -algorithm X25519 -out "$_opem" >/dev/null 2>&1; then
+            _WG_GEN_PRIV=$(OPENSSL_CONF="$_ocnf" openssl pkey -in "$_opem" -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\r\n' || true)
+            _WG_GEN_PUB=$(OPENSSL_CONF="$_ocnf" openssl pkey -in "$_opem" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 | tr -d '\r\n' || true)
+        fi
+        rm -f "$_ocnf" "$_opem"
+    fi
     is_valid_warp_wg_key "$_WG_GEN_PRIV" && is_valid_warp_wg_key "$_WG_GEN_PUB"
 }
 
@@ -801,6 +883,8 @@ _warp_rewrite_config_engine() {
     local ep_use="${_WARP_ENDPOINT:-162.159.192.1:2408}"
     local v4_cidr="${_WARP_V4:-172.16.0.2}/32"
     local v6_cidr="${_WARP_V6:-}/128"
+    local wg_ds
+    wg_ds=$(warp_wg_domain_strategy)
 
     local tmp_dir tmp_cfg err_out=""
     tmp_dir=$(mktemp -d)
@@ -815,6 +899,7 @@ _warp_rewrite_config_engine() {
                 --arg v6 "$v6_cidr" \
                 --arg pk "${_WARP_PUB_KEY:-}" \
                 --arg ep "$ep_use" \
+                --arg ds "$wg_ds" \
                 --argjson res "$res_lit" '
                 {
                     tag: "warp-out",
@@ -822,6 +907,7 @@ _warp_rewrite_config_engine() {
                     settings: (
                         {
                             noKernelTun: true,
+                            domainStrategy: $ds,
                             secretKey: $sk,
                             address: [$v4, $v6],
                             peers: [{publicKey: $pk, endpoint: $ep, keepAlive: 25}],
@@ -899,7 +985,7 @@ _warp_rewrite_config_engine() {
         if [ "$target_engine" = "wg" ]; then
             local res_field=""
             [ "$res_lit" != "null" ] && res_field="\"reserved\":${res_lit},"
-            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-out\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"secretKey\":\"$(_warp_json_escape "$_WARP_PRIV_KEY")\",\"address\":[\"$(_warp_json_escape "$v4_cidr")\",\"$(_warp_json_escape "$v6_cidr")\"],${res_field}\"peers\":[{\"publicKey\":\"$(_warp_json_escape "$_WARP_PUB_KEY")\",\"endpoint\":\"$(_warp_json_escape "$ep_use")\",\"keepAlive\":25}],\"mtu\":1280}}"
+            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-out\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"domainStrategy\":\"${wg_ds}\",\"secretKey\":\"$(_warp_json_escape "${_WARP_PRIV_KEY:-}")\",\"address\":[\"$(_warp_json_escape "$v4_cidr")\",\"$(_warp_json_escape "$v6_cidr")\"],${res_field}\"peers\":[{\"publicKey\":\"$(_warp_json_escape "${_WARP_PUB_KEY:-}")\",\"endpoint\":\"$(_warp_json_escape "$ep_use")\",\"keepAlive\":25}],\"mtu\":1280}}"
             remap_from="socks-warp"
             remap_to="warp-out"
         else
@@ -1031,12 +1117,20 @@ _warp_rewrite_config_engine() {
 _warp_update_config_wg_endpoint() {
     local new_ep="$1"
     [ -f "$CONFIG" ] || return 0
-    local tmp_dir tmp_cfg
+    local tmp_dir tmp_cfg wg_ds
+    wg_ds=$(warp_wg_domain_strategy)
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
     if command -v jq >/dev/null 2>&1; then
-        if ! jq --arg ep "$new_ep" '
-            (.outbounds // []) |= map(if .protocol == "wireguard" and (.settings.peers | length) > 0 then .settings.peers[0].endpoint = $ep else . end)
+        if ! jq --arg ep "$new_ep" --arg ds "$wg_ds" '
+            (.outbounds // []) |= map(
+                if .protocol == "wireguard" and (.settings.peers | length) > 0 then
+                    .settings.domainStrategy = $ds
+                    | .settings.mtu = (.settings.mtu // 1280)
+                    | .settings.peers[0].endpoint = $ep
+                    | .settings.peers[0].keepAlive = (.settings.peers[0].keepAlive // 25)
+                else . end
+            )
         ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
             rm -rf "$tmp_dir"
             return 1
@@ -1767,7 +1861,8 @@ warp_wg_scan_endpoints() {
         if [[ "${_WARP_RESERVED:-}" =~ ^\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]$ ]]; then
             res_field="\"reserved\":${_WARP_RESERVED},"
         fi
-        local e_sk e_pk e_v4 e_v6 inbs="" outs="" rules="" idx=0 ep sp e_ep
+        local e_sk e_pk e_v4 e_v6 wg_ds inbs="" outs="" rules="" idx=0 ep sp e_ep
+        wg_ds=$(warp_wg_domain_strategy)
         e_sk=$(_warp_json_escape "$_WARP_PRIV_KEY")
         e_pk=$(_warp_json_escape "$_WARP_PUB_KEY")
         e_v4=$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")
@@ -1778,7 +1873,7 @@ warp_wg_scan_endpoints() {
             sp="${ports[$idx]}"
             e_ep=$(_warp_json_escape "$ep")
             inbs="${inbs:+${inbs},}{\"tag\":\"in-${idx}\",\"listen\":\"127.0.0.1\",\"port\":${sp},\"protocol\":\"socks\",\"settings\":{\"udp\":true}}"
-            outs="${outs:+${outs},}{\"tag\":\"wg-${idx}\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"secretKey\":\"${e_sk}\",\"address\":[\"${e_v4}\",\"${e_v6}\"],${res_field}\"peers\":[{\"publicKey\":\"${e_pk}\",\"endpoint\":\"${e_ep}\",\"keepAlive\":25}],\"mtu\":1280}}"
+            outs="${outs:+${outs},}{\"tag\":\"wg-${idx}\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"domainStrategy\":\"${wg_ds}\",\"secretKey\":\"${e_sk}\",\"address\":[\"${e_v4}\",\"${e_v6}\"],${res_field}\"peers\":[{\"publicKey\":\"${e_pk}\",\"endpoint\":\"${e_ep}\",\"keepAlive\":25}],\"mtu\":1280}}"
             rules="${rules:+${rules},}{\"type\":\"field\",\"inboundTag\":[\"in-${idx}\"],\"outboundTag\":\"wg-${idx}\"}"
         done
 
@@ -1812,7 +1907,7 @@ warp_wg_scan_endpoints() {
             sp="${ports[$idx]}"
             (
                 local out t_tot ms colo w_st
-                out=$(curl -fsS --connect-timeout 3 --max-time 5 -x "socks5h://127.0.0.1:${sp}" -w '\n__TIME__:%{time_total}' "$trace_url" 2>/dev/null || true)
+                out=$(XM_WARP_PROBE_ENDPOINT="$ep" XM_WARP_PROBE_DEVID="${_WARP_DEVICE_ID:-}" XM_WARP_PROBE_PRIVKEY="${_WARP_PRIV_KEY:-}" curl -fsS --connect-timeout 3 --max-time 5 -x "socks5h://127.0.0.1:${sp}" -w '\n__TIME__:%{time_total}' "$trace_url" 2>/dev/null || true)
                 if printf '%s\n' "$out" | grep -qE '^warp=(on|plus)$'; then
                     t_tot=$(printf '%s\n' "$out" | sed -n 's/^__TIME__://p' | tail -n1)
                     colo=$(printf '%s\n' "$out" | sed -n 's/^colo=//p' | head -n1)
@@ -2222,12 +2317,13 @@ warp_test_egress() {
             p_test=$(_warp_pick_free_local_ports 1)
             [ -z "$p_test" ] && p_test="43499"
 
-            local res_field=""
+            local res_field="" wg_ds
+            wg_ds=$(warp_wg_domain_strategy)
             if [[ "${_WARP_RESERVED:-}" =~ ^\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]$ ]]; then
                 res_field="\"reserved\":${_WARP_RESERVED},"
             fi
             cat > "$tmp_cfg" << EOF
-{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-test-out","protocol":"wireguard","settings":{"noKernelTun":true,"secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-test-out"}]}}
+{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-test-out","protocol":"wireguard","settings":{"noKernelTun":true,"domainStrategy":"${wg_ds}","secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-test-out"}]}}
 EOF
             if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
                 echo -e "${RED}❌ WireGuard 沙箱配置校验失败！${PLAIN}"
@@ -2271,6 +2367,554 @@ warp_wg_test() {
     warp_test_egress "$@"
 }
 
+_warp_heal_active_wg_endpoint() {
+    local ep="${_WARP_ENDPOINT:-}"
+    if [ -f "$CONFIG" ]; then
+        if command -v jq >/dev/null 2>&1; then
+            local cfg_ep
+            cfg_ep=$(jq -r '([.outbounds[]? | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
+            [ -n "$cfg_ep" ] && ep="$cfg_ep"
+        fi
+    fi
+    [ -n "$ep" ] || ep="162.159.192.1:2408"
+    printf '%s' "$ep"
+}
+
+# 在独立沙箱 (wg) 或本地 SOCKS5 (client) 中快速探测当前 WARP 出口连通性及可选 AI (OpenAI/Claude) 风控状态。
+# mode="egress" -> 连通返回 0，断流返回 1
+# mode="ai"     -> OpenAI & Claude 均未触发 403/429 风控返回 0，触发 403/429/地区封禁返回 1
+_warp_heal_run_probe() {
+    local eng="$1" probe_kind="${2:-egress}"
+    local ua="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    if [ "$eng" = "wg" ]; then
+        warp_load_cache_json >/dev/null 2>&1 || return 1
+        [ -x "$XRAY_BIN" ] || command -v "$XRAY_BIN" >/dev/null 2>&1 || return 1
+        local ep_cur
+        ep_cur=$(_warp_heal_active_wg_endpoint)
+        (
+            set +e
+            local tmp_dir="" tmp_cfg="" tmp_log="" tmp_pid="" p_test="" _cleaned=0
+            _wh_cleanup() {
+                [ "$_cleaned" -eq 1 ] && return 0
+                _cleaned=1
+                if [ -n "$tmp_pid" ] && kill -0 "$tmp_pid" 2>/dev/null; then
+                    kill "$tmp_pid" 2>/dev/null || true
+                    wait "$tmp_pid" 2>/dev/null || true
+                fi
+                [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
+            }
+            trap '_wh_cleanup; exit 130' INT TERM
+            trap '_wh_cleanup' EXIT
+
+            tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/xm-wg-heal.XXXXXX" 2>/dev/null || mktemp -d)
+            tmp_cfg="${tmp_dir}/wg_heal.json"
+            tmp_log="${tmp_dir}/wg_heal.log"
+            p_test=$(_warp_pick_free_local_ports 1)
+            [ -n "$p_test" ] || p_test="43498"
+
+            local res_field="" wg_ds
+            wg_ds=$(warp_wg_domain_strategy)
+            if [[ "${_WARP_RESERVED:-}" =~ ^\[[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*,[[:space:]]*[0-9]+[[:space:]]*\]$ ]]; then
+                res_field="\"reserved\":${_WARP_RESERVED},"
+            fi
+            cat > "$tmp_cfg" << EOF
+{"log":{"loglevel":"error"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-heal-out","protocol":"wireguard","settings":{"noKernelTun":true,"domainStrategy":"${wg_ds}","secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-heal-out"}]}}
+EOF
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1 || exit 1
+            XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &
+            tmp_pid=$!
+
+            if [ -r /proc/net/tcp ] || command -v ss >/dev/null 2>&1; then
+                local _i
+                for _i in $(seq 1 15); do
+                    kill -0 "$tmp_pid" 2>/dev/null || break
+                    _warp_is_local_port_listening "$p_test" && break
+                    sleep 0.1
+                done
+            else
+                sleep 0.1
+            fi
+
+            local proxy="socks5h://127.0.0.1:${p_test}"
+            if [ "$probe_kind" = "egress" ]; then
+                local tr4 tr6
+                tr4=$(XM_WARP_PROBE_ENDPOINT="$ep_cur" XM_WARP_PROBE_DEVID="${_WARP_DEVICE_ID:-}" XM_WARP_PROBE_PRIVKEY="${_WARP_PRIV_KEY:-}" curl -fsS --connect-timeout 4 --max-time 6 -x "$proxy" "${WARP_TEST_V4_URL:-https://1.1.1.1/cdn-cgi/trace}" 2>/dev/null || true)
+                if printf '%s\n' "$tr4" | grep -qE '^warp=(on|plus)$'; then
+                    exit 0
+                fi
+                tr6=$(XM_WARP_PROBE_ENDPOINT="$ep_cur" XM_WARP_PROBE_DEVID="${_WARP_DEVICE_ID:-}" XM_WARP_PROBE_PRIVKEY="${_WARP_PRIV_KEY:-}" curl -fsS --connect-timeout 4 --max-time 6 -x "$proxy" "${WARP_TEST_V6_URL:-https://[2606:4700:4700::1111]/cdn-cgi/trace}" 2>/dev/null || true)
+                if printf '%s\n' "$tr6" | grep -qE '^warp=(on|plus)$'; then
+                    exit 0
+                fi
+                exit 1
+            else
+                local oa_out oa_code oa_body cl_meta cl_code cl_rurl
+                oa_out=$(XM_WARP_PROBE_ENDPOINT="$ep_cur" XM_WARP_PROBE_DEVID="${_WARP_DEVICE_ID:-}" XM_WARP_PROBE_PRIVKEY="${_WARP_PRIV_KEY:-}" curl -sS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '\n__CODE__:%{http_code}' "${WARP_AI_OPENAI_URL:-https://ios.chat.openai.com/public-api/mobile/server_status/v1}" 2>/dev/null || true)
+                oa_code=$(printf '%s\n' "$oa_out" | sed -n 's/^__CODE__://p' | tail -n1 | tr -d ' \t\r\n')
+                oa_body=$(printf '%s\n' "$oa_out" | grep -v '^__CODE__:' || true)
+                if [ "$oa_code" = "403" ] || [ "$oa_code" = "429" ] || printf '%s' "$oa_body" | grep -qiE 'vpn_not_allowed|unsupported_country'; then
+                    exit 1
+                fi
+                cl_meta=$(XM_WARP_PROBE_ENDPOINT="$ep_cur" XM_WARP_PROBE_DEVID="${_WARP_DEVICE_ID:-}" XM_WARP_PROBE_PRIVKEY="${_WARP_PRIV_KEY:-}" curl -sS -o /dev/null --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '%{http_code}|%{redirect_url}' "${WARP_AI_CLAUDE_URL:-https://claude.ai/login}" 2>/dev/null || true)
+                cl_code="${cl_meta%%|*}"
+                cl_rurl="${cl_meta#*|}"
+                if [ "$cl_code" = "403" ] || [ "$cl_code" = "429" ] || [[ "$cl_rurl" == *"unavailable"* ]]; then
+                    exit 1
+                fi
+                [ -z "$oa_code" ] || [ "$oa_code" = "000" ] && exit 1
+                exit 0
+            fi
+        )
+        return $?
+    fi
+
+    local cli port proxy
+    cli=$(command -v warp-cli || true)
+    port=$(warp_detect_socks_port "" "$cli")
+    proxy="socks5h://127.0.0.1:${port}"
+    if [ "$probe_kind" = "egress" ]; then
+        local tr4 tr6
+        tr4=$(XM_WARP_PROBE_ENDPOINT="socks:${port}" curl -fsS --connect-timeout 4 --max-time 6 -x "$proxy" "${WARP_TEST_V4_URL:-https://1.1.1.1/cdn-cgi/trace}" 2>/dev/null || true)
+        printf '%s\n' "$tr4" | grep -qE '^warp=(on|plus)$' && return 0
+        tr6=$(XM_WARP_PROBE_ENDPOINT="socks:${port}" curl -fsS --connect-timeout 4 --max-time 6 -x "$proxy" "${WARP_TEST_V6_URL:-https://[2606:4700:4700::1111]/cdn-cgi/trace}" 2>/dev/null || true)
+        printf '%s\n' "$tr6" | grep -qE '^warp=(on|plus)$' && return 0
+        return 1
+    else
+        local oa_out oa_code oa_body cl_meta cl_code cl_rurl
+        oa_out=$(XM_WARP_PROBE_ENDPOINT="socks:${port}" curl -sS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '\n__CODE__:%{http_code}' "${WARP_AI_OPENAI_URL:-https://ios.chat.openai.com/public-api/mobile/server_status/v1}" 2>/dev/null || true)
+        oa_code=$(printf '%s\n' "$oa_out" | sed -n 's/^__CODE__://p' | tail -n1 | tr -d ' \t\r\n')
+        oa_body=$(printf '%s\n' "$oa_out" | grep -v '^__CODE__:' || true)
+        if [ "$oa_code" = "403" ] || [ "$oa_code" = "429" ] || printf '%s' "$oa_body" | grep -qiE 'vpn_not_allowed|unsupported_country'; then
+            return 1
+        fi
+        cl_meta=$(XM_WARP_PROBE_ENDPOINT="socks:${port}" curl -sS -o /dev/null --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '%{http_code}|%{redirect_url}' "${WARP_AI_CLAUDE_URL:-https://claude.ai/login}" 2>/dev/null || true)
+        cl_code="${cl_meta%%|*}"
+        cl_rurl="${cl_meta#*|}"
+        if [ "$cl_code" = "403" ] || [ "$cl_code" = "429" ] || [[ "$cl_rurl" == *"unavailable"* ]]; then
+            return 1
+        fi
+        [ -z "$oa_code" ] || [ "$oa_code" = "000" ] && return 1
+        return 0
+    fi
+}
+
+_warp_heal_rotate_credentials() {
+    local eng="$1" quiet="${2:-0}"
+    if [ "$eng" = "wg" ]; then
+        local saved_ep="" saved_lic=""
+        if warp_load_cache_json >/dev/null 2>&1; then
+            saved_ep=$(_warp_heal_active_wg_endpoint)
+            saved_lic="${_WARP_LICENSE_KEY:-}"
+        fi
+        if [ "$quiet" -eq 1 ]; then
+            _warp_wg_api_register_only "$saved_ep" >/dev/null 2>&1 || return 1
+        else
+            _warp_wg_api_register_only "$saved_ep" || return 1
+        fi
+        if [ -n "$saved_lic" ]; then
+            if ! warp_set_license "$saved_lic" --mode wg --no-reload >/dev/null 2>&1; then
+                _WARP_LICENSE_KEY="$saved_lic"
+                warp_save_cache_json
+            fi
+            warp_load_cache_json >/dev/null 2>&1 || true
+            if [ -z "${_WARP_LICENSE_KEY:-}" ]; then
+                _WARP_LICENSE_KEY="$saved_lic"
+                warp_save_cache_json
+            fi
+        fi
+        if [ -f "$CONFIG" ]; then
+            if [ "$quiet" -eq 1 ]; then
+                _warp_rewrite_config_engine "wg" "40000" 0 >/dev/null 2>&1 || return 1
+            else
+                _warp_rewrite_config_engine "wg" "40000" 0 || return 1
+            fi
+        fi
+        return 0
+    fi
+
+    local cli port saved_lic=""
+    cli=$(command -v warp-cli || true)
+    [ -n "$cli" ] || return 1
+    port=$(warp_detect_socks_port "" "$cli")
+    if warp_load_cache_json >/dev/null 2>&1; then
+        saved_lic="${_WARP_LICENSE_KEY:-}"
+    fi
+    is_systemd && systemctl restart warp-svc >/dev/null 2>&1 || true
+    "$cli" --accept-tos disconnect >/dev/null 2>&1 || true
+    "$cli" --accept-tos registration delete >/dev/null 2>&1 || true
+    "$cli" --accept-tos registration new >/dev/null 2>&1 || return 1
+    if [ -n "$saved_lic" ]; then
+        "$cli" --accept-tos registration license "$saved_lic" >/dev/null 2>&1 || \
+            "$cli" --accept-tos set-license "$saved_lic" >/dev/null 2>&1 || true
+    fi
+    "$cli" --accept-tos tunnel protocol set MASQUE >/dev/null 2>&1 || true
+    "$cli" --accept-tos mode proxy >/dev/null 2>&1 || true
+    "$cli" --accept-tos proxy port "$port" >/dev/null 2>&1 || true
+    "$cli" --accept-tos connect >/dev/null 2>&1 || return 1
+    return 0
+}
+
+warp_self_heal() {
+    if _warp_args_want_help "$@"; then
+        warp_heal_print_help
+        return 0
+    fi
+
+    local check_ai=0 quiet=0 force_cd=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --ai|-a) check_ai=1; shift ;;
+            --quiet|-q|--silent) quiet=1; shift ;;
+            --force|-f) force_cd=1; shift ;;
+            *)
+                echo -e "${RED}❌ 未知选项: $1（运行 'xm warp heal --help' 查看用法）${PLAIN}" >&2
+                return 1
+                ;;
+        esac
+    done
+
+    local eng etc_dir lock_file cd_file cd_sec
+    eng=$(warp_detect_engine_mode)
+    if [ "$eng" = "none" ]; then
+        [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ 当前尚未启用 WARP 出站引擎（请先执行 'xm warp mode wg'），已跳过自愈。${PLAIN}"
+        return 1
+    fi
+
+    etc_dir=$(_warp_etc_dir)
+    lock_file="${WARP_HEAL_LOCK_FILE:-${etc_dir}/.warp_heal.lock}"
+    cd_file="${WARP_HEAL_COOLDOWN_FILE:-${etc_dir}/.warp_heal_reg.ts}"
+    cd_sec="${WARP_HEAL_COOLDOWN_SEC:-600}"
+    [[ "$cd_sec" =~ ^[0-9]+$ ]] || cd_sec=600
+
+    mkdir -p "$(dirname "$lock_file")" 2>/dev/null || true
+    if [ -f "$lock_file" ]; then
+        local lock_pid=""
+        IFS= read -r lock_pid < "$lock_file" 2>/dev/null || true
+        lock_pid="${lock_pid//[[:space:]]/}"
+        if [[ "$lock_pid" =~ ^[0-9]+$ ]] && [ "$lock_pid" != "$$" ] && kill -0 "$lock_pid" 2>/dev/null; then
+            [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⏳ 另一个 WARP 自愈进程正在运行 (PID: ${lock_pid}, 锁: ${lock_file})，已安全跳过并发执行。${PLAIN}"
+            return 2
+        fi
+        rm -f "$lock_file" 2>/dev/null || true
+    fi
+    ( umask 077 && printf '%s\n' "$$" > "$lock_file" ) 2>/dev/null || true
+
+    _wh_unlock() {
+        if [ -f "$lock_file" ]; then
+            local _lp=""
+            IFS= read -r _lp < "$lock_file" 2>/dev/null || true
+            _lp="${_lp//[[:space:]]/}"
+            [ "$_lp" = "$$" ] && rm -f "$lock_file" 2>/dev/null || true
+        fi
+    }
+
+    _wh_can_rereg() {
+        [ "$quiet" -eq 1 ] && [ "$force_cd" -eq 0 ] || return 0
+        [ -f "$cd_file" ] || return 0
+        local last_ts="" now_ts=0
+        IFS= read -r last_ts < "$cd_file" 2>/dev/null || true
+        last_ts="${last_ts//[[:space:]]/}"
+        now_ts=$(date +%s 2>/dev/null || echo 0)
+        if [[ "$last_ts" =~ ^[0-9]+$ ]] && [ "$now_ts" -gt 0 ] && [ $(( now_ts - last_ts )) -lt "$cd_sec" ]; then
+            return 1
+        fi
+        return 0
+    }
+
+    _wh_mark_rereg() {
+        local now_ts
+        now_ts=$(date +%s 2>/dev/null || echo 0)
+        ( umask 077 && printf '%s\n' "$now_ts" > "$cd_file" ) 2>/dev/null || true
+    }
+
+    [ "$quiet" -eq 0 ] && echo -e "${CYAN}>>> [WARP 自愈 1/2] 正在探测当前 WARP (${eng}) 出口连通性...${PLAIN}"
+    local egress_ok=0
+    if _warp_heal_run_probe "$eng" "egress"; then
+        egress_ok=1
+        [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ WARP 隧道基础连通性正常。${PLAIN}"
+    else
+        [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ 检测到当前 WARP 出口断流，正在启动故障自愈恢复...${PLAIN}"
+        if [ "$eng" = "wg" ]; then
+            [ "$quiet" -eq 0 ] && echo -e "${CYAN}>>> 正在并发扫描官方 Anycast 端口 (2408/500/1701/4500) 自动切换最优可用接入点...${PLAIN}"
+            if [ "$quiet" -eq 1 ]; then
+                warp_wg_scan_endpoints --apply --yes >/dev/null 2>&1 || true
+            else
+                warp_wg_scan_endpoints --apply --yes || true
+            fi
+            if _warp_heal_run_probe "wg" "egress"; then
+                egress_ok=1
+                [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ Endpoint 自动切换自愈成功 (当前接入点: $(_warp_heal_active_wg_endpoint))！${PLAIN}"
+            elif _wh_can_rereg; then
+                [ "$quiet" -eq 0 ] && echo -e "${CYAN}>>> Endpoint 切换仍未恢复，正在重新注册全新 WARP 凭据 (自动保留已存 WARP+ 许可证)...${PLAIN}"
+                if _warp_heal_rotate_credentials "wg" "$quiet"; then
+                    _wh_mark_rereg
+                    if _warp_heal_run_probe "wg" "egress"; then
+                        egress_ok=1
+                    else
+                        warp_wg_scan_endpoints --apply --yes >/dev/null 2>&1 || true
+                        _warp_heal_run_probe "wg" "egress" && egress_ok=1
+                    fi
+                fi
+            fi
+        else
+            local cli port
+            cli=$(command -v warp-cli || true)
+            port=$(warp_detect_socks_port "" "$cli")
+            is_systemd && systemctl restart warp-svc >/dev/null 2>&1 || true
+            _warp_ensure_autoconnect_unit "$cli" 1 >/dev/null 2>&1 || true
+            if [ -n "$cli" ]; then
+                "$cli" --accept-tos mode proxy >/dev/null 2>&1 || true
+                "$cli" --accept-tos proxy port "$port" >/dev/null 2>&1 || true
+                "$cli" --accept-tos connect >/dev/null 2>&1 || true
+                sleep 1
+            fi
+            if _warp_heal_run_probe "client" "egress"; then
+                egress_ok=1
+                [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ warp-svc 重连自愈成功！${PLAIN}"
+            elif _wh_can_rereg && _warp_heal_rotate_credentials "client" "$quiet"; then
+                _wh_mark_rereg
+                sleep 1
+                _warp_heal_run_probe "client" "egress" && egress_ok=1
+            fi
+        fi
+    fi
+
+    if [ "$egress_ok" -ne 1 ]; then
+        [ "$quiet" -eq 0 ] && echo -e "${RED}❌ WARP 出口自愈未能恢复连通，请检查宿主机 UDP 出站网络限制。${PLAIN}"
+        _wh_unlock
+        unset -f _wh_unlock _wh_can_rereg _wh_mark_rereg 2>/dev/null || true
+        return 1
+    fi
+
+    if [ "$check_ai" -eq 1 ]; then
+        [ "$quiet" -eq 0 ] && echo -e "${CYAN}>>> [WARP 自愈 2/2] 正在验证 OpenAI/ChatGPT 与 Claude 出口抗封禁状态...${PLAIN}"
+        if _warp_heal_run_probe "$eng" "ai"; then
+            [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ OpenAI/ChatGPT 与 Claude 出口访问正常，无 403/429 风控！${PLAIN}"
+        else
+            [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ 检测到当前 WARP 出口触发 AI HTTP 403/429 风控限制，正在自动轮换全新设备与出口 IP (保留 WARP+ 许可证)...${PLAIN}"
+            if ! _wh_can_rereg; then
+                [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⏳ 处于重注册防抖冷却窗口内，暂缓轮换凭据。${PLAIN}"
+                _wh_unlock
+                unset -f _wh_unlock _wh_can_rereg _wh_mark_rereg 2>/dev/null || true
+                return 1
+            fi
+            if ! _warp_heal_rotate_credentials "$eng" "$quiet"; then
+                [ "$quiet" -eq 0 ] && echo -e "${RED}❌ 自动轮换 WARP 凭据失败！${PLAIN}"
+                _wh_unlock
+                unset -f _wh_unlock _wh_can_rereg _wh_mark_rereg 2>/dev/null || true
+                return 1
+            fi
+            _wh_mark_rereg
+            if _warp_heal_run_probe "$eng" "ai"; then
+                [ "$quiet" -eq 0 ] && echo -e "${GREEN}✅ WARP 出口 IP 轮换成功，OpenAI/Claude 已恢复解锁（WARP+ 许可证已完整保留）！${PLAIN}"
+            else
+                [ "$quiet" -eq 0 ] && echo -e "${YELLOW}⚠️ 已轮换全新 WARP 凭据，但目标 AI 端点仍受限，请稍后再试。${PLAIN}"
+                _wh_unlock
+                unset -f _wh_unlock _wh_can_rereg _wh_mark_rereg 2>/dev/null || true
+                return 1
+            fi
+        fi
+    fi
+
+    _wh_unlock
+    unset -f _wh_unlock _wh_can_rereg _wh_mark_rereg 2>/dev/null || true
+    return 0
+}
+
+warp_manage_watchdog() {
+    if _warp_args_want_help "$@"; then
+        warp_watchdog_print_help
+        return 0
+    fi
+
+    local action="" use_ai=0 interval="15" interval_set=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            on|enable|start) action="on"; shift ;;
+            off|disable|stop) action="off"; shift ;;
+            status|show) action="status"; shift ;;
+            --ai|-a) use_ai=1; shift ;;
+            --interval|-i)
+                if [ "$#" -lt 2 ]; then
+                    echo -e "${RED}❌ --interval 缺少分钟数参数 (5..120)！${PLAIN}" >&2
+                    return 1
+                fi
+                interval="$2"; interval_set=1; shift 2
+                ;;
+            --interval=*)
+                interval="${1#*=}"; interval_set=1; shift
+                ;;
+            *)
+                echo -e "${RED}❌ 未知参数: $1（用法: xm warp watchdog [on|off|status] [--ai] [--interval <5..120>]）${PLAIN}" >&2
+                return 1
+                ;;
+        esac
+    done
+    [ -n "$action" ] || action="status"
+
+    if [[ ! "$interval" =~ ^[0-9]+$ ]] || [ "$interval" -lt 5 ] || [ "$interval" -gt 120 ]; then
+        echo -e "${RED}❌ --interval 必须是 5 到 120 之间的整数分钟（当前输入: ${interval}）！${PLAIN}" >&2
+        return 1
+    fi
+
+    local unit_dir="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+    local svc_path="${unit_dir%/}/xray-warp-watchdog.service"
+    local tmr_path="${unit_dir%/}/xray-warp-watchdog.timer"
+    local cron_tag="# xray-xhttp-warp-watchdog"
+    local xm_bin="${XM_CTL_BIN:-/usr/local/bin/xm}"
+
+    case "$action" in
+        on)
+            local ai_flag=""
+            [ "$use_ai" -eq 1 ] && ai_flag=" --ai"
+            if is_systemd; then
+                mkdir -p "$unit_dir" 2>/dev/null || return 1
+                cat > "$svc_path" << EOF
+[Unit]
+Description=Xray WARP Egress Self-Healing Watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${xm_bin} warp heal --quiet${ai_flag}
+EOF
+                cat > "$tmr_path" << EOF
+[Unit]
+Description=Periodic Timer for Xray WARP Egress Self-Healing Watchdog (${interval}min)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=${interval}min
+RandomizedDelaySec=30
+Persistent=true
+Unit=xray-warp-watchdog.service
+
+[Install]
+WantedBy=timers.target
+EOF
+                chmod 644 "$svc_path" "$tmr_path" 2>/dev/null || true
+                if command -v crontab >/dev/null 2>&1; then
+                    local _ex_c _fl_c
+                    _ex_c=$(crontab -l 2>/dev/null || true)
+                    if printf '%s\n' "$_ex_c" | grep -qF "$cron_tag"; then
+                        _fl_c=$(printf '%s\n' "$_ex_c" | grep -vF "$cron_tag" || true)
+                        if [ -n "$_fl_c" ]; then
+                            printf '%s\n' "$_fl_c" | crontab - 2>/dev/null || true
+                        else
+                            crontab -r 2>/dev/null || true
+                        fi
+                    fi
+                fi
+                systemctl daemon-reload >/dev/null 2>&1 || true
+                systemctl enable --now xray-warp-watchdog.timer >/dev/null 2>&1 || \
+                    systemctl enable xray-warp-watchdog.timer >/dev/null 2>&1 || true
+                echo -e "${GREEN}✅ 已开启 WARP 自动自愈看门狗 (Systemd Timer: 每 ${interval} 分钟巡检$( [ "$use_ai" -eq 1 ] && printf ' + AI 403/429 自动换 IP' || true ))！${PLAIN}"
+                return 0
+            fi
+
+            if ! command -v crontab >/dev/null 2>&1; then
+                echo -e "${RED}❌ 当前环境无 Systemd 且未安装 crontab，无法配置后台定时看门狗！${PLAIN}" >&2
+                return 1
+            fi
+            local cron_sched
+            if [ "$interval" -lt 60 ]; then
+                cron_sched="*/${interval} * * * *"
+            elif [ "$interval" -eq 60 ]; then
+                cron_sched="0 * * * *"
+            elif [ "$interval" -eq 120 ]; then
+                cron_sched="0 */2 * * *"
+            else
+                cron_sched="0 * * * *"
+            fi
+            local cron_line="${cron_sched} ${xm_bin} warp heal --quiet${ai_flag} >/dev/null 2>&1 ${cron_tag} (interval=${interval}m)"
+            local cur_cron=""
+            cur_cron=$(crontab -l 2>/dev/null | grep -vF "$cron_tag" || true)
+            if [ -n "$cur_cron" ]; then
+                printf '%s\n%s\n' "$cur_cron" "$cron_line" | crontab -
+            else
+                printf '%s\n' "$cron_line" | crontab -
+            fi
+            if command -v rc-update >/dev/null 2>&1; then
+                if [ -x /etc/init.d/crond ]; then
+                    rc-update add crond default >/dev/null 2>&1 || true
+                    command -v rc-service >/dev/null 2>&1 && rc-service crond start >/dev/null 2>&1 || true
+                elif [ -x /etc/init.d/dcron ]; then
+                    rc-update add dcron default >/dev/null 2>&1 || true
+                    command -v rc-service >/dev/null 2>&1 && rc-service dcron start >/dev/null 2>&1 || true
+                fi
+            fi
+            echo -e "${GREEN}✅ 已开启 WARP 自动自愈看门狗 (Cron: 每 ${interval} 分钟巡检$( [ "$use_ai" -eq 1 ] && printf ' + AI 403/429 自动换 IP' || true ))！${PLAIN}"
+            return 0
+            ;;
+        off)
+            if is_systemd || [ -f "$tmr_path" ] || [ -f "$svc_path" ]; then
+                if command -v systemctl >/dev/null 2>&1 && is_systemd; then
+                    systemctl stop xray-warp-watchdog.timer xray-warp-watchdog.service >/dev/null 2>&1 || true
+                    systemctl disable xray-warp-watchdog.timer xray-warp-watchdog.service >/dev/null 2>&1 || true
+                fi
+                rm -f "$tmr_path" "$svc_path" 2>/dev/null || true
+                command -v systemctl >/dev/null 2>&1 && is_systemd && systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            if command -v crontab >/dev/null 2>&1; then
+                local existing filtered
+                existing=$(crontab -l 2>/dev/null || true)
+                if printf '%s\n' "$existing" | grep -qF "$cron_tag"; then
+                    filtered=$(printf '%s\n' "$existing" | grep -vF "$cron_tag" || true)
+                    if [ -n "$filtered" ]; then
+                        printf '%s\n' "$filtered" | crontab - 2>/dev/null || true
+                    else
+                        crontab -r 2>/dev/null || true
+                    fi
+                fi
+            fi
+            echo -e "${YELLOW}⏹️ 已关闭并清理 WARP 自动自愈看门狗定时任务。${PLAIN}"
+            return 0
+            ;;
+        status)
+            local wd_active=0 wd_backend="未开启" wd_int="" wd_ai="关"
+            if is_systemd && [ -f "$tmr_path" ]; then
+                if systemctl is-active --quiet xray-warp-watchdog.timer 2>/dev/null || systemctl is-enabled --quiet xray-warp-watchdog.timer 2>/dev/null; then
+                    wd_active=1
+                fi
+                wd_backend="Systemd Timer (xray-warp-watchdog.timer)"
+                wd_int=$(sed -n 's/^OnUnitActiveSec=//p' "$tmr_path" 2>/dev/null | head -n1 | tr -d ' \t\r\n')
+                grep -q -- '--ai' "$svc_path" 2>/dev/null && wd_ai="开 (--ai 403/429 自动换 IP)"
+            elif [ -f "$tmr_path" ]; then
+                wd_active=1
+                wd_backend="Systemd Timer 文件已就绪"
+                wd_int=$(sed -n 's/^OnUnitActiveSec=//p' "$tmr_path" 2>/dev/null | head -n1 | tr -d ' \t\r\n')
+                grep -q -- '--ai' "$svc_path" 2>/dev/null && wd_ai="开 (--ai 403/429 自动换 IP)"
+            elif command -v crontab >/dev/null 2>&1; then
+                local c_entry=""
+                c_entry=$(crontab -l 2>/dev/null | grep -F "$cron_tag" | head -n1 || true)
+                if [ -n "$c_entry" ]; then
+                    wd_active=1
+                    wd_backend="Cron 定时任务"
+                    wd_int=$(printf '%s' "$c_entry" | sed -nE 's/.*interval=([0-9]+m).*/\1/p')
+                    [ -n "$wd_int" ] || wd_int=$(printf '%s' "$c_entry" | awk '{print $1}')
+                    printf '%s' "$c_entry" | grep -q -- '--ai' && wd_ai="开 (--ai 403/429 自动换 IP)"
+                fi
+            fi
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "${GREEN}          WARP 无人值守自愈看门狗状态             ${PLAIN}"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            if [ "$wd_active" -eq 1 ]; then
+                echo -e "  运行状态 : ${GREEN}已开启 (ACTIVE)${PLAIN}"
+                echo -e "  调度引擎 : ${CYAN}${wd_backend}${PLAIN}"
+                echo -e "  巡检周期 : ${CYAN}${wd_int:-15min}${PLAIN}"
+                echo -e "  AI 防封  : ${CYAN}${wd_ai}${PLAIN}"
+            else
+                echo -e "  运行状态 : ${YELLOW}未开启 (DISABLED)${PLAIN}"
+                echo -e "  开启命令 : ${GREEN}xm warp watchdog on [--ai] [--interval 15]${PLAIN}"
+            fi
+            echo -e "${BLUE}==================================================${PLAIN}"
+            return 0
+            ;;
+    esac
+}
+
 warp_interactive_menu() {
     local cli eng choice=""
     while true; do
@@ -2290,8 +2934,10 @@ warp_interactive_menu() {
             echo -e "  ${GREEN}8.${PLAIN} 查看设备注册 ID 与凭据摘要 (info)"
             echo -e "  ${GREEN}9.${PLAIN} 无损切换 WARP 出站引擎 [wg <-> warp-cli] (mode)"
             echo -e "  ${GREEN}10.${PLAIN} 重载 Xray WireGuard 连接 (restart)"
+            echo -e "  ${GREEN}11.${PLAIN} 一键自愈断流端口 / AI 403 风控自动换 IP (heal)"
+            echo -e "  ${GREEN}12.${PLAIN} 配置后台无人值守定时自愈看门狗 (watchdog)"
             echo -e "  ${YELLOW}0.${PLAIN} 返回主菜单"
-            read_tty -r -p "请输入选项 [0-10]: " choice || return 0
+            read_tty -r -p "请输入选项 [0-12]: " choice || return 0
             choice=$(printf '%s' "$choice" | tr -d ' \t\r\n')
             case "$choice" in
                 1) warp_show_wg_status ;;
@@ -2304,8 +2950,27 @@ warp_interactive_menu() {
                 8) warp_show_info_details || true ;;
                 9) warp_manage_mode || true ;;
                 10) declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only || true ;;
+                11)
+                    local _ha=""
+                    read_tty -r -p "是否同时检测 OpenAI/Claude 403/429 风控并自动换 IP？[Y/n]: " _ha || _ha="y"
+                    if [[ "$_ha" == "n" || "$_ha" == "N" ]]; then
+                        warp_self_heal || true
+                    else
+                        warp_self_heal --ai || true
+                    fi
+                    ;;
+                12)
+                    warp_manage_watchdog status || true
+                    local _wa=""
+                    read_tty -r -p "请输入看门狗操作 [1=开启(含AI自愈), 2=开启(仅连通性), 3=关闭, 回车取消]: " _wa || continue
+                    case "$_wa" in
+                        1) warp_manage_watchdog on --ai || true ;;
+                        2) warp_manage_watchdog on || true ;;
+                        3) warp_manage_watchdog off || true ;;
+                    esac
+                    ;;
                 0|"") return 0 ;;
-                *) echo -e "${RED}输入无效，请输入 0-10！${PLAIN}" ;;
+                *) echo -e "${RED}输入无效，请输入 0-12！${PLAIN}" ;;
             esac
         elif [ "$eng" = "client" ] && [ -n "$cli" ]; then
             local cur_st cur_p
@@ -2327,8 +2992,10 @@ warp_interactive_menu() {
             echo -e "  ${GREEN}9.${PLAIN} 开关开机自动连接服务 (autostart)"
             echo -e "  ${GREEN}10.${PLAIN} 查看设备注册信息与 warp-svc 日志 (info / logs)"
             echo -e "  ${GREEN}11.${PLAIN} 无 GUI 精简升级官方 cloudflare-warp (update)"
+            echo -e "  ${GREEN}12.${PLAIN} 一键自愈断流连接 / AI 403 风控自动换 IP (heal)"
+            echo -e "  ${GREEN}13.${PLAIN} 配置后台无人值守定时自愈看门狗 (watchdog)"
             echo -e "  ${YELLOW}0.${PLAIN} 返回主菜单"
-            read_tty -r -p "请输入选项 [0-11]: " choice || return 0
+            read_tty -r -p "请输入选项 [0-13]: " choice || return 0
             choice=$(printf '%s' "$choice" | tr -d ' \t\r\n')
             case "$choice" in
                 1) manage_warp status || true ;;
@@ -2361,8 +3028,19 @@ warp_interactive_menu() {
                     manage_warp logs 30 || true
                     ;;
                 11) manage_warp update || true ;;
+                12) warp_self_heal --ai || true ;;
+                13)
+                    warp_manage_watchdog status || true
+                    local _cwa=""
+                    read_tty -r -p "请输入看门狗操作 [1=开启(含AI自愈), 2=开启(仅连通性), 3=关闭, 回车取消]: " _cwa || continue
+                    case "$_cwa" in
+                        1) warp_manage_watchdog on --ai || true ;;
+                        2) warp_manage_watchdog on || true ;;
+                        3) warp_manage_watchdog off || true ;;
+                    esac
+                    ;;
                 0|"") return 0 ;;
-                *) echo -e "${RED}输入无效，请输入 0-11！${PLAIN}" ;;
+                *) echo -e "${RED}输入无效，请输入 0-13！${PLAIN}" ;;
             esac
         else
             echo -e "${BLUE}==================================================${PLAIN}"
@@ -2393,6 +3071,20 @@ manage_warp_wg() {
 }
 
 manage_warp() {
+    case "${1:-}" in
+        heal|self-heal|fix)
+            if _warp_args_want_help "$@"; then
+                warp_heal_print_help
+                return 0
+            fi
+            ;;
+        watchdog|wd|timer)
+            if _warp_args_want_help "$@"; then
+                warp_watchdog_print_help
+                return 0
+            fi
+            ;;
+    esac
     if _warp_args_want_help "$@"; then
         warp_print_help
         return 0
@@ -2431,6 +3123,14 @@ manage_warp() {
             ;;
         test|check|unlock)
             warp_test_egress "$@"
+            return $?
+            ;;
+        heal|self-heal|fix)
+            warp_self_heal "$@"
+            return $?
+            ;;
+        watchdog|wd|timer)
+            warp_manage_watchdog "$@"
             return $?
             ;;
         status|show)
