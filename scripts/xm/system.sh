@@ -1754,6 +1754,15 @@ _doctor_resolve_acme_bin() {
     return 1
 }
 
+_doctor_has_active_acme_cron() {
+    command -v crontab >/dev/null 2>&1 || return 1
+    crontab -l 2>/dev/null | awk '
+        /^[[:space:]]*#/ { next }
+        /acme\.sh/ && /--cron/ { found = 1; exit 0 }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
 _doctor_check_sni_sync() {
     local cert_f="$1" exp_bool="false" bad_tags=""
     [ -f "$CONFIG" ] && [ -f "$cert_f" ] && command -v jq >/dev/null 2>&1 || return 0
@@ -2427,9 +2436,13 @@ manage_doctor() {
                 fi
             fi
 
-            local timer_missing4=0 u_dir4="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}" acme_bin4=""
+            local timer_missing4=0 has_acme_cron4=0 cron_covers_domain4=0
+            local u_dir4="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}" acme_bin4=""
             acme_bin4=$(_doctor_resolve_acme_bin || true)
             if [ -n "$acme_bin4" ]; then
+                if _doctor_has_active_acme_cron; then
+                    has_acme_cron4=1
+                fi
                 if is_systemd || [ -n "${XM_SYSTEMD_DIR:-}${XM_SYSTEMD_UNIT_DIR:-}" ]; then
                     if [ ! -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
                         timer_missing4=1
@@ -2449,6 +2462,10 @@ manage_doctor() {
                         fx4="true"
                     fi
                 fi
+            fi
+
+            if [ "$timer_missing4" -eq 1 ] && [ "$is_short4" -eq 0 ] && [ "$has_acme_cron4" -eq 1 ] && _system_cert_has_dns_san "$cert4"; then
+                cron_covers_domain4=1
             fi
 
             if [ "$do_fix" -eq 1 ] && [ "$need_renew4" -gt 0 ] && [ -n "$acme_bin4" ]; then
@@ -2510,8 +2527,12 @@ manage_doctor() {
                     fi
                     _tls_hints+=("运行 xm cert renew 检查续期")
                 fi
-                if [ "$timer_missing4" -eq 1 ]; then
-                    _tls_warns+=("尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)")
+                if [ "$timer_missing4" -eq 1 ] && [ "$cron_covers_domain4" -eq 0 ]; then
+                    if [ "$is_short4" -eq 1 ]; then
+                        _tls_warns+=("短期 IP 证书尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)")
+                    else
+                        _tls_warns+=("尚未启用 6 小时自动续期定时器 (xray-cert-renew.timer)")
+                    fi
                     _tls_hints+=("执行 xm doctor --fix 自动部署并启用续期定时器")
                 fi
                 if [ "$sni_desync4" -eq 1 ]; then
@@ -2533,10 +2554,15 @@ manage_doctor() {
                         hint4+="${hint4:+；}${_th}"
                     done
                 else
-                    local sni_state4="false"
+                    local sni_state4="false" renew_note4=""
                     if _system_cert_has_dns_san "$cert4"; then sni_state4="true"; fi
+                    if [ "$cron_covers_domain4" -eq 1 ]; then
+                        renew_note4="，续期: acme.sh cron 已就绪"
+                    elif [ -n "$acme_bin4" ] && [ "$timer_missing4" -eq 0 ] && [ -f "${u_dir4%/}/xray-cert-renew.timer" ]; then
+                        renew_note4="，续期: xray-cert-renew.timer 已就绪"
+                    fi
                     st4="ok"
-                    det4="公私钥匹配，证书有效 (剩余 ${d4} 天 ${h4} 小时，rejectUnknownSni=${sni_state4})"
+                    det4="公私钥匹配，证书有效 (剩余 ${d4} 天 ${h4} 小时，rejectUnknownSni=${sni_state4}${renew_note4})"
                 fi
             fi
         fi
