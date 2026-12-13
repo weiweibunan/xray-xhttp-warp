@@ -1,6 +1,44 @@
 #!/bin/bash
 # xm 模块: 分流路由管理引擎与宿主机 IPv4/IPv6 协议栈自适应
 
+: "${RED:=\033[31m}"
+: "${GREEN:=\033[32m}"
+: "${YELLOW:=\033[33m}"
+: "${BLUE:=\033[34m}"
+: "${CYAN:=\033[36m}"
+: "${PLAIN:=\033[0m}"
+: "${XRAY_BIN:=/usr/local/bin/xray}"
+: "${XRAY_ASSET_DIR:=/usr/local/share/xray}"
+: "${CONFIG:=/etc/xray/config.json}"
+
+if ! declare -F read_tty >/dev/null 2>&1; then
+    read_tty() {
+        if [ ! -t 0 ] && ( : </dev/tty ) 2>/dev/null; then
+            read "$@" </dev/tty
+        else
+            read "$@"
+        fi
+    }
+fi
+
+if ! declare -F is_systemd >/dev/null 2>&1; then
+    is_systemd() {
+        [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
+    }
+fi
+
+if ! declare -F xm_has_kernel_ipv6 >/dev/null 2>&1; then
+    xm_has_kernel_ipv6() {
+        [ -f /proc/net/if_inet6 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" != "1" ]
+    }
+fi
+
+if ! declare -F xm_get_xray_listen_addr >/dev/null 2>&1; then
+    xm_get_xray_listen_addr() {
+        xm_has_kernel_ipv6 && printf '::' || printf '0.0.0.0'
+    }
+fi
+
 route_normalize_target() {
     local raw="${1:-}"
     case "$raw" in
@@ -575,7 +613,7 @@ route_add() {
     if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
         if ! jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag)' "$CONFIG" >/dev/null 2>&1; then
             echo -e "${RED}❌ 当前配置缺少出站 [${target}]！${PLAIN}"
-            echo -e "${YELLOW}💡 若当前为旧版配置文件，请执行 'xm reinstall' 一键保持参数重装，即可自动升级为最新配置结构。${PLAIN}"
+            echo -e "${YELLOW}💡 若需使用 WARP 分流出口，请先执行 'xm warp mode wg' 一键开启内置 WireGuard（或执行 'xm reinstall' 升级旧配置）。${PLAIN}"
             return 1
         fi
     fi
@@ -756,7 +794,7 @@ route_combo() {
     if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
         if ! jq -e --arg tag "$target" '.outbounds[]? | select(.tag == $tag)' "$CONFIG" >/dev/null 2>&1; then
             echo -e "${RED}❌ 当前配置缺少出站 [${target}]！${PLAIN}"
-            echo -e "${YELLOW}💡 若当前为旧版配置文件，请执行 'xm reinstall' 一键保持参数重装，即可自动升级为最新配置结构。${PLAIN}"
+            echo -e "${YELLOW}💡 若需使用 WARP 分流出口，请先执行 'xm warp mode wg' 一键开启内置 WireGuard（或执行 'xm reinstall' 升级旧配置）。${PLAIN}"
             return 1
         fi
     fi
@@ -2134,11 +2172,14 @@ JQ
         default)
             desc="恢复出厂洁净标准分流规则"
             jq_prog='
-    ([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))]) as $auto_rules
-    | (([(.outbounds // [])[].tag] | index("warp-ipv6-out")) != null) as $has_w6
+    ([(.outbounds // [])[].tag]) as $valid_outs
+    | ([(.routing.rules // [])[] | select(((.ruleTag // "") | startswith("auto-ipstack-")) and ((.outboundTag as $ot | ($valid_outs | index($ot))) != null))]) as $raw_auto
+    | (if ($raw_auto | length) == 2 then $raw_auto else [] end) as $auto_rules
+    | (($valid_outs | index("warp-ipv6-out")) != null) as $has_w6
+    | (($valid_outs | index("block")) != null) as $has_blk
     | .routing.domainStrategy = (if ($auto_rules | length) > 0 then "IPIfNonMatch" else "AsIs" end)
     | .routing.rules = (
-        [{"type":"field","outboundTag":"block","ip":["geoip:private"]}]
+        (if $has_blk then [{"type":"field","outboundTag":"block","ip":["geoip:private"]}] else [] end)
         + (if $has_w6 then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
         + (if ($auto_rules | length) > 0 then $auto_rules else [{"type":"field","outboundTag":"direct","network":"tcp,udp"}] end)
       )
@@ -2219,6 +2260,10 @@ manage_routes() {
             route_adapt_stack "${1:-auto}"
             ;;
         "")
+            if [ ! -f "$CONFIG" ]; then
+                echo -e "${RED}❌ 未找到 Xray 配置文件 ($CONFIG)，当前可能为仅 WARP 客户端模式，请先安装 Xray 后再配置路由分流！${PLAIN}"
+                return 1
+            fi
             while true; do
                 echo ""
                 route_list || true

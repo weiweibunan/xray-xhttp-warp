@@ -129,11 +129,11 @@ ech_derive_config_list() {
 
 ech_validate_outer_sni() {
     local sni="$1"
-    sni=$(echo "$sni" | tr -d ' \t\r\n"'\''' | tr '[:upper:]' '[:lower:]')
+    sni=$(printf '%s' "$sni" | tr -d ' \t\r\n"'\''' | tr '[:upper:]' '[:lower:]')
     if [[ ! "$sni" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
         return 1
     fi
-    echo "$sni"
+    printf '%s\n' "$sni"
 }
 
 ech_generate_pair() {
@@ -255,6 +255,13 @@ ech_apply_inbound_keys() {
             ;;
         hy2)
             if ! jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
+                if [ "$action" != "on" ]; then
+                    load_ech_meta
+                    HY2_ECH_DISABLED="1"
+                    save_ech_meta
+                    echo -e "${GREEN}✅ 当前尚未开启 Hysteria2 节点，已预设关闭 Hysteria2 TLS ECH（后续开启 Hy2 时将保持关闭）。${PLAIN}"
+                    return 0
+                fi
                 echo -e "${YELLOW}⚠️ 当前尚未开启 Hysteria2 节点，请先执行 ${CYAN}xm hy2 enable${YELLOW} 开启节点后再开启 ECH！${PLAIN}"
                 return 1
             fi
@@ -325,6 +332,18 @@ ech_apply_inbound_keys() {
     if [ "$action" = "on" ]; then
         echo -e "${GREEN}✅ 已开启 ${mode_label} TLS ECH（外层公开 SNI: ${_ECH_GEN_SNI}，非 ECH 连接仍向下兼容）！${PLAIN}"
         echo -e "  客户端 ECHConfigList: ${CYAN}${_ECH_GEN_CFG}${PLAIN}"
+        local _chk_cert="" _chk_sni=""
+        if [ "$mode" = "hy2" ]; then
+            _chk_cert=$(_ech_get_inbound_field_safe "hysteria2-in" "cert")
+        else
+            _chk_cert=$(_ech_get_inbound_field_safe "$(_ech_resolve_direct_tcp_tag)" "cert")
+        fi
+        if [ -n "$_chk_cert" ] && [ -f "$_chk_cert" ]; then
+            _chk_sni=$(_ech_extract_sni_safe "$_chk_cert")
+            if [[ "$_chk_sni" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ "$_chk_sni" == *:* ]]; then
+                echo -e "  ${YELLOW}ℹ️ 提示: 当前入站使用裸 IP 证书 (${_chk_sni})，RFC 6066 不支持裸 IP 内层 SNI；服务端保持兼容，签发域名证书后分享链接将自动附带 &ech=。${PLAIN}"
+            fi
+        fi
     else
         echo -e "${GREEN}✅ 已关闭 ${mode_label} TLS ECH（节点已恢复普通 TLS 握手）！${PLAIN}"
     fi
@@ -332,18 +351,18 @@ ech_apply_inbound_keys() {
 
 ech_validate_client_cfg() {
     local val="$1"
-    val=$(echo "$val" | tr -d ' \t\r\n"'\''')
+    val=$(printf '%s' "$val" | tr -d ' \t\r\n"'\''')
     [ -n "$val" ] || return 1
     if [[ "$val" =~ ^[^[:space:]\"\'#]+$ ]]; then
         if [[ "$val" == *"://"* ]]; then
             local url_part="${val#*+}"
             if [[ "$url_part" =~ ^(https|http|udp|h2c):// ]]; then
-                echo "$val"
+                printf '%s\n' "$val"
                 return 0
             fi
             return 1
         elif printf '%s' "$val" | base64 -d >/dev/null 2>&1; then
-            echo "$val"
+            printf '%s\n' "$val"
             return 0
         fi
     fi
@@ -1194,6 +1213,11 @@ ech_parse_sni_opt() {
 }
 
 ech_menu() {
+    load_tunnel_meta
+    if [ "$TUNNEL_MODE" != "1" ] && [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先完成 Xray 安装！${PLAIN}"
+        return 1
+    fi
     while true; do
         echo ""
         load_tunnel_meta
@@ -1399,13 +1423,21 @@ manage_ech() {
             case "$act" in
                 on|enable)
                     ech_parse_sni_opt "$@" || return 1
-                    [ "$TUNNEL_MODE" != "1" ] && ech_apply_inbound_keys direct on "$_ECH_OPT_SNI" || true
+                    load_ech_meta
+                    [ "$TUNNEL_MODE" != "1" ] && DIRECT_ECH_DISABLED="0"
+                    HY2_ECH_DISABLED="0"
+                    save_ech_meta
+                    [ "$TUNNEL_MODE" != "1" ] && [ -f "$CONFIG" ] && ech_apply_inbound_keys direct on "$_ECH_OPT_SNI" || true
                     if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
                         ech_apply_inbound_keys hy2 on "$_ECH_OPT_SNI" || true
                     fi
                     ech_set_cdn on
                     ;;
                 off|disable)
+                    load_ech_meta
+                    [ "$TUNNEL_MODE" != "1" ] && DIRECT_ECH_DISABLED="1"
+                    HY2_ECH_DISABLED="1"
+                    save_ech_meta
                     [ "$TUNNEL_MODE" != "1" ] && ech_is_direct_enabled && ech_apply_inbound_keys direct off || true
                     ech_is_hy2_enabled && ech_apply_inbound_keys hy2 off || true
                     ech_set_cdn off

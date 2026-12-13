@@ -362,6 +362,42 @@ cf_iter_cdn_endpoints() {
     fi
 }
 
+_core_uri_encode() {
+    if declare -F ech_uri_encode >/dev/null 2>&1; then
+        ech_uri_encode "${1:-}"
+        return $?
+    fi
+    local raw="${1:-}"
+    [ -n "$raw" ] || return 0
+    if command -v jq >/dev/null 2>&1; then
+        jq -rn --arg v "$raw" '$v|@uri' | tr -d '\r\n'
+    else
+        printf '%s' "$raw" | LC_ALL=C od -An -vtu1 2>/dev/null | LC_ALL=C awk '
+            {
+                for (i = 1; i <= NF; i++) {
+                    c = $i + 0
+                    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126) {
+                        printf "%c", c
+                    } else {
+                        printf "%%%02X", c
+                    }
+                }
+            }
+            END { printf "\n" }
+        '
+    fi
+}
+
+_core_get_inbound_ech_keys() {
+    if declare -F ech_get_inbound_keys >/dev/null 2>&1; then
+        ech_get_inbound_keys "$1"
+        return $?
+    fi
+    local tag="$1"
+    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 0
+    jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.echServerKeys // empty' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 || true
+}
+
 _build_cf_tunnel_vless_uri() {
     local uuid="$1" endpoint="$2" domain="$3" raw_path="$4" ech_qs="${5:-}" remark="${6:-XHTTP-CF-Tunnel-优选}"
     [ -n "$uuid" ] || return 1
@@ -370,8 +406,8 @@ _build_cf_tunnel_vless_uri() {
     ep_norm=$(_cf_normalize_single_cdn_endpoint "$endpoint" "443") || return 1
     [ -z "$raw_path" ] && raw_path="/${uuid}-xc"
     [[ "$raw_path" == /* ]] || raw_path="/${raw_path}"
-    path_enc=$(ech_uri_encode "$raw_path" | sed 's/%2F/\//gi')
-    dom_enc=$(ech_uri_encode "$domain")
+    path_enc=$(_core_uri_encode "$raw_path" | sed 's/%2F/\//gi')
+    dom_enc=$(_core_uri_encode "$domain")
     printf 'vless://%s@%s?encryption=none&security=tls&sni=%s&host=%s&type=xhttp&path=%s&mode=auto%s#%s\n' \
         "$uuid" "$ep_norm" "$dom_enc" "$dom_enc" "$path_enc" "$ech_qs" "$remark"
 }
@@ -430,15 +466,17 @@ compute_sha256() {
     fi
 }
 
-get_inbound_field() {
+_get_single_inbound_field() {
     local tag="$1"
     local field="$2"
+    [ -f "$CONFIG" ] || return 0
     if command -v jq >/dev/null 2>&1; then
         case "$field" in
-            port) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .port // empty' "$CONFIG" 2>/dev/null | head -n1 ;;
-            path) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.xhttpSettings.path // empty' "$CONFIG" 2>/dev/null | head -n1 ;;
-            cert) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.certificates[0].certificateFile // empty' "$CONFIG" 2>/dev/null | head -n1 ;;
-            uuid) jq -r '(.inbounds // [])[] | (.settings.clients // [])[] | .id // empty' "$CONFIG" 2>/dev/null | grep -E '^[0-9a-fA-F-]{36}$' | head -n1 ;;
+            port) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .port // empty' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 ;;
+            path) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.xhttpSettings.path // empty' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 ;;
+            cert) jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.certificates[0].certificateFile // empty' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 ;;
+            key)  jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.certificates[0].keyFile // empty' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 ;;
+            uuid) jq -r '(.inbounds // [])[] | select((.protocol // "") == "vless" or (.settings.clients? != null)) | (.settings.clients // [])[] | .id // empty' "$CONFIG" 2>/dev/null | tr -d '\r' | grep -E '^[0-9a-fA-F-]{36}$' | head -n1 || true ;;
         esac
     else
         case "$field" in
@@ -446,7 +484,10 @@ get_inbound_field() {
                 grep -oE '"id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]{36}"' "$CONFIG" 2>/dev/null | head -n1 | grep -oE '[0-9a-fA-F-]{36}' || true
                 ;;
             cert)
-                grep -oE '"certificateFile"[[:space:]]*:[[:space:]]*"[^"]+"' "$CONFIG" 2>/dev/null | head -n1 | cut -d'"' -f4 || true
+                grep -oE '"certificateFile"[[:space:]]*:[[:space:]]*"[^"]+"' "$CONFIG" 2>/dev/null | head -n1 | cut -d'"' -f4 | tr -d '\r' || true
+                ;;
+            key)
+                grep -oE '"keyFile"[[:space:]]*:[[:space:]]*"[^"]+"' "$CONFIG" 2>/dev/null | head -n1 | cut -d'"' -f4 | tr -d '\r' || true
                 ;;
             port)
                 awk -v tag="\"$tag\"" '
@@ -470,7 +511,7 @@ get_inbound_field() {
                         }
                         if ($0 ~ /"tag"[[:space:]]*:/) { exit }
                     }
-                ' "$CONFIG" 2>/dev/null
+                ' "$CONFIG" 2>/dev/null | tr -d '\r'
                 ;;
             path)
                 awk -v tag="\"$tag\"" '
@@ -496,10 +537,27 @@ get_inbound_field() {
                         }
                         if ($0 ~ /"tag"[[:space:]]*:/) { exit }
                     }
-                ' "$CONFIG" 2>/dev/null
+                ' "$CONFIG" 2>/dev/null | tr -d '\r'
                 ;;
         esac
     fi
+}
+
+get_inbound_field() {
+    local tag="$1"
+    local field="$2"
+    local res=""
+    res=$(_get_single_inbound_field "$tag" "$field")
+    if [ -z "$res" ] && [ "$tag" = "xhttp-cdn-443-in" ]; then
+        res=$(_get_single_inbound_field "xhttp-direct-in" "$field")
+    fi
+    printf '%s' "$res"
+}
+
+_core_is_only_warp_mode() {
+    local u_dir="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}"
+    [ ! -f "$CONFIG" ] && command -v warp-cli >/dev/null 2>&1 && \
+        [ ! -f "${u_dir%/}/xray.service" ] && [ ! -f "/etc/init.d/xray" ] && [ ! -f "$TUNNEL_CONF" ]
 }
 
 _CACHED_PUBLIC_IP=""
@@ -598,7 +656,25 @@ extract_sni_from_cert() {
 }
 
 show_info() {
+    case "${1:-}" in
+        help|-h|--help)
+            echo "用法: xm info"
+            return 0
+            ;;
+    esac
     if [ ! -f "$CONFIG" ]; then
+        if _core_is_only_warp_mode; then
+            local _wport="40000"
+            if declare -F warp_detect_socks_port >/dev/null 2>&1; then
+                _wport=$(warp_detect_socks_port "" "$(command -v warp-cli || true)" 2>/dev/null || echo "40000")
+            fi
+            echo -e "${BLUE}==================================================${PLAIN}"
+            echo -e "  运行模式      : ${CYAN}仅安装官方 Cloudflare WARP 本地代理模式 (Only-WARP)${PLAIN}"
+            echo -e "  本地 SOCKS5   : ${GREEN}127.0.0.1:${_wport}${PLAIN}"
+            echo -e "  管理命令      : ${CYAN}xm warp${PLAIN} (状态/测速/换IP/自愈)"
+            echo -e "${BLUE}==================================================${PLAIN}"
+            return 0
+        fi
         echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先安装 Xray！${PLAIN}"
         return 1
     fi
@@ -656,7 +732,7 @@ show_info() {
 
         local cf_ech_qs="" cf_ech_state="${YELLOW}未开启${PLAIN}"
         if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
-            cf_ech_qs="&ech=$(ech_uri_encode "$CF_ECH_CONFIG")"
+            cf_ech_qs="&ech=$(_core_uri_encode "$CF_ECH_CONFIG")"
             cf_ech_state="${GREEN}已开启${PLAIN} (${CYAN}${CF_ECH_CONFIG}${PLAIN})"
         fi
 
@@ -735,7 +811,7 @@ show_info() {
         cdn_sni=$(format_host_for_url "$sni_eff")
     else
         local sni_enc
-        sni_enc=$(ech_uri_encode "$sni_eff")
+        sni_enc=$(_core_uri_encode "$sni_eff")
         dir_sni_qs="&sni=${sni_enc}&host=${sni_enc}"
         cdn_sni="$sni_enc"
     fi
@@ -751,8 +827,8 @@ show_info() {
     [ -z "$port_xc" ] && port_xc=443
 
     local path_h3_enc path_xc_enc
-    path_h3_enc=$(ech_uri_encode "$path_h3" | sed 's/%2F/\//gi')
-    path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
+    path_h3_enc=$(_core_uri_encode "$path_h3" | sed 's/%2F/\//gi')
+    path_xc_enc=$(_core_uri_encode "$path_xc" | sed 's/%2F/\//gi')
 
     local path_xt port_xt
     path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
@@ -762,36 +838,41 @@ show_info() {
     local direct_tcp_ech_qs="" direct_h3_ech_qs="" cf_ech_qs=""
     local ech_dir_txt="${YELLOW}关闭${PLAIN}" ech_hy2_txt="${YELLOW}关闭${PLAIN}" ech_cf_txt="${YELLOW}关闭${PLAIN}"
 
-    tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
-    h3_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
+    tcp_ech_keys=$(_core_get_inbound_ech_keys "xhttp-cdn-443-in")
+    [ -z "$tcp_ech_keys" ] && tcp_ech_keys=$(_core_get_inbound_ech_keys "xhttp-direct-in")
+    h3_ech_keys=$(_core_get_inbound_ech_keys "xhttp-h3-in")
     if [ "$is_ip_cert" -eq 1 ]; then
         direct_tcp_ech_qs=""
         direct_h3_ech_qs=""
         ech_dir_txt="${YELLOW}IP证书免ECH${PLAIN}"
     else
-        if [ -n "$tcp_ech_keys" ]; then
+        if [ -n "$tcp_ech_keys" ] && declare -F ech_derive_config_list >/dev/null 2>&1; then
             tcp_ech_cfg=$(ech_derive_config_list "$tcp_ech_keys" 2>/dev/null || true)
-            [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(ech_uri_encode "$tcp_ech_cfg")"
+            [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(_core_uri_encode "$tcp_ech_cfg")"
         fi
         if [ -n "$h3_ech_keys" ]; then
             if [ "$h3_ech_keys" = "$tcp_ech_keys" ] && [ -n "$tcp_ech_cfg" ]; then
                 h3_ech_cfg="$tcp_ech_cfg"
-            else
+            elif declare -F ech_derive_config_list >/dev/null 2>&1; then
                 h3_ech_cfg=$(ech_derive_config_list "$h3_ech_keys" 2>/dev/null || true)
             fi
-            [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
+            [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(_core_uri_encode "$h3_ech_cfg")"
         fi
         if [ -n "$tcp_ech_cfg" ] || [ -n "$h3_ech_cfg" ]; then
             ech_dir_txt="${GREEN}开启${PLAIN}"
         fi
     fi
     if command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
-        ech_is_hy2_enabled && ech_hy2_txt="${GREEN}开启${PLAIN}"
+        if declare -F ech_is_hy2_enabled >/dev/null 2>&1; then
+            ech_is_hy2_enabled && ech_hy2_txt="${GREEN}开启${PLAIN}"
+        elif [ -n "$(_core_get_inbound_ech_keys "hysteria2-in")" ]; then
+            ech_hy2_txt="${GREEN}开启${PLAIN}"
+        fi
     else
         ech_hy2_txt="${CYAN}未建节点${PLAIN}"
     fi
     if [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
-        cf_ech_qs="&ech=$(ech_uri_encode "$CF_ECH_CONFIG")"
+        cf_ech_qs="&ech=$(_core_uri_encode "$CF_ECH_CONFIG")"
         ech_cf_txt="${GREEN}开启${PLAIN}"
     fi
 
@@ -861,11 +942,14 @@ show_info() {
             echo -e "  ${RED}⚠️ 附加隧道尚未绑定合法域名 (${CF_TUNNEL_DOMAIN:-未设置})，请运行 'xm 8' 更新绑定域名以生成有效隧道节点！${PLAIN}"
         fi
     fi
-    local hy2_uri hy2_port
-    hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
+    local hy2_uri="" hy2_port=""
+    if declare -F hy2_build_share_uri >/dev/null 2>&1; then
+        hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
+    fi
     if [ -n "$hy2_uri" ]; then
         hy2_port=$(get_inbound_field "hysteria2-in" "port")
-        hy2_get_current_cc_info
+        local _HY2_CUR_BADGE="BBR"
+        declare -F hy2_get_current_cc_info >/dev/null 2>&1 && hy2_get_current_cc_info
         echo -e "--------------------------------------------------"
         echo -e "${GREEN}⚡ 附加节点：【Hysteria2 - UDP 加速 (${hy2_port:-18443}/udp)】${PLAIN}(当前: ${CYAN}${_HY2_CUR_BADGE}${PLAIN} / 防断流抗丢包 / 共用分流规则)"
         echo -e "${YELLOW}${hy2_uri}${PLAIN}"
@@ -884,7 +968,7 @@ collect_share_uris() {
     uuid=$(get_inbound_field "" "uuid")
     [ -n "$uuid" ] || return 1
     if [ "$no_ech" != "1" ] && [ "$CF_ECH_ENABLED" = "1" ] && [ -n "$CF_ECH_CONFIG" ]; then
-        cf_ech_qs="&ech=$(ech_uri_encode "$CF_ECH_CONFIG")"
+        cf_ech_qs="&ech=$(_core_uri_encode "$CF_ECH_CONFIG")"
     fi
 
     if [ "$TUNNEL_MODE" = "1" ]; then
@@ -936,7 +1020,7 @@ collect_share_uris() {
         cdn_sni=$(format_host_for_url "$sni_eff")
     else
         local sni_enc
-        sni_enc=$(ech_uri_encode "$sni_eff")
+        sni_enc=$(_core_uri_encode "$sni_eff")
         dir_sni_qs="&sni=${sni_enc}&host=${sni_enc}"
         cdn_sni="$sni_enc"
     fi
@@ -948,24 +1032,25 @@ collect_share_uris() {
     path_xt=$(get_inbound_field "xhttp-tunnel-in" "path")
 
     local path_h3_enc path_xc_enc
-    path_h3_enc=$(ech_uri_encode "$path_h3" | sed 's/%2F/\//gi')
-    path_xc_enc=$(ech_uri_encode "$path_xc" | sed 's/%2F/\//gi')
+    path_h3_enc=$(_core_uri_encode "$path_h3" | sed 's/%2F/\//gi')
+    path_xc_enc=$(_core_uri_encode "$path_xc" | sed 's/%2F/\//gi')
 
     local tcp_ech_keys h3_ech_keys tcp_ech_cfg="" h3_ech_cfg="" direct_tcp_ech_qs="" direct_h3_ech_qs=""
     if [ "$no_ech" != "1" ] && [ "$is_ip_cert" -eq 0 ]; then
-        tcp_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
-        h3_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
-        if [ -n "$tcp_ech_keys" ]; then
+        tcp_ech_keys=$(_core_get_inbound_ech_keys "xhttp-cdn-443-in")
+        [ -z "$tcp_ech_keys" ] && tcp_ech_keys=$(_core_get_inbound_ech_keys "xhttp-direct-in")
+        h3_ech_keys=$(_core_get_inbound_ech_keys "xhttp-h3-in")
+        if [ -n "$tcp_ech_keys" ] && declare -F ech_derive_config_list >/dev/null 2>&1; then
             tcp_ech_cfg=$(ech_derive_config_list "$tcp_ech_keys" 2>/dev/null || true)
-            [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(ech_uri_encode "$tcp_ech_cfg")"
+            [ -n "$tcp_ech_cfg" ] && direct_tcp_ech_qs="&ech=$(_core_uri_encode "$tcp_ech_cfg")"
         fi
         if [ -n "$h3_ech_keys" ]; then
             if [ "$h3_ech_keys" = "$tcp_ech_keys" ] && [ -n "$tcp_ech_cfg" ]; then
                 h3_ech_cfg="$tcp_ech_cfg"
-            else
+            elif declare -F ech_derive_config_list >/dev/null 2>&1; then
                 h3_ech_cfg=$(ech_derive_config_list "$h3_ech_keys" 2>/dev/null || true)
             fi
-            [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(ech_uri_encode "$h3_ech_cfg")"
+            [ -n "$h3_ech_cfg" ] && direct_h3_ech_qs="&ech=$(_core_uri_encode "$h3_ech_cfg")"
         fi
     fi
 
@@ -997,8 +1082,10 @@ collect_share_uris() {
             done
         fi
     fi
-    local hy2_uri
-    hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
+    local hy2_uri=""
+    if declare -F hy2_build_share_uri >/dev/null 2>&1; then
+        hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
+    fi
     if [ -n "$hy2_uri" ]; then
         if [ "$no_ech" = "1" ]; then
             hy2_uri=$(printf '%s\n' "$hy2_uri" | sed -E 's/\?ech=[^&#]*&/?/; s/\?ech=[^&#]*(#|$)/\1/; s/&ech=[^&#]*//g')
@@ -1411,6 +1498,28 @@ _core_show_hy2_hop_status() {
 }
 
 start_xray() {
+    case "${1:-}" in
+        help|-h|--help) echo "用法: xm start"; return 0 ;;
+    esac
+    if [ ! -f "$CONFIG" ]; then
+        if _core_is_only_warp_mode; then
+            local _cli
+            _cli=$(command -v warp-cli || true)
+            is_systemd && systemctl start warp-svc 2>/dev/null || true
+            if [ -n "$_cli" ]; then
+                "$_cli" --accept-tos mode proxy >/dev/null 2>&1 || "$_cli" --accept-tos set-mode proxy >/dev/null 2>&1 || true
+                "$_cli" --accept-tos connect >/dev/null 2>&1 || true
+            fi
+            echo -e "${GREEN}✅ 当前为仅安装 WARP 模式，已启动 WARP 本地 SOCKS5 代理服务！${PLAIN}"
+            return 0
+        fi
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG，无法启动 Xray！${PLAIN}"
+        return 1
+    fi
+    if [ ! -x "$XRAY_BIN" ]; then
+        echo -e "${RED}❌ 未找到可执行的 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+        return 1
+    fi
     load_tunnel_meta
     rm -f "$(_core_stopped_flag)" /etc/xray/.stopped 2>/dev/null || true
     if is_systemd; then
@@ -1471,6 +1580,16 @@ start_xray() {
 }
 
 stop_xray() {
+    case "${1:-}" in
+        help|-h|--help) echo "用法: xm stop"; return 0 ;;
+    esac
+    if _core_is_only_warp_mode; then
+        local _cli
+        _cli=$(command -v warp-cli || true)
+        [ -n "$_cli" ] && "$_cli" --accept-tos disconnect >/dev/null 2>&1 || true
+        echo -e "${YELLOW}⏸️ 当前为仅安装 WARP 模式，已断开 WARP 代理连接！${PLAIN}"
+        return 0
+    fi
     load_tunnel_meta
     if is_systemd; then
         systemctl stop xray 2>/dev/null || true
@@ -1494,9 +1613,17 @@ stop_xray() {
 }
 
 restart_xray_only() {
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG，无法重载 Xray！${PLAIN}"
+        return 1
+    fi
+    if [ ! -x "$XRAY_BIN" ]; then
+        echo -e "${RED}❌ 未找到可执行的 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+        return 1
+    fi
     if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG" >/dev/null 2>&1; then
         echo -e "${RED}❌ 配置语法测试失败，请勿重启，请先检查配置！${PLAIN}"
-        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG" || true
         return 1
     fi
     rm -f "$(_core_stopped_flag)" /etc/xray/.stopped 2>/dev/null || true
@@ -1535,9 +1662,36 @@ restart_xray_only() {
 }
 
 restart_xray() {
+    case "${1:-}" in
+        help|-h|--help) echo "用法: xm restart"; return 0 ;;
+    esac
+    if [ ! -f "$CONFIG" ]; then
+        if _core_is_only_warp_mode; then
+            local _cli
+            _cli=$(command -v warp-cli || true)
+            is_systemd && systemctl restart warp-svc 2>/dev/null || true
+            if [ -n "$_cli" ]; then
+                local _wi
+                for _wi in $(seq 1 10); do
+                    "$_cli" --accept-tos status >/dev/null 2>&1 && break
+                    sleep 0.5
+                done
+                "$_cli" --accept-tos mode proxy >/dev/null 2>&1 || "$_cli" --accept-tos set-mode proxy >/dev/null 2>&1 || true
+                "$_cli" --accept-tos connect >/dev/null 2>&1 || true
+            fi
+            echo -e "${GREEN}✅ 当前为仅安装 WARP 模式，已重启 WARP 本地代理服务！${PLAIN}"
+            return 0
+        fi
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG，无法重启 Xray！${PLAIN}"
+        return 1
+    fi
+    if [ ! -x "$XRAY_BIN" ]; then
+        echo -e "${RED}❌ 未找到可执行的 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+        return 1
+    fi
     if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG" >/dev/null 2>&1; then
         echo -e "${RED}❌ 配置语法测试失败，请勿重启，请先检查配置！${PLAIN}"
-        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
+        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG" || true
         return 1
     fi
     load_tunnel_meta
@@ -1604,6 +1758,15 @@ restart_xray() {
 }
 
 status_xray() {
+    case "${1:-}" in
+        help|-h|--help) echo "用法: xm status"; return 0 ;;
+    esac
+    if _core_is_only_warp_mode; then
+        echo -e "${CYAN}>>> 当前为仅安装 WARP 模式，正在查看 WARP 服务状态:${PLAIN}"
+        is_systemd && systemctl status warp-svc --no-pager 2>/dev/null || true
+        warp-cli --accept-tos status 2>/dev/null || true
+        return 0
+    fi
     load_tunnel_meta
     if is_systemd; then
         echo -e "${CYAN}>>> Xray 服务状态 (Systemd):${PLAIN}"
@@ -1740,9 +1903,19 @@ show_log() {
         return 0
     fi
 
+    if _core_is_only_warp_mode && [ "$target" != "tunnel" ]; then
+        echo -e "${CYAN}>>> 当前为仅安装 WARP 模式，正在查看 warp-svc 服务日志 (按 Ctrl+C 退出)...${PLAIN}"
+        if is_systemd; then
+            _follow_log_safe_int journalctl -u warp-svc -f -n 50
+        else
+            echo "当前环境无 systemd journalctl 日志，可执行 xm warp status 查看状态。"
+        fi
+        return 0
+    fi
+
     local cur_level="error"
     if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
-        cur_level=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null || echo "error")
+        cur_level=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null | tr -d '\r' || echo "error")
     fi
     [ "$cur_level" = "error" ] && echo -e "${YELLOW}💡 当前 Xray 日志级别为 error（仅记录报错）；如需看连接记录，可先运行 xm loglevel info。${PLAIN}"
 
@@ -1758,11 +1931,36 @@ show_log() {
     fi
 }
 
+_core_was_xray_running() {
+    if is_systemd; then
+        systemctl is-active --quiet xray 2>/dev/null
+        return $?
+    fi
+    [ -f "$(_core_stopped_flag)" ] && return 1
+    _core_is_xray_running_non_systemd
+}
+
 set_loglevel() {
-    [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
+    case "${1:-}" in
+        help|-h|--help)
+            echo "用法: xm loglevel [error|warning|info|debug|none]"
+            return 0
+            ;;
+    esac
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG（如为仅安装 WARP 模式则无需配置 Xray 日志级别）！${PLAIN}"
+        return 1
+    fi
     local target="${1:-}"
     if [ -z "$target" ]; then
-        read_tty -r -p "请输入目标日志级别 (error / warning / info / debug): " target
+        read_tty -r -p "请输入目标日志级别 (error / warning / info / debug，回车取消): " target || return 0
+        target=$(printf '%s' "$target" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+        if [ -z "$target" ] || [ "$target" = "0" ] || [ "$target" = "q" ]; then
+            echo -e "${YELLOW}操作已取消。${PLAIN}"
+            return 0
+        fi
+    else
+        target=$(printf '%s' "$target" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
     fi
     case "$target" in
         error|warning|info|debug|none) ;;
@@ -1777,11 +1975,13 @@ set_loglevel() {
     else
         sed -E "s/\"loglevel\"[[:space:]]*:[[:space:]]*\"[^\"]+\"/\"loglevel\": \"${target}\"/" "$CONFIG" > "$tmp_cfg"
     fi
-    if XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+    if [ ! -x "$XRAY_BIN" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
         chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
-        restart_xray_only
+        if _core_was_xray_running; then
+            restart_xray_only
+        fi
         echo -e "${GREEN}✅ 日志级别已切换为: ${target}${PLAIN}"
     else
         rm -rf "$tmp_dir"
@@ -1811,8 +2011,14 @@ normalize_uuid_input() {
 }
 
 reset_uuid() {
+    case "${1:-}" in
+        help|-h|--help)
+            echo "用法: xm uuid [自定义UUID]"
+            return 0
+            ;;
+    esac
     if [ ! -f "$CONFIG" ]; then
-        echo -e "${RED}❌ 未找到配置文件 $CONFIG！${PLAIN}"
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG（如为仅安装 WARP 模式则无需配置 VLESS UUID）！${PLAIN}"
         return 1
     fi
     local old_uuid old_lower new_uuid="" input="" mode_desc="" confirm=""
@@ -1878,14 +2084,16 @@ reset_uuid() {
         tmp_dir=$(mktemp -d)
         tmp_cfg="${tmp_dir}/config.json"
         if command -v jq >/dev/null 2>&1; then
-            jq --arg old "$old_uuid" --arg old_l "$old_lower" --arg new "$new_uuid" '
+            jq --arg old_l "$old_lower" --arg new "$new_uuid" '
                 (.inbounds // []) |= map(
-                    (if (.settings.clients? | type) == "array" then
-                        .settings.clients |= map(if ((.id // "") | ascii_downcase) == $old_l then .id = $new else . end)
-                     else . end)
-                    | (if (.streamSettings.xhttpSettings.path? | type) == "string" then
-                        .streamSettings.xhttpSettings.path |= (gsub($old; $new) | gsub($old_l; $new))
-                     else . end)
+                    if (.protocol // "") == "vless" then
+                        (if (.settings.clients? | type) == "array" then
+                            .settings.clients |= map(if has("id") then .id = $new else . end)
+                         else . end)
+                        | (if (.streamSettings.xhttpSettings.path? | type) == "string" then
+                            .streamSettings.xhttpSettings.path |= gsub($old_l; $new; "i")
+                         else . end)
+                    else . end
                 )
             ' "$CONFIG" > "$tmp_cfg"
         elif [ "$old_lower" != "$old_uuid" ]; then
@@ -1893,7 +2101,7 @@ reset_uuid() {
         else
             sed "s/${old_uuid}/${new_uuid}/g" "$CONFIG" > "$tmp_cfg"
         fi
-        if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+        if [ -x "$XRAY_BIN" ] && ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
             rm -rf "$tmp_dir"
             echo -e "${RED}❌ 新配置校验失败，已回滚！${PLAIN}"
             return 1
@@ -1901,7 +2109,9 @@ reset_uuid() {
         chmod 600 "$tmp_cfg"
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
-        restart_xray_only
+        if _core_was_xray_running; then
+            restart_xray_only
+        fi
         echo -e "${GREEN}✅ UUID 更换成功！新节点信息如下：${PLAIN}"
         show_info
     else

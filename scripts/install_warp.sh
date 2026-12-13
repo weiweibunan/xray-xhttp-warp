@@ -285,23 +285,46 @@ try_install_warp_official_client() {
 
     local socks_port="$WARP_PORT_ARG"
     if [ -z "$socks_port" ]; then
-        socks_port=$(warp-cli --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+        socks_port=$(warp-cli --accept-tos settings 2>/dev/null | LC_ALL=C awk '
+            {
+                gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+                line = tolower($0)
+                if (match(line, /warpproxy on port[[:space:]:=]+[0-9]+/) ||
+                    match(line, /(proxy|socks5?)[[:space:]_;,-]*port[[:space:]:=]+[0-9]+/) ||
+                    match(line, /mode:[[:space:]]*(warp)?proxy[^0-9]*port[[:space:]:=]+[0-9]+/)) {
+                    s = substr(line, RSTART, RLENGTH); sub(/^.*[^0-9]/, "", s)
+                    if ((s + 0) >= 1 && (s + 0) <= 65535) p = s + 0
+                } else if (match(line, /127\.0\.0\.1:[0-9]+/) && p == "") {
+                    s = substr(line, RSTART, RLENGTH); sub(/^127\.0\.0\.1:/, "", s)
+                    if ((s + 0) >= 1 && (s + 0) <= 65535) p = s + 0
+                }
+            }
+            END { if (p != "") print p }
+        ' || true)
     fi
     if [ -z "$socks_port" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-        socks_port=$(jq -r '.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+        socks_port=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
     fi
-    [ -z "$socks_port" ] && socks_port=40000
+    [[ "$socks_port" =~ ^[0-9]+$ ]] && [ "$socks_port" -ge 1 ] && [ "$socks_port" -le 65535 ] || socks_port=40000
 
     if ! warp-cli --accept-tos registration show >/dev/null 2>&1; then
         if ! warp-cli --accept-tos registration new >/dev/null 2>&1; then
-            _CLIENT_SKIP_REASON="warp-cli 设备注册失败"
-            return 1
+            warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
+            if ! warp-cli --accept-tos registration new >/dev/null 2>&1; then
+                _CLIENT_SKIP_REASON="warp-cli 设备注册失败"
+                return 1
+            fi
         fi
     fi
 
     if [ -n "$WARP_LICENSE" ]; then
-        if warp-cli --accept-tos registration license "$WARP_LICENSE" >/dev/null 2>&1; then
-            log_ok "✅ 已成功绑定 WARP+ 许可证密钥！"
+        if warp-cli --accept-tos registration license "$WARP_LICENSE" >/dev/null 2>&1 || \
+           warp-cli --accept-tos set-license "$WARP_LICENSE" >/dev/null 2>&1; then
+            local _clic_f="${WARP_CLIENT_LICENSE_FILE:-${XM_ETC_DIR:-/etc/xray}/.warp_client_license}"
+            mkdir -p "$(dirname "$_clic_f")" 2>/dev/null || true
+            ( umask 077 && printf '%s\n' "$WARP_LICENSE" > "$_clic_f" ) 2>/dev/null || true
+            chmod 600 "$_clic_f" 2>/dev/null || true
+            log_ok "✅ 已成功绑定并持久化保存 WARP+ 许可证密钥！"
         else
             log_warn "⚠️ warp-cli 绑定 WARP+ 许可证失败，将继续使用免费版配额。"
         fi
@@ -313,8 +336,11 @@ try_install_warp_official_client() {
         log_warn "⚠️ 设置 MASQUE 协议失败，将使用客户端默认隧道协议。"
     fi
 
-    warp-cli --accept-tos mode proxy >/dev/null 2>&1 || { _CLIENT_SKIP_REASON="设置 warp-cli proxy 模式失败"; return 1; }
-    warp-cli --accept-tos proxy port "${socks_port}" >/dev/null 2>&1 || true
+    if ! warp-cli --accept-tos mode proxy >/dev/null 2>&1 && ! warp-cli --accept-tos set-mode proxy >/dev/null 2>&1; then
+        _CLIENT_SKIP_REASON="设置 warp-cli proxy 模式失败"
+        return 1
+    fi
+    warp-cli --accept-tos proxy port "${socks_port}" >/dev/null 2>&1 || warp-cli --accept-tos set-proxy-port "${socks_port}" >/dev/null 2>&1 || true
     warp-cli --accept-tos connect >/dev/null 2>&1 || { _CLIENT_SKIP_REASON="warp-cli 启动连接失败"; return 1; }
 
     local warp_cli_bin
@@ -333,7 +359,8 @@ PartOf=warp-svc.service
 [Service]
 Type=oneshot
 TimeoutStartSec=30s
-ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${warp_cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; exec "\$CLI" --accept-tos connect'
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${warp_cli_bin}); for _i in \$(seq 1 15); do "\$CLI" --accept-tos status >/dev/null 2>&1 && break; sleep 1; done; "\$CLI" --accept-tos mode proxy >/dev/null 2>&1 || "\$CLI" --accept-tos set-mode proxy >/dev/null 2>&1 || true; exec "\$CLI" --accept-tos connect'
 ExecStop=/bin/bash -c 'CLI=\$(command -v warp-cli || echo ${warp_cli_bin}); "\$CLI" --accept-tos disconnect >/dev/null 2>&1 || true'
 RemainAfterExit=yes
 

@@ -735,18 +735,27 @@ hy2_ensure_hop_rules_live() {
     target_port="${cfg_port:-$HY2_HOP_TARGET}"
     [[ "$target_port" =~ ^[0-9]+$ ]] || return 1
 
-    if [ -n "$cfg_port" ] && [ "$HY2_HOP_TARGET" != "$cfg_port" ] && [ -d "$(dirname "$HY2_HOP_CONF")" ]; then
-        (
-            umask 077
-            cat > "$HY2_HOP_CONF" << EOF
+    if [ -n "$cfg_port" ] && [ "$HY2_HOP_TARGET" != "$cfg_port" ]; then
+        local _prev_hop_tg="$HY2_HOP_TARGET"
+        if [ -d "$(dirname "$HY2_HOP_CONF")" ]; then
+            (
+                umask 077
+                cat > "$HY2_HOP_CONF" << EOF
 HY2_HOP_ENABLED="1"
 HY2_HOP_DISABLED="0"
 HY2_HOP_RANGE="${HY2_HOP_RANGE}"
 HY2_HOP_TARGET="${cfg_port}"
 EOF
-        ) 2>/dev/null || true
-        chmod 600 "$HY2_HOP_CONF" 2>/dev/null || true
+            ) 2>/dev/null || true
+            chmod 600 "$HY2_HOP_CONF" 2>/dev/null || true
+        fi
         HY2_HOP_TARGET="$cfg_port"
+        if [[ "$_prev_hop_tg" =~ ^[0-9]+$ ]] && [ "$_prev_hop_tg" != "$cfg_port" ]; then
+            hy2_close_udp_port "$_prev_hop_tg"
+        fi
+        if declare -F open_firewall_port_xm >/dev/null 2>&1; then
+            open_firewall_port_xm udp "$cfg_port" >/dev/null 2>&1 || true
+        fi
     fi
 
     if [ ! -x "$HY2_HOP_SCRIPT" ] || ! grep -q 'tune_conntrack' "$HY2_HOP_SCRIPT" 2>/dev/null; then
@@ -1483,14 +1492,14 @@ hy2_enable() {
 
     local cur_hy2_json cur_port cur_auth cur_obfs cur_cc cur_bbr_prof cur_up cur_down cur_ech_keys h3_port xc_port xt_port socks_port default_port ip
     cur_hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
-    cur_port=$(echo "$cur_hy2_json" | jq -r '.port // empty' 2>/dev/null || true)
-    cur_auth=$(echo "$cur_hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty' 2>/dev/null || true)
-    cur_obfs=$(echo "$cur_hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' 2>/dev/null | head -n1 || true)
-    cur_cc=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty' 2>/dev/null || true)
-    cur_bbr_prof=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty' 2>/dev/null || true)
-    cur_up=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
-    cur_down=$(echo "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
-    cur_ech_keys=$(echo "$cur_hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty' 2>/dev/null || true)
+    cur_port=$(printf '%s\n' "$cur_hy2_json" | jq -r '.port // empty' 2>/dev/null || true)
+    cur_auth=$(printf '%s\n' "$cur_hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty' 2>/dev/null || true)
+    cur_obfs=$(printf '%s\n' "$cur_hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' 2>/dev/null | head -n1 || true)
+    cur_cc=$(printf '%s\n' "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty' 2>/dev/null || true)
+    cur_bbr_prof=$(printf '%s\n' "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty' 2>/dev/null || true)
+    cur_up=$(printf '%s\n' "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
+    cur_down=$(printf '%s\n' "$cur_hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty' 2>/dev/null | grep -oE '[0-9]+' | head -n1 || true)
+    cur_ech_keys=$(printf '%s\n' "$cur_hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty' 2>/dev/null || true)
     if [ "$no_ech" -eq 1 ]; then
         cur_ech_keys=""
         load_ech_meta
@@ -1507,8 +1516,20 @@ hy2_enable() {
         save_ech_meta
     elif [ -z "$cur_hy2_json" ] && [ -z "$cur_ech_keys" ]; then
         load_ech_meta
-        if [ "$HY2_ECH_DISABLED" != "1" ] && ech_generate_pair "$ECH_DEFAULT_OUTER_SNI" >/dev/null 2>&1; then
-            cur_ech_keys="$_ECH_GEN_KEYS"
+        if [ "$HY2_ECH_DISABLED" != "1" ]; then
+            local _inh_sni="$ECH_DEFAULT_OUTER_SNI" _dir_k="" _dir_c="" _dir_o=""
+            if declare -F ech_get_inbound_keys >/dev/null 2>&1; then
+                _dir_k=$(ech_get_inbound_keys "xhttp-cdn-443-in" 2>/dev/null || true)
+                [ -z "$_dir_k" ] && _dir_k=$(ech_get_inbound_keys "xhttp-direct-in" 2>/dev/null || true)
+                if [ -n "$_dir_k" ] && declare -F ech_derive_config_list >/dev/null 2>&1 && declare -F ech_extract_public_name >/dev/null 2>&1; then
+                    _dir_c=$(ech_derive_config_list "$_dir_k" 2>/dev/null || true)
+                    [ -n "$_dir_c" ] && _dir_o=$(ech_extract_public_name "$_dir_c" 2>/dev/null || true)
+                    [ -n "$_dir_o" ] && _inh_sni="$_dir_o"
+                fi
+            fi
+            if ech_generate_pair "$_inh_sni" >/dev/null 2>&1; then
+                cur_ech_keys="$_ECH_GEN_KEYS"
+            fi
         fi
     fi
     h3_port=$(get_inbound_field "xhttp-h3-in" "port")
@@ -1576,7 +1597,7 @@ hy2_enable() {
         [ -n "$cur_auth" ] && def_auth_hint="回车保持现有"
         local input_auth=""
         read_tty -r -p "请输入 Hysteria2 认证密码 [${def_auth_hint}]: " input_auth || return 1
-        input_auth=$(echo "$input_auth" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        input_auth=$(printf '%s' "$input_auth" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
         if [ -n "$input_auth" ]; then
             hy2_auth="$input_auth"
         else
@@ -1598,7 +1619,7 @@ hy2_enable() {
             local input_obfs="" o_hint="回车随机生成"
             [ -n "$cur_obfs" ] && o_hint="回车保持现有"
             read_tty -r -p "请输入 Salamander 混淆密码 [${o_hint}]: " input_obfs || return 1
-            input_obfs=$(echo "$input_obfs" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            input_obfs=$(printf '%s' "$input_obfs" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
             if [ -n "$input_obfs" ]; then
                 hy2_obfs="$input_obfs"
             else
@@ -2191,8 +2212,9 @@ hy2_manage_hop() {
 }
 
 _hy2_snapshot_tcp_listeners() {
-    if [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
-        awk '
+    local proc_net="${XM_PROC_NET_DIR:-/proc/net}"
+    if [ -r "${proc_net}/tcp" ] || [ -r "${proc_net}/tcp6" ]; then
+        LC_ALL=C awk '
             function hex2dec(h,    i, c, v, n) {
                 h = toupper(h); n = 0
                 for (i = 1; i <= length(h); i++) {
@@ -2202,8 +2224,8 @@ _hy2_snapshot_tcp_listeners() {
                 }
                 return n
             }
-            $4 == "0A" { split($2, a, ":"); printf ":%d \n", hex2dec(a[2]) }
-        ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+            toupper($4) == "0A" { split($2, a, ":"); if (a[2] != "") printf ":%d \n", hex2dec(a[2]) }
+        ' "${proc_net}/tcp" "${proc_net}/tcp6" 2>/dev/null && return 0
     fi
     if command -v ss >/dev/null 2>&1; then
         ss -tln 2>/dev/null || true
@@ -2215,16 +2237,16 @@ _hy2_snapshot_tcp_listeners() {
 }
 
 _hy2_is_local_tcp_port_bound() {
-    local p="${1:-}" hex_p=""
+    local p="${1:-}" hex_p="" proc_net="${XM_PROC_NET_DIR:-/proc/net}"
     [[ "$p" =~ ^[0-9]+$ ]] || return 1
-    if [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then
+    if [ -r "${proc_net}/tcp" ] || [ -r "${proc_net}/tcp6" ]; then
         hex_p=$(printf '%04X' "$p")
-        awk -v hp=":${hex_p}$" '$4 == "0A" && toupper($2) ~ hp {found=1; exit} END{exit !found}' /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+        LC_ALL=C awk -v hp=":${hex_p}$" 'toupper($4) == "0A" && toupper($2) ~ hp {found=1; exit} END{exit !found}' "${proc_net}/tcp" "${proc_net}/tcp6" 2>/dev/null && return 0
     fi
     if command -v ss >/dev/null 2>&1; then
-        ss -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" && return 0
+        ss -tln 2>/dev/null | grep -qE ":${p}([[:space:]]|$)" && return 0
     elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ] && command -v netstat >/dev/null 2>&1; then
-        netstat -tln 2>/dev/null | grep -qE ":${p}[[:space:]]" && return 0
+        netstat -tln 2>/dev/null | grep -qE ":${p}([[:space:]]|$)" && return 0
     fi
     return 1
 }
@@ -2673,6 +2695,7 @@ manage_hy2() {
             hy2_disable "$@"
             ;;
         "")
+            [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG，请先完成 Xray 安装！${PLAIN}"; return 1; }
             while true; do
                 echo ""
                 hy2_show_status || true

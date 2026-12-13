@@ -38,7 +38,7 @@ require_root
 [ "$#" -gt 0 ] && parse_install_cli_args "$@"
 detect_arch
 
-WARP_CACHE_FILE="/etc/xray/warp-tunnel.json"
+WARP_CACHE_FILE="${WARP_CACHE_FILE:-/etc/xray/warp-tunnel.json}"
 
 echo -e "${BLUE}====================================================================${PLAIN}"
 echo -e "${GREEN}    Xray 容器/NAT 穿透模式安装向导 (Cloudflare Tunnel + WARP 分流)   ${PLAIN}"
@@ -140,35 +140,49 @@ is_valid_wg_key() {
 
 try_load_cached_warp() {
     [ -f "$WARP_CACHE_FILE" ] || return 1
-    WARP_SECRET_KEY=$(jq -r '.secret_key // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
+    WARP_SECRET_KEY=$(jq -r '.private_key // .secret_key // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
     WARP_IPV4=$(jq -r '.v4 // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
     WARP_IPV6=$(jq -r '.v6 // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
-    local pub ep4 ep6 cid
+    WARP_IPV4="${WARP_IPV4%/32}"
+    WARP_IPV6="${WARP_IPV6%/128}"
+    local pub ep4 ep6 cid cres
     pub=$(jq -r '.public_key // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
     ep4=$(jq -r '.endpoint_v4 // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
     ep6=$(jq -r '.endpoint_v6 // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
     cid=$(jq -r '.client_id // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
-    [ -n "$pub" ] && WARP_PUBKEY="$pub"
+    cres=$(jq -c 'if (.reserved | type) == "array" and (.reserved | length) == 3 then .reserved else empty end' "$WARP_CACHE_FILE" 2>/dev/null || true)
+    [ -n "$pub" ] && is_valid_wg_key "$pub" && WARP_PUBKEY="$pub"
     [ -n "$ep4" ] && WARP_EP_V4="$ep4"
     [ -n "$ep6" ] && WARP_EP_V6="$ep6"
-    WARP_RESERVED_JSON=$(decode_client_id_reserved "$cid")
+    if [ -n "$cres" ]; then
+        WARP_RESERVED_JSON="$cres"
+    else
+        WARP_RESERVED_JSON=$(decode_client_id_reserved "$cid")
+    fi
     is_valid_wg_key "$WARP_SECRET_KEY" && is_valid_wg_key "$WARP_PUBKEY" && [[ "$WARP_IPV6" == *:* ]]
 }
 
 save_cached_warp() {
-    local cid="$1"
-    mkdir -p /etc/xray
+    local cid="$1" did="${2:-}" tok="${3:-}" lic="${4:-}" atype="${5:-free}"
+    local res_json="${WARP_RESERVED_JSON:-[]}"
+    [[ "$res_json" =~ ^\[[0-9[:space:],]+\]$ ]] || res_json="[]"
+    mkdir -p "$(dirname "$WARP_CACHE_FILE")"
     (
         umask 077
         jq -n \
             --arg sk "$WARP_SECRET_KEY" \
-            --arg v4 "$WARP_IPV4" \
-            --arg v6 "$WARP_IPV6" \
+            --arg v4 "${WARP_IPV4%/32}" \
+            --arg v6 "${WARP_IPV6%/128}" \
             --arg pk "$WARP_PUBKEY" \
+            --argjson res "$res_json" \
             --arg ep4 "$WARP_EP_V4" \
             --arg ep6 "$WARP_EP_V6" \
             --arg cid "$cid" \
-            '{secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid}' \
+            --arg did "$did" \
+            --arg tok "$tok" \
+            --arg lic "$lic" \
+            --arg act "$atype" \
+            '{private_key:$sk, secret_key:$sk, v4:$v4, v6:$v6, public_key:$pk, reserved:$res, endpoint_v4:$ep4, endpoint_v6:$ep6, client_id:$cid, device_id:$did, access_token:$tok, license_key:$lic, account_type:$act}' \
             > "$WARP_CACHE_FILE"
     )
     chmod 600 "$WARP_CACHE_FILE"
@@ -277,11 +291,14 @@ try_warp_official_api() {
     WARP_SECRET_KEY="$priv_key"
     WARP_IPV4=$(echo "$resp" | jq -r '.config.interface.addresses.v4 // empty' 2>/dev/null || true)
     WARP_IPV6=$(echo "$resp" | jq -r '.config.interface.addresses.v6 // empty' 2>/dev/null || true)
-    local srv_pub ep4 ep6 cid
+    local srv_pub ep4 ep6 cid did tok act
     srv_pub=$(echo "$resp" | jq -r '.config.peers[0].public_key // empty' 2>/dev/null || true)
     ep4=$(echo "$resp" | jq -r '.config.peers[0].endpoint.v4 // empty' 2>/dev/null || true)
     ep6=$(echo "$resp" | jq -r '.config.peers[0].endpoint.v6 // empty' 2>/dev/null || true)
     cid=$(echo "$resp" | jq -r '.config.client_id // empty' 2>/dev/null || true)
+    did=$(echo "$resp" | jq -r '.id // empty' 2>/dev/null || true)
+    tok=$(echo "$resp" | jq -r '.token // empty' 2>/dev/null || true)
+    act=$(echo "$resp" | jq -r '.account.account_type // "free"' 2>/dev/null || echo "free")
 
     [ -n "$srv_pub" ] && WARP_PUBKEY="$srv_pub"
     if [ -n "$ep4" ]; then
@@ -302,7 +319,7 @@ try_warp_official_api() {
 
     if is_valid_wg_key "$WARP_SECRET_KEY" && is_valid_wg_key "$WARP_PUBKEY" && [[ "$WARP_IPV6" == *:* ]]; then
         [ -z "$WARP_IPV4" ] && WARP_IPV4="172.16.0.2"
-        save_cached_warp "$cid"
+        save_cached_warp "$cid" "$did" "$tok" "" "${act:-free}"
         return 0
     fi
     return 1
@@ -322,6 +339,16 @@ elif try_warp_official_api; then
 fi
 
 if [ "$WARP_READY" = "true" ]; then
+    _IT_LIC="${OPT_WARP_LICENSE:-${MIGRATE_WARP_LICENSE:-}}"
+    if [ -n "$_IT_LIC" ] && declare -F warp_bind_wg_license_common >/dev/null 2>&1; then
+        _EXIST_LIC=$(jq -r '.license_key // empty' "$WARP_CACHE_FILE" 2>/dev/null || true)
+        if [ "$_IT_LIC" != "$_EXIST_LIC" ]; then
+            if warp_bind_wg_license_common "$_IT_LIC" "$SAVED_WG_EP"; then
+                try_load_cached_warp || true
+                log_ok "✅ 已同步绑定 WARP+ 许可证密钥！"
+            fi
+        fi
+    fi
     WARP_ENDPOINT=$(select_warp_wg_endpoint "$WARP_EP_V4" "$WARP_EP_V6" "$SAVED_WG_EP")
     RESERVED_LINE=""
     [ -n "$WARP_RESERVED_JSON" ] && RESERVED_LINE="\"reserved\": ${WARP_RESERVED_JSON},"

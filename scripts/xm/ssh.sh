@@ -1437,20 +1437,24 @@ EOF
             /# END \[xm-ssh\]/ { in_blk=0; next }
             in_blk { next }
             /^[[:space:]]*#/{ print; next }
-            tolower($1) == "match" { in_match=1; print; next }
+            {
+                kw = tolower($1)
+                sub(/=.*/, "", kw)
+            }
+            kw == "match" { in_match=1; print; next }
             in_match {
-                if (tolower($1) ~ /^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods)$/) {
+                if (kw ~ /^(passwordauthentication|pubkeyauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods)$/) {
                     print "# [xm-ssh replaced in Match] " $0
                     next
                 }
                 print
                 next
             }
-            pw_mode == "off" && tolower($1) ~ /^(port|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods|permitrootlogin)$/ {
+            pw_mode == "off" && kw ~ /^(port|pubkeyauthentication|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|authenticationmethods|permitrootlogin)$/ {
                 print "# [xm-ssh replaced] " $0
                 next
             }
-            pw_mode != "off" && tolower($1) ~ /^(port|pubkeyauthentication|passwordauthentication|authenticationmethods)$/ {
+            pw_mode != "off" && kw ~ /^(port|pubkeyauthentication|passwordauthentication|authenticationmethods)$/ {
                 print "# [xm-ssh replaced] " $0
                 next
             }
@@ -1461,10 +1465,14 @@ EOF
     done
 
     local can_use_dropin=0
-    if [ "$sshd_dir" = "/etc/ssh/sshd_config.d" ] && awk '
+    if awk -v dir="${sshd_dir%/}" '
         /^[[:space:]]*#/ { next }
-        tolower($1) == "match" { exit 1 }
-        tolower($1) == "include" && $2 ~ /^\/etc\/ssh\/sshd_config\.d\/\*\.conf$/ { found=1; exit 0 }
+        {
+            kw = tolower($1); sub(/=.*/, "", kw)
+            val = $2; gsub(/^["'\'']|["'\'']$/, "", val)
+        }
+        kw == "match" { exit 1 }
+        kw == "include" && (val == dir "/*.conf" || val == dir "/*") { found=1; exit 0 }
         END { exit (found ? 0 : 1) }
     ' "$sshd_cfg" 2>/dev/null; then
         can_use_dropin=1

@@ -588,7 +588,7 @@ install_issued_cert() {
     if ! "$ACME_SH" --home "$ACME_HOME" --install-cert -d "$main_domain" --ecc \
         --fullchain-file "$CERT_FILE" \
         --key-file "$KEY_FILE" \
-        --reloadcmd "/usr/local/bin/xm reload >/dev/null 2>&1 || systemctl restart xray >/dev/null 2>&1 || rc-service xray restart >/dev/null 2>&1 || true"; then
+        --reloadcmd "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; if [ -x /usr/local/bin/xm ]; then /usr/local/bin/xm reload-xray >/dev/null 2>&1; elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then systemctl restart xray >/dev/null 2>&1; elif command -v rc-service >/dev/null 2>&1; then rc-service xray restart >/dev/null 2>&1; elif [ -x /etc/xray/container-watchdog.sh ]; then pkill -x xray >/dev/null 2>&1; sleep 1; /etc/xray/container-watchdog.sh >/dev/null 2>&1; fi || true"; then
         log_err "❌ acme.sh 安装证书文件失败！"
         return 1
     fi

@@ -286,6 +286,7 @@ upgrade_geo() {
     echo -e "${CYAN}>>> 正在安全检查并升级 geosite.dat 与 geoip.dat 规则库...${PLAIN}"
     echo -e "  规则来源 : ${CYAN}${GEO_REPO_URL}${PLAIN}"
     mkdir -p "$XRAY_ASSET_DIR"
+    chmod 755 "$XRAY_ASSET_DIR" 2>/dev/null || true
 
     local file new_file sum_file prev_file expected="" cur_sha="" actual=""
     local updated=0 was_running=0 had_prev_geosite=0 had_prev_geoip=0
@@ -389,6 +390,7 @@ upgrade_geo() {
                 echo -e "${RED}❌ 原子替换 ${file} 失败，已回滚原有规则库！${PLAIN}"
                 return 1
             fi
+            chmod 644 "${XRAY_ASSET_DIR}/${file}" 2>/dev/null || true
             : > "${XRAY_ASSET_DIR}/.${file}.swapped.$$" 2>/dev/null || true
         done
 
@@ -466,8 +468,9 @@ geo_cron_status_str() {
 }
 
 convert_cron_to_oncalendar() {
-    local expr="$1" m h dom mon dow mm hh day
-    read -r m h dom mon dow <<< "$expr"
+    local expr="$1" m="" h="" dom="" mon="" dow="" extra="" mm hh day
+    read -r m h dom mon dow extra <<< "$expr"
+    [ -z "$extra" ] || return 1
     [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -ge 0 ] && [ "$m" -le 59 ] || return 1
     [[ "$h" =~ ^[0-9]+$ ]] && [ "$h" -ge 0 ] && [ "$h" -le 23 ] || return 1
     [ "$mon" = "*" ] || return 1
@@ -478,6 +481,9 @@ convert_cron_to_oncalendar() {
         return 0
     elif [[ "$dom" =~ ^\*/([0-9]+)$ ]] && [ "$dow" = "*" ]; then
         echo "*-*-1/${BASH_REMATCH[1]} ${hh}:${mm}:00"
+        return 0
+    elif [[ "$dom" =~ ^[0-9]+$ ]] && [ "$dom" -ge 1 ] && [ "$dom" -le 31 ] && [ "$dow" = "*" ]; then
+        printf '*-*-%02d %s:%s:00\n' "$((10#$dom))" "$hh" "$mm"
         return 0
     elif [ "$dom" = "*" ] && [[ "$dow" =~ ^[0-7]$ ]]; then
         case "$dow" in
@@ -531,6 +537,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart=/usr/local/bin/xm update-geo
 SERVICE
         cat > "$GEO_TIMER" << TIMER
@@ -575,7 +582,7 @@ TIMER
         existing=$(crontab -l 2>/dev/null | grep -vF "$GEO_CRON_TAG" || true)
         {
             if [ -n "$existing" ]; then printf '%s\n' "$existing"; fi
-            echo "${cron_expr} /usr/local/bin/xm update-geo >> ${GEO_LOG} 2>&1 ${GEO_CRON_TAG}"
+            echo "${cron_expr} PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/xm update-geo >> ${GEO_LOG} 2>&1 ${GEO_CRON_TAG}"
         } | crontab -
         pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1 || cron >/dev/null 2>&1 || crond >/dev/null 2>&1 || true
         save_geo_cron_state 0

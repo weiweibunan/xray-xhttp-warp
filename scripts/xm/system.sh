@@ -56,6 +56,20 @@ _xm_etc_dir() {
 }
 
 test_config() {
+    case "${1:-}" in
+        help|-h|--help)
+            echo "用法: xm test"
+            return 0
+            ;;
+    esac
+    if [ ! -f "$CONFIG" ]; then
+        echo -e "${RED}❌ 未找到配置文件 $CONFIG（如为仅安装 WARP 模式则无 Xray 配置文件）！${PLAIN}"
+        return 1
+    fi
+    if [ ! -x "$XRAY_BIN" ]; then
+        echo -e "${RED}❌ 未找到可执行的 Xray 内核 ($XRAY_BIN)！${PLAIN}"
+        return 1
+    fi
     echo -e "${CYAN}>>> 正在测试配置文件语法合法性...${PLAIN}"
     XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$CONFIG"
 }
@@ -604,7 +618,7 @@ uninstall_xray() {
             if [ "$purge_warp" -eq 1 ]; then
                 if command -v warp-cli >/dev/null 2>&1; then
                     warp-cli --accept-tos disconnect 2>/dev/null || true
-                    warp-cli --accept-tos registration delete 2>/dev/null || true
+                    warp-cli --accept-tos registration delete 2>/dev/null || warp-cli --accept-tos delete 2>/dev/null || true
                 fi
                 if is_systemd; then
                     systemctl stop warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
@@ -626,7 +640,11 @@ uninstall_xray() {
         fi
     fi
 
-    if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ]; then
+    local _sudo_acme_u=""
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ -d "/home/${SUDO_USER}/.acme.sh" ]; then
+        _sudo_acme_u="/home/${SUDO_USER}/.acme.sh"
+    fi
+    if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ] || [ -n "$_sudo_acme_u" ]; then
         if [ "$auto_yes" -ne 1 ]; then
             local rm_cert=""
             read_tty -r -p "检测到 SSL 证书 (/etc/xray/cert) 或 acme.sh，是否一并卸载清理？[y/N] (默认回车保留，防重装限频): " rm_cert || rm_cert="n"
@@ -635,8 +653,12 @@ uninstall_xray() {
         if [ "$purge_cert" -eq 1 ]; then
             rm -rf /etc/xray/cert
             rmdir /etc/xray 2>/dev/null || true
-            [ -x /root/.acme.sh/acme.sh ] && /root/.acme.sh/acme.sh --uninstall >/dev/null 2>&1 || true
+            [ -x /root/.acme.sh/acme.sh ] && /root/.acme.sh/acme.sh --uninstall --home /root/.acme.sh >/dev/null 2>&1 || true
             rm -rf /root/.acme.sh
+            if [ -n "$_sudo_acme_u" ]; then
+                [ -x "${_sudo_acme_u}/acme.sh" ] && "${_sudo_acme_u}/acme.sh" --uninstall --home "$_sudo_acme_u" >/dev/null 2>&1 || true
+                rm -rf "$_sudo_acme_u"
+            fi
             if command -v crontab >/dev/null 2>&1; then
                 local _c_ex _c_fl
                 _c_ex=$(crontab -l 2>/dev/null || true)
@@ -948,7 +970,11 @@ export_migrate_command() {
     done
 
     if [ ! -f "$CONFIG" ]; then
-        echo -e "${RED}❌ 未检测到现有部署配置文件 (${CONFIG})，无法导出迁移命令！${PLAIN}" >&2
+        if command -v warp-cli >/dev/null 2>&1; then
+            echo -e "${YELLOW}ℹ️ 当前为仅安装官方 WARP 模式（无 Xray 节点配置 ${CONFIG}）；如需在新机仅安装 WARP，请直接执行: bash <(curl -fsSL ${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}/install.sh) warp${PLAIN}" >&2
+        else
+            echo -e "${RED}❌ 未检测到现有部署配置文件 (${CONFIG})，无法导出迁移命令！${PLAIN}" >&2
+        fi
         return 1
     fi
     if ! command -v jq >/dev/null 2>&1; then
@@ -956,8 +982,8 @@ export_migrate_command() {
         return 1
     fi
 
-    load_tunnel_meta
-    load_ech_meta
+    if declare -F load_tunnel_meta >/dev/null 2>&1; then load_tunnel_meta; fi
+    if declare -F load_ech_meta >/dev/null 2>&1; then load_ech_meta; fi
 
     local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
     local install_url="${repo_url}/install.sh"
@@ -992,7 +1018,7 @@ export_migrate_command() {
             | ([(.routing.rules // [])[]
                 | select(((.ruleTag // "") | startswith("auto-ipstack-")) | not)
                 | ({"type":"field"} + .)
-                | if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end
+                | if (.outboundTag == "warp-out" or .outboundTag == "socks-warp") then .outboundTag = "warp-ipv6-out" else . end
               ]) as $user_rules
             | (if ($had_auto_stack and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([ $user_rules[] | select((.ip // null) != null and .ip != ["geoip:private"]) ] | length == 0)) then
                  "AsIs"
@@ -1011,17 +1037,18 @@ export_migrate_command() {
             fi
             if [ -n "$route_b64" ]; then
                 has_custom_route=1
-                route_ds=$(printf '%s' "$export_rt_json" | jq -r '.domainStrategy // "AsIs"')
-                route_cnt=$(printf '%s' "$export_rt_json" | jq -r '(.rules // []) | length')
+                route_ds=$(printf '%s' "$export_rt_json" | jq -r '.domainStrategy // "AsIs"' | tr -d '\r')
+                route_cnt=$(printf '%s' "$export_rt_json" | jq -r '(.rules // []) | length' | tr -d '\r')
             fi
         fi
     fi
 
-    local cur_loglevel="error" has_wg_warp=0 wg_ep="" socks_port="" warp_lic="" warp_cache_path="" cf_proto_export=""
-    cur_loglevel=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null || echo "error")
+    local cur_loglevel="error" has_wg_warp=0 has_socks_warp=0 wg_ep="" socks_port="" warp_lic="" warp_cache_path="" cf_proto_export=""
+    cur_loglevel=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null | tr -d '\r' || echo "error")
     jq -e '(.outbounds // []) | any(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1 && has_wg_warp=1
-    wg_ep=$(jq -r '([(.outbounds // [])[] | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
-    socks_port=$(jq -r '([(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null || true)
+    jq -e '(.outbounds // []) | any(.tag=="socks-warp")' "$CONFIG" >/dev/null 2>&1 && has_socks_warp=1
+    wg_ep=$(jq -r '([(.outbounds // [])[] | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+    socks_port=$(jq -r '([(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
     for warp_cache_path in "${WARP_CACHE_FILE:-}" "$(_xm_etc_dir)/warp-tunnel.json" "/etc/xray/warp-tunnel.json"; do
         if [ -n "$warp_cache_path" ] && [ -f "$warp_cache_path" ]; then
             warp_lic=$(jq -r '.license_key // empty' "$warp_cache_path" 2>/dev/null | tr -d '\r' || true)
@@ -1089,17 +1116,22 @@ export_migrate_command() {
 
         jq -e '(.inbounds // []) | any(.tag == "xhttp-tunnel-in")' "$CONFIG" >/dev/null 2>&1 && has_xt_inb=1
 
-        dir_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
-        [ -z "$dir_ech_keys" ] && dir_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
+        if declare -F ech_get_inbound_keys >/dev/null 2>&1; then
+            dir_ech_keys=$(ech_get_inbound_keys "xhttp-cdn-443-in")
+            [ -z "$dir_ech_keys" ] && dir_ech_keys=$(ech_get_inbound_keys "xhttp-direct-in")
+            [ -z "$dir_ech_keys" ] && dir_ech_keys=$(ech_get_inbound_keys "xhttp-h3-in")
+        else
+            dir_ech_keys=$(jq -r '([(.inbounds // [])[] | select(.tag=="xhttp-cdn-443-in" or .tag=="xhttp-direct-in" or .tag=="xhttp-h3-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+        fi
 
-        hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | head -n1 || true)
+        hy2_json=$(jq -c '(.inbounds // [])[] | select(.tag=="hysteria2-in")' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 || true)
         if [ -n "$hy2_json" ]; then
             has_hy2=1
-            hy2_port=$(printf '%s' "$hy2_json" | jq -r '.port // empty')
-            hy2_auth=$(printf '%s' "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty')
-            hy2_obfs=$(printf '%s' "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | head -n1)
-            hy2_cc=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty')
-            hy2_bbr_prof=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty')
+            hy2_port=$(printf '%s' "$hy2_json" | jq -r '.port // empty' | tr -d '\r')
+            hy2_auth=$(printf '%s' "$hy2_json" | jq -r '.settings.clients[0].auth // .settings.users[0].auth // empty' | tr -d '\r')
+            hy2_obfs=$(printf '%s' "$hy2_json" | jq -r '(.streamSettings.finalmask.udp // [])[]? | select(.type=="salamander") | .settings.password // empty' | tr -d '\r' | head -n1)
+            hy2_cc=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.congestion // empty' | tr -d '\r')
+            hy2_bbr_prof=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.bbrProfile // empty' | tr -d '\r')
             hy2_b_up=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalUp // empty' | grep -oE '[0-9]+' | head -n1 || true)
             hy2_b_down=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.finalmask.quicParams.brutalDown // empty' | grep -oE '[0-9]+' | head -n1 || true)
             if [ "$hy2_cc" = "reno" ]; then
@@ -1112,9 +1144,16 @@ export_migrate_command() {
             else
                 hy2_cc_badge="BBR:standard"
             fi
-            hy2_ech_keys=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty')
-            hy2_load_hop_meta
-            [ "$HY2_HOP_ENABLED" = "1" ] && [ -n "$HY2_HOP_RANGE" ] && hy2_hop_range="$HY2_HOP_RANGE"
+            hy2_ech_keys=$(printf '%s' "$hy2_json" | jq -r '.streamSettings.tlsSettings.echServerKeys // empty' | tr -d '\r')
+            if declare -F hy2_load_hop_meta >/dev/null 2>&1; then
+                hy2_load_hop_meta
+                [ "${HY2_HOP_ENABLED:-0}" = "1" ] && [ -n "${HY2_HOP_RANGE:-}" ] && hy2_hop_range="$HY2_HOP_RANGE"
+            else
+                local _hc_mig="${HY2_HOP_CONF:-$(_xm_etc_dir)/hy2_hop.conf}"
+                if [ -f "$_hc_mig" ] && grep -qE '^HY2_HOP_ENABLED=["'\'']?1' "$_hc_mig" 2>/dev/null; then
+                    hy2_hop_range=$(grep -E '^HY2_HOP_RANGE=' "$_hc_mig" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
+                fi
+            fi
         fi
 
         cmd_groups+=("bash <(curl -fsSL ${url_expr}) all")
@@ -1148,6 +1187,8 @@ export_migrate_command() {
                 cmd_groups+=("--hy2-brutal $(xm_shell_quote "$hy2_brutal_pair")")
             elif [[ "$hy2_bbr_prof" =~ ^(conservative|aggressive)$ ]]; then
                 cmd_groups+=("--hy2-bbr-profile ${hy2_bbr_prof}")
+            else
+                cmd_groups+=("--hy2-bbr")
             fi
             if [ -n "$hy2_hop_range" ]; then
                 cmd_groups+=("--hy2-hop $(xm_shell_quote "$hy2_hop_range")")
@@ -1189,8 +1230,11 @@ export_migrate_command() {
             if [ -n "$wg_ep" ] && [ "$wg_ep" != "162.159.192.1:2408" ] && [ "$wg_ep" != "[2606:4700:d0::a29f:c001]:2408" ]; then
                 cmd_groups+=("--warp-endpoint $(xm_shell_quote "$wg_ep")")
             fi
-        elif [ -n "$socks_port" ] && [ "$socks_port" != "40000" ]; then
-            cmd_groups+=("--warp-port ${socks_port}")
+        elif [ "$has_socks_warp" -eq 1 ]; then
+            cmd_groups+=("--warp-mode client")
+            if [ -n "$socks_port" ] && [ "$socks_port" != "40000" ]; then
+                cmd_groups+=("--warp-port ${socks_port}")
+            fi
         fi
         if [ "$include_warp_license" -eq 1 ] && [ -n "$warp_lic" ]; then
             cmd_groups+=("--warp-license $(xm_shell_quote "$warp_lic")")
@@ -1491,8 +1535,12 @@ cert_show_status() {
 }
 
 cert_apply_to_config() {
-    local etc_dir
+    local etc_dir only_warp_mode=0 _x_unit_chk="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}/xray.service"
     etc_dir=$(_xm_etc_dir)
+    if [ ! -f "$CONFIG" ] && command -v warp-cli >/dev/null 2>&1 && \
+       [ ! -f "$_x_unit_chk" ] && [ ! -f "/etc/init.d/xray" ] && [ ! -f "$TUNNEL_CONF" ]; then
+        only_warp_mode=1
+    fi
     local new_cert="${1:-${etc_dir}/cert/cert.crt}"
     local new_key="${2:-${etc_dir}/cert/private.key}"
     local no_reload="${3:-0}"
@@ -2243,7 +2291,10 @@ _doctor_probe_live_warp_egress() {
     elif [ "$uses_socks" -eq 1 ]; then
         local sp=40000
         if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
-            sp=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // 40000' "$CONFIG" 2>/dev/null | tr -d '\r' || echo 40000)
+            sp=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+        fi
+        if [ -z "$sp" ] && declare -F warp_detect_socks_port >/dev/null 2>&1; then
+            sp=$(warp_detect_socks_port "" "$(command -v warp-cli || true)" 2>/dev/null || echo 40000)
         fi
         [[ "$sp" =~ ^[0-9]+$ ]] || sp=40000
         _doctor_probe_trace_via_socks "$sp" "127.0.0.1:${sp}"
@@ -2339,8 +2390,12 @@ manage_doctor() {
     if declare -F load_tunnel_meta >/dev/null 2>&1; then load_tunnel_meta 2>/dev/null || true; fi
     if declare -F load_ech_meta >/dev/null 2>&1; then load_ech_meta 2>/dev/null || true; fi
 
-    local etc_dir
+    local etc_dir only_warp_mode=0 _x_unit_chk="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}/xray.service"
     etc_dir=$(_xm_etc_dir)
+    if [ ! -f "$CONFIG" ] && command -v warp-cli >/dev/null 2>&1 && \
+       [ ! -f "$_x_unit_chk" ] && [ ! -f "/etc/init.d/xray" ] && [ ! -f "$TUNNEL_CONF" ]; then
+        only_warp_mode=1
+    fi
 
     local -a chk_ids=() chk_titles=() chk_statuses=() chk_fixed=() chk_details=() chk_hints=()
     local ok_cnt=0 warn_cnt=0 fail_cnt=0 fixed_cnt=0
@@ -2484,7 +2539,10 @@ manage_doctor() {
 
     # --- [2/8] Xray 内核、config.json 语法与运行状态 ---
     local st2="ok" fx2="false" det2="" hint2=""
-    if [ ! -f "$CONFIG" ]; then
+    if [ "$only_warp_mode" -eq 1 ]; then
+        st2="ok"
+        det2="当前为仅安装官方 WARP 模式 (Only-WARP，未部署 Xray 服务)"
+    elif [ ! -f "$CONFIG" ]; then
         st2="fail"
         det2="未找到配置文件 ${CONFIG}"
         hint2="请先执行安装或运行 xm reinstall 重建配置"
@@ -2501,6 +2559,7 @@ manage_doctor() {
         det2="Xray 配置未通过内核 run -test 预检 (${CONFIG})"
         hint2="请运行 xm test 查看报错明细或执行 xm reinstall 重建配置"
     else
+        [ "$do_fix" -eq 1 ] && chmod 600 "$CONFIG" 2>/dev/null || true
         if ! _doctor_is_xray_alive; then
             if [ "$do_fix" -eq 1 ]; then
                 rm -f "${etc_dir}/.stopped" /etc/xray/.stopped 2>/dev/null || true
@@ -2526,34 +2585,42 @@ manage_doctor() {
     # --- [3/8] GeoSite / GeoIP 规则库完整性 ---
     local st3="ok" fx3="false" det3="" hint3=""
     local gs_f="${XRAY_ASSET_DIR}/geosite.dat" gi_f="${XRAY_ASSET_DIR}/geoip.dat"
-    if [ ! -s "$gs_f" ] || [ ! -s "$gi_f" ]; then
-        if [ "$do_fix" -eq 1 ] && declare -F upgrade_geo >/dev/null 2>&1; then
-            upgrade_geo >/dev/null 2>&1 || true
-            if [ -s "$gs_f" ] && [ -s "$gi_f" ]; then
-                fx3="true"
+    if [ "$only_warp_mode" -eq 1 ]; then
+        st3="ok"
+        det3="仅安装 WARP 模式无需 GeoSite/GeoIP 规则库"
+    else
+        if [ ! -s "$gs_f" ] || [ ! -s "$gi_f" ]; then
+            if [ "$do_fix" -eq 1 ] && declare -F upgrade_geo >/dev/null 2>&1; then
+                upgrade_geo >/dev/null 2>&1 || true
+                if [ -s "$gs_f" ] && [ -s "$gi_f" ]; then
+                    fx3="true"
+                fi
             fi
         fi
-    fi
-    if [ -s "$gs_f" ] && [ -s "$gi_f" ]; then
-        local gs_sz gi_sz
-        gs_sz=$(ls -lh "$gs_f" 2>/dev/null | awk '{print $5}' || echo "OK")
-        gi_sz=$(ls -lh "$gi_f" 2>/dev/null | awk '{print $5}' || echo "OK")
-        st3="ok"
-        det3="规则库完整 (geosite.dat=${gs_sz}, geoip.dat=${gi_sz})"
-    else
-        if [ -f "$CONFIG" ] && grep -qE 'geosite:|geoip:' "$CONFIG" 2>/dev/null; then
-            st3="fail"
+        if [ -s "$gs_f" ] && [ -s "$gi_f" ]; then
+            local gs_sz gi_sz
+            gs_sz=$(ls -lh "$gs_f" 2>/dev/null | awk '{print $5}' || echo "OK")
+            gi_sz=$(ls -lh "$gi_f" 2>/dev/null | awk '{print $5}' || echo "OK")
+            st3="ok"
+            det3="规则库完整 (geosite.dat=${gs_sz}, geoip.dat=${gi_sz})"
         else
-            st3="warn"
+            if [ -f "$CONFIG" ] && grep -qE 'geosite:|geoip:' "$CONFIG" 2>/dev/null; then
+                st3="fail"
+            else
+                st3="warn"
+            fi
+            det3="缺少分流规则文件 (${XRAY_ASSET_DIR}/geosite.dat 或 geoip.dat)"
+            hint3="请执行 xm doctor --fix 或 xm update-geo 自动补齐"
         fi
-        det3="缺少分流规则文件 (${XRAY_ASSET_DIR}/geosite.dat 或 geoip.dat)"
-        hint3="请执行 xm doctor --fix 或 xm update-geo 自动补齐"
     fi
     _doc_record "geo_assets" "GeoSite / GeoIP 规则库完整性" "$st3" "$fx3" "$det3" "$hint3"
 
     # --- [4/8] SSL / 短期 IP 证书有效性、rejectUnknownSni 防探测一致性与 ECH 密钥同步 ---
     local st4="ok" fx4="false" det4="" hint4=""
-    if [ "$TUNNEL_MODE" = "1" ]; then
+    if [ "$only_warp_mode" -eq 1 ]; then
+        st4="ok"
+        det4="仅安装 WARP 模式无需本地 SSL 证书"
+    elif [ "$TUNNEL_MODE" = "1" ]; then
         st4="ok"
         det4="容器/隧道穿透模式由 Cloudflare 边缘自动托管公网 TLS，本地免证书"
     else
@@ -2857,32 +2924,46 @@ manage_doctor() {
 
     # --- [7/8] WARP 双引擎凭据权限与服务就绪度 ---
     local st7="ok" fx7="false" det7="" hint7=""
-    local uses_wg7=0 uses_socks7=0 wfile7="${WARP_CACHE_FILE:-${etc_dir}/warp-tunnel.json}"
-    if [ -f "$CONFIG" ]; then
+    local uses_wg7=0 uses_socks7=0 wfile7="${WARP_CACHE_FILE:-${etc_dir}/warp-tunnel.json}" clic7="${WARP_CLIENT_LICENSE_FILE:-${etc_dir}/.warp_client_license}"
+    if [ "$only_warp_mode" -eq 1 ]; then
+        uses_socks7=1
+    elif [ -f "$CONFIG" ]; then
         if grep -q '"wireguard"' "$CONFIG" 2>/dev/null; then uses_wg7=1; fi
         if grep -q '"socks-warp"' "$CONFIG" 2>/dev/null; then uses_socks7=1; fi
     fi
-    local bad_wperm7=0 wmode7=""
-    if [ -f "$wfile7" ]; then
-        wmode7=$(_doctor_stat_octal "$wfile7")
-        if [ -n "$wmode7" ] && [ $(( 8#$wmode7 & 8#077 )) -ne 0 ]; then
+    local bad_wperm7=0 wmode7="" _wf7=""
+    for _wf7 in "$wfile7" "$clic7"; do
+        [ -f "$_wf7" ] || continue
+        local _m7=""
+        _m7=$(_doctor_stat_octal "$_wf7")
+        [ "$_wf7" = "$wfile7" ] && wmode7="$_m7"
+        if [ -n "$_m7" ] && [ $(( 8#$_m7 & 8#077 )) -ne 0 ]; then
             bad_wperm7=1
             if [ "$do_fix" -eq 1 ]; then
-                if chmod 600 "$wfile7" 2>/dev/null; then
+                if chmod 600 "$_wf7" 2>/dev/null; then
                     local wmode_after=""
-                    wmode_after=$(_doctor_stat_octal "$wfile7")
+                    wmode_after=$(_doctor_stat_octal "$_wf7")
                     if [ -n "$wmode_after" ] && [ $(( 8#$wmode_after & 8#077 )) -eq 0 ]; then
-                        bad_wperm7=0
-                        wmode7="$wmode_after"
+                        [ "$_wf7" = "$wfile7" ] && wmode7="$wmode_after"
                         fx7="true"
                     elif [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]]; then
-                        bad_wperm7=0
-                        wmode7="600"
+                        [ "$_wf7" = "$wfile7" ] && wmode7="600"
                         fx7="true"
                     fi
                 fi
             fi
         fi
+    done
+    if [ "$bad_wperm7" -eq 1 ] && [ "$fx7" = "true" ]; then
+        bad_wperm7=0
+        for _wf7 in "$wfile7" "$clic7"; do
+            [ -f "$_wf7" ] || continue
+            local _m7chk=""
+            _m7chk=$(_doctor_stat_octal "$_wf7")
+            if [ -n "$_m7chk" ] && [ $(( 8#$_m7chk & 8#077 )) -ne 0 ] && [[ "${OSTYPE:-}" != msys* && "${OSTYPE:-}" != cygwin* ]]; then
+                bad_wperm7=1
+            fi
+        done
     fi
 
     if [ "$uses_wg7" -eq 1 ]; then
@@ -2903,7 +2984,15 @@ manage_doctor() {
         fi
         if [ "$warp_alive7" -eq 0 ] && [ "$do_fix" -eq 1 ] && [ "$deep_mode" -eq 0 ]; then
             if is_systemd; then systemctl restart warp-svc >/dev/null 2>&1 || true; fi
-            if command -v warp-cli >/dev/null 2>&1; then warp-cli --accept-tos connect >/dev/null 2>&1 || true; fi
+            if command -v warp-cli >/dev/null 2>&1; then
+                local _wci
+                for _wci in $(seq 1 10); do
+                    warp-cli --accept-tos status >/dev/null 2>&1 && break
+                    sleep 0.5
+                done
+                warp-cli --accept-tos mode proxy >/dev/null 2>&1 || warp-cli --accept-tos set-mode proxy >/dev/null 2>&1 || true
+                warp-cli --accept-tos connect >/dev/null 2>&1 || true
+            fi
             if { is_systemd && systemctl is-active --quiet warp-svc 2>/dev/null; } || is_proc_alive warp-svc; then
                 warp_alive7=1
                 fx7="true"

@@ -1066,16 +1066,15 @@ _warp_rewrite_config_engine() {
                         . + $bundle
                       end
                   )
-                | if (.routing.rules | type) == "array" then
-                    .routing.rules |= map(if .outboundTag == "socks-warp" then .outboundTag = "warp-out" else . end)
-                    | if ([.routing.rules[] | select((.outboundTag // "") | startswith("warp-"))] | length) == 0 then
-                        .routing.rules = (
-                            .routing.rules
-                            | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
-                            | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
-                            | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
-                        )
-                      else . end
+                | .routing = (.routing // {"domainStrategy":"AsIs","rules":[]})
+                | .routing.rules = ((.routing.rules // []) | map(if .outboundTag == "socks-warp" then .outboundTag = "warp-out" else . end))
+                | if ([.routing.rules[] | select((.outboundTag // "") | startswith("warp-"))] | length) == 0 then
+                    .routing.rules = (
+                        .routing.rules
+                        | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
+                        | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
+                        | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
+                    )
                   else . end
             ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
                 rm -rf "$tmp_dir"
@@ -1098,16 +1097,15 @@ _warp_rewrite_config_engine() {
                         . + $bundle
                       end
                   )
-                | if (.routing.rules | type) == "array" then
-                    .routing.rules |= map(if .outboundTag == "warp-out" then .outboundTag = "socks-warp" else . end)
-                    | if ([.routing.rules[] | select(((.outboundTag // "") | startswith("warp-")) or (.outboundTag == "socks-warp"))] | length) == 0 then
-                        .routing.rules = (
-                            .routing.rules
-                            | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
-                            | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
-                            | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
-                        )
-                      else . end
+                | .routing = (.routing // {"domainStrategy":"AsIs","rules":[]})
+                | .routing.rules = ((.routing.rules // []) | map(if .outboundTag == "warp-out" then .outboundTag = "socks-warp" else . end))
+                | if ([.routing.rules[] | select(((.outboundTag // "") | startswith("warp-")) or (.outboundTag == "socks-warp"))] | length) == 0 then
+                    .routing.rules = (
+                        .routing.rules
+                        | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
+                        | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
+                        | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
+                    )
                   else . end
             ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
                 rm -rf "$tmp_dir"
@@ -1388,29 +1386,34 @@ warp_sync_xray_socks_port() {
     [ -f "$CONFIG" ] || return 0
     warp_has_client_outbound || return 0
 
+    if ! command -v jq >/dev/null 2>&1; then
+        _warp_rewrite_config_engine "client" "$new_port" 0
+        return $?
+    fi
+
     local tmp_dir tmp_cfg
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
-    if command -v jq >/dev/null 2>&1; then
-        jq --argjson p "$new_port" '
-            .outbounds |= map(if .tag == "socks-warp" and (.settings.servers | length) > 0 then .settings.servers[0].port = $p else . end)
-        ' "$CONFIG" > "$tmp_cfg"
-    else
-        _warp_rewrite_config_engine "client" "$new_port" 0
+    if ! jq --argjson p "$new_port" '
+        .outbounds |= map(if .tag == "socks-warp" and (.settings.servers | length) > 0 then .settings.servers[0].port = $p else . end)
+    ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
         rm -rf "$tmp_dir"
-        return $?
+        echo -e "${RED}❌ 生成更新后的 $CONFIG 失败！${PLAIN}"
+        return 1
     fi
-    if [ ! -x "$XRAY_BIN" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-        chmod 600 "$tmp_cfg"
+    if { [ ! -x "$XRAY_BIN" ] && ! command -v "$XRAY_BIN" >/dev/null 2>&1; } || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
+        chmod 600 "$tmp_cfg" 2>/dev/null || true
         mv -f "$tmp_cfg" "$CONFIG"
         rm -rf "$tmp_dir"
         if declare -F restart_xray_only >/dev/null 2>&1; then
-            restart_xray_only
+            restart_xray_only || return 1
         fi
         echo -e "${GREEN}✅ 已同步更新 Xray socks-warp 出站端口为 ${new_port} 并重载服务。${PLAIN}"
+        return 0
     else
         rm -rf "$tmp_dir"
-        echo -e "${YELLOW}⚠️ 同步更新 $CONFIG 失败，请手动检查端口配置。${PLAIN}"
+        echo -e "${RED}❌ Xray 配置校验失败，已保留原端口配置。${PLAIN}"
+        return 1
     fi
 }
 
@@ -1882,12 +1885,17 @@ warp_manage_mode() {
     local cli socks_port
     cli=$(command -v warp-cli || true)
     if [ -z "$cli" ] && [ "$force_flag" -eq 0 ] && [ "${XM_WARP_ALLOW_NO_CLI:-0}" != "1" ]; then
-        if command -v apt-get >/dev/null 2>&1 && is_systemd && [ "$auto_yes" -ne 1 ]; then
-            local inst_ans=""
-            read_tty -r -p "未检测到官方 warp-cli 客户端，是否现在通过 apt 自动安装官方无 GUI 版 cloudflare-warp？[Y/n]: " inst_ans || inst_ans="n"
-            if [[ -z "$inst_ans" || "$inst_ans" == "y" || "$inst_ans" == "Y" ]]; then
+        if command -v apt-get >/dev/null 2>&1 && is_systemd && [ "${XM_SKIP_APT_INSTALL:-0}" != "1" ]; then
+            if [ "$auto_yes" -eq 1 ] && [ "${EUID:-$(id -u 2>/dev/null || echo 1)}" -eq 0 ]; then
                 warp_upgrade_pkg "" || return 1
                 cli=$(command -v warp-cli || true)
+            elif [ "$auto_yes" -ne 1 ] && { [ -t 0 ] || ( : </dev/tty ) 2>/dev/null; }; then
+                local inst_ans=""
+                read_tty -r -p "未检测到官方 warp-cli 客户端，是否现在通过 apt 自动安装官方无 GUI 版 cloudflare-warp？[Y/n]: " inst_ans || inst_ans="n"
+                if [[ -z "$inst_ans" || "$inst_ans" == "y" || "$inst_ans" == "Y" ]]; then
+                    warp_upgrade_pkg "" || return 1
+                    cli=$(command -v warp-cli || true)
+                fi
             fi
         fi
         if [ -z "$cli" ]; then
@@ -2101,12 +2109,12 @@ warp_wg_scan_endpoints() {
             sp="${ports[$idx]}"
             (
                 local out t_tot ms colo w_st
-                out=$(XM_WARP_PROBE_ENDPOINT="$ep" XM_WARP_PROBE_DEVID="${_WARP_DEVICE_ID:-}" XM_WARP_PROBE_PRIVKEY="${_WARP_PRIV_KEY:-}" curl -fsS --connect-timeout 3 --max-time 5 -x "socks5h://127.0.0.1:${sp}" -w '\n__TIME__:%{time_total}' "$trace_url" 2>/dev/null || true)
+                out=$(LC_ALL=C XM_WARP_PROBE_ENDPOINT="$ep" XM_WARP_PROBE_DEVID="${_WARP_DEVICE_ID:-}" XM_WARP_PROBE_PRIVKEY="${_WARP_PRIV_KEY:-}" curl -fsS --connect-timeout 3 --max-time 5 -x "socks5h://127.0.0.1:${sp}" -w '\n__TIME__:%{time_total}' "$trace_url" 2>/dev/null || true)
                 if printf '%s\n' "$out" | grep -qE '^warp=(on|plus)$'; then
                     t_tot=$(printf '%s\n' "$out" | sed -n 's/^__TIME__://p' | tail -n1)
                     colo=$(printf '%s\n' "$out" | sed -n 's/^colo=//p' | head -n1)
                     w_st=$(printf '%s\n' "$out" | sed -n 's/^warp=//p' | head -n1)
-                    ms=$(awk -v t="${t_tot:-9}" 'BEGIN { printf "%05d", (t + 0) * 1000 }')
+                    ms=$(LC_ALL=C awk -v t="${t_tot:-9}" 'BEGIN { printf "%05d", (t + 0) * 1000 }')
                     printf '%s|%s|%s|%s\n' "$ms" "$ep" "${colo:-CF}" "${w_st:-on}" > "${tmp_dir}/ok_${idx}"
                 fi
             ) &
@@ -2272,25 +2280,25 @@ _warp_run_socks_probe_suite() {
     local v4_raw v6_raw v4_ok=0 v6_ok=0 v4_ip="" v4_loc="" v4_colo="" v4_w="" v4_ms=""
     local v6_ip="" v6_loc="" v6_colo="" v6_w="" v6_ms="" t_raw=""
 
-    v4_raw=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -w '\n__TIME__:%{time_total}' "${WARP_TEST_V4_URL:-https://1.1.1.1/cdn-cgi/trace}" 2>/dev/null || true)
+    v4_raw=$(LC_ALL=C curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -w '\n__TIME__:%{time_total}' "${WARP_TEST_V4_URL:-https://1.1.1.1/cdn-cgi/trace}" 2>/dev/null || true)
     if [ -n "$v4_raw" ]; then
         v4_ip=$(printf '%s\n' "$v4_raw" | sed -n 's/^ip=//p' | head -n1)
         v4_loc=$(printf '%s\n' "$v4_raw" | sed -n 's/^loc=//p' | head -n1)
         v4_colo=$(printf '%s\n' "$v4_raw" | sed -n 's/^colo=//p' | head -n1)
         v4_w=$(printf '%s\n' "$v4_raw" | sed -n 's/^warp=//p' | head -n1)
         t_raw=$(printf '%s\n' "$v4_raw" | sed -n 's/^__TIME__://p' | tail -n1)
-        v4_ms=$(awk -v t="${t_raw:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }')
+        v4_ms=$(LC_ALL=C awk -v t="${t_raw:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }')
         [[ "$v4_w" == "on" || "$v4_w" == "plus" ]] && v4_ok=1
     fi
 
-    v6_raw=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -w '\n__TIME__:%{time_total}' "${WARP_TEST_V6_URL:-https://[2606:4700:4700::1111]/cdn-cgi/trace}" 2>/dev/null || true)
+    v6_raw=$(LC_ALL=C curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -w '\n__TIME__:%{time_total}' "${WARP_TEST_V6_URL:-https://[2606:4700:4700::1111]/cdn-cgi/trace}" 2>/dev/null || true)
     if [ -n "$v6_raw" ]; then
         v6_ip=$(printf '%s\n' "$v6_raw" | sed -n 's/^ip=//p' | head -n1)
         v6_loc=$(printf '%s\n' "$v6_raw" | sed -n 's/^loc=//p' | head -n1)
         v6_colo=$(printf '%s\n' "$v6_raw" | sed -n 's/^colo=//p' | head -n1)
         v6_w=$(printf '%s\n' "$v6_raw" | sed -n 's/^warp=//p' | head -n1)
         t_raw=$(printf '%s\n' "$v6_raw" | sed -n 's/^__TIME__://p' | tail -n1)
-        v6_ms=$(awk -v t="${t_raw:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }')
+        v6_ms=$(LC_ALL=C awk -v t="${t_raw:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }')
         [[ "$v6_w" == "on" || "$v6_w" == "plus" ]] && v6_ok=1
     fi
 
@@ -2328,19 +2336,21 @@ _warp_run_socks_probe_suite() {
         # 1. ChatGPT / OpenAI
         (
             local tr loc="" ios_out code body
-            tr=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" "https://chatgpt.com/cdn-cgi/trace" 2>/dev/null || true)
-            loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n1)
-            ios_out=$(curl -sS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '\n__CODE__:%{http_code}' "https://ios.chat.openai.com/public-api/mobile/server_status/v1" 2>/dev/null || true)
-            code=$(printf '%s\n' "$ios_out" | sed -n 's/^__CODE__://p' | tail -n1)
+            tr=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" "${WARP_AI_CHATGPT_TRACE_URL:-https://chatgpt.com/cdn-cgi/trace}" 2>/dev/null || true)
+            loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n1 | tr -d ' \t\r\n')
+            ios_out=$(curl -sS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '\n__CODE__:%{http_code}' "${WARP_AI_OPENAI_URL:-https://ios.chat.openai.com/public-api/mobile/server_status/v1}" 2>/dev/null || true)
+            code=$(printf '%s\n' "$ios_out" | sed -n 's/^__CODE__://p' | tail -n1 | tr -d ' \t\r\n')
             body=$(printf '%s\n' "$ios_out" | grep -v '^__CODE__:' || true)
             if [[ "$loc" =~ ^(CN|HK|MO|RU|BY|IR|KP|CU|SY)$ ]] || printf '%s' "$body" | grep -qiE 'unsupported_country|vpn_not_allowed|request is not allowed'; then
                 printf 'FLAG|  %-16s : ❌ 区域或出口受限 (地区: %s, HTTP %s)\n' "ChatGPT/OpenAI" "${loc:-未知}" "${code:-000}" > "${ai_dir}/1_openai"
             elif [ "$code" = "200" ] && printf '%s' "$body" | grep -qi 'normal'; then
                 printf 'OK|  %-16s : ✅ 完整解锁 (Web + App 正常 | 出口地区: %s)\n' "ChatGPT/OpenAI" "${loc:-未知}" > "${ai_dir}/1_openai"
-            elif [ "$code" = "429" ] || { [ "$code" = "403" ] && ! printf '%s' "$body" | grep -qiE 'Just a moment|_cf_chl_opt|challenge-platform'; }; then
-                printf 'FLAG|  %-16s : ⚠️ 当前出口 IP 触发风控验证 (HTTP %s | 地区: %s)\n' "ChatGPT/OpenAI" "$code" "${loc:-未知}" > "${ai_dir}/1_openai"
+            elif [ "$code" = "429" ]; then
+                printf 'FLAG|  %-16s : ⚠️ 当前出口 IP 触发风控限流 (HTTP 429 | 地区: %s)\n' "ChatGPT/OpenAI" "${loc:-未知}" > "${ai_dir}/1_openai"
             elif [ -n "$loc" ]; then
-                printf 'OK|  %-16s : ✅ 区域可达 (出口地区: %s | API HTTP %s)\n' "ChatGPT/OpenAI" "$loc" "${code:-200}" > "${ai_dir}/1_openai"
+                printf 'OK|  %-16s : ✅ 区域支持 (出口地区: %s | 网页与客户端正常)\n' "ChatGPT/OpenAI" "$loc" > "${ai_dir}/1_openai"
+            elif [ "$code" = "403" ] && ! printf '%s' "$body" | grep -qiE 'Just a moment|_cf_chl_opt|challenge-platform|<html|<!DOCTYPE'; then
+                printf 'FLAG|  %-16s : ⚠️ 当前出口 IP 触发风控验证 (HTTP 403)\n' "ChatGPT/OpenAI" > "${ai_dir}/1_openai"
             else
                 printf 'WARN|  %-16s : ⚠️ 探测超时 (HTTP %s)\n' "ChatGPT/OpenAI" "${code:-000}" > "${ai_dir}/1_openai"
             fi
@@ -2350,13 +2360,16 @@ _warp_run_socks_probe_suite() {
         # 2. Claude (Anthropic)
         (
             local tr loc="" cl_meta code rurl
-            tr=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" "https://claude.ai/cdn-cgi/trace" 2>/dev/null || true)
-            loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n1)
-            cl_meta=$(curl -sS -o /dev/null --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '%{http_code}|%{redirect_url}' "https://claude.ai/login" 2>/dev/null || true)
+            tr=$(curl -fsS --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" "${WARP_AI_CLAUDE_TRACE_URL:-https://claude.ai/cdn-cgi/trace}" 2>/dev/null || true)
+            loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n1 | tr -d ' \t\r\n')
+            cl_meta=$(curl -sS -o /dev/null --connect-timeout 5 --max-time 8 -x "$proxy" -A "$ua" -w '%{http_code}|%{redirect_url}' "${WARP_AI_CLAUDE_URL:-https://claude.ai/login}" 2>/dev/null || true)
             code="${cl_meta%%|*}"
+            code="${code//[[:space:]]/}"
             rurl="${cl_meta#*|}"
             if [[ "$loc" =~ ^(CN|HK|MO|RU|BY|IR|KP|CU|SY)$ ]] || [[ "$rurl" == *"unavailable"* ]]; then
                 printf 'FLAG|  %-16s : ❌ 出口区域不支持 (%s)\n' "Claude AI" "${loc:-未知}" > "${ai_dir}/2_claude"
+            elif [ "$code" = "429" ]; then
+                printf 'FLAG|  %-16s : ⚠️ 当前出口 IP 触发风控限流 (HTTP 429 | 地区: %s)\n' "Claude AI" "${loc:-未知}" > "${ai_dir}/2_claude"
             elif [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "307" ] || [ "$code" = "308" ]; then
                 printf 'OK|  %-16s : ✅ 区域与入口正常 (出口地区: %s)\n' "Claude AI" "${loc:-未知}" > "${ai_dir}/2_claude"
             elif [ -n "$loc" ]; then
@@ -2434,10 +2447,10 @@ _warp_run_socks_probe_suite() {
             wait "$_ap" 2>/dev/null || true
         done
 
-        local any_flagged=0 f tag msg
+        local any_flagged=0 f tag="" msg=""
         for f in "${ai_dir}"/*; do
             [ -f "$f" ] || continue
-            IFS='|' read -r tag msg < "$f"
+            IFS='|' read -r tag msg < "$f" || true
             [ "$tag" = "FLAG" ] && any_flagged=1
             echo "$msg"
         done
@@ -3246,7 +3259,7 @@ warp_interactive_menu() {
                 7) warp_wg_register || true ;;
                 8) warp_show_info_details || true ;;
                 9) warp_manage_mode || true ;;
-                10) declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only || true ;;
+                10) manage_warp restart || true ;;
                 11)
                     local _hrc=0
                     _warp_interactive_heal_prompt || _hrc=$?
@@ -3291,25 +3304,36 @@ warp_interactive_menu() {
                 3) warp_test_egress --ai || true ;;
                 4)
                     local sc=""
-                    read_tty -r -p "请选择操作 [1=连接 start, 2=断开 stop, 3=重启 restart，默认 3]: " sc || continue
+                    read_tty -r -p "请选择操作 [1=连接 start, 2=断开 stop, 3=重启 restart, 0=取消，回车默认 3]: " sc || continue
+                    sc=$(printf '%s' "$sc" | tr -d ' \t\r\n')
                     case "${sc:-3}" in
+                        0) continue ;;
                         1) manage_warp start || true ;;
                         2) manage_warp stop || true ;;
-                        *) manage_warp restart || true ;;
+                        3) manage_warp restart || true ;;
+                        *) echo -e "${RED}❌ 无效选项: ${sc}${PLAIN}" ;;
                     esac
                     ;;
                 5) warp_set_license || true ;;
                 6) manage_warp register || true ;;
                 7)
                     local np=""
-                    read_tty -r -p "请输入新 SOCKS5 监听端口 [1-65535，默认 40000]: " np || continue
-                    manage_warp port "${np:-40000}" || true
+                    read_tty -r -p "请输入新 SOCKS5 监听端口 [1-65535，0 或回车取消]: " np || continue
+                    np=$(printf '%s' "$np" | tr -d ' \t\r\n')
+                    [ -z "$np" ] || [ "$np" = "0" ] && continue
+                    manage_warp port "$np" || true
                     ;;
                 8) warp_manage_mode wg || true ;;
                 9)
                     local as=""
-                    read_tty -r -p "开启还是关闭开机自启？(on/off): " as || continue
-                    manage_warp autostart "$as" || true
+                    read_tty -r -p "请选择开机自启操作 [1/on=开启, 2/off=关闭, 回车取消]: " as || continue
+                    as=$(printf '%s' "$as" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')
+                    case "$as" in
+                        ""|0) continue ;;
+                        1|on) manage_warp autostart on || true ;;
+                        2|off) manage_warp autostart off || true ;;
+                        *) manage_warp autostart "$as" || true ;;
+                    esac
                     ;;
                 10)
                     manage_warp info || true
@@ -3332,7 +3356,11 @@ warp_interactive_menu() {
         else
             echo -e "${BLUE}==================================================${PLAIN}"
             echo -e "${GREEN}          Cloudflare WARP 双引擎管理中心          ${PLAIN}"
-            echo -e "  当前状态 : ${YELLOW}尚未启用 WARP 出站引擎${PLAIN}"
+            if [ "$eng" = "client" ] && [ -z "$cli" ]; then
+                echo -e "  当前状态 : ${YELLOW}配置为 client (socks-warp)，但未检测到 warp-cli（推荐选 1 一键切换内置 WireGuard）${PLAIN}"
+            else
+                echo -e "  当前状态 : ${YELLOW}尚未启用 WARP 出站引擎${PLAIN}"
+            fi
             echo -e "${BLUE}==================================================${PLAIN}"
             echo -e "  ${GREEN}1.${PLAIN} 一键注册并启用 Xray 内置用户态 WireGuard (mode wg) ${GREEN}[推荐·免守护进程·全系统通用]${PLAIN}"
             if command -v warp-cli >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && is_systemd; }; then

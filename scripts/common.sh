@@ -393,8 +393,9 @@ ensure_dat() {
             fi
         fi
 
+        chmod 644 "$tmp_file" 2>/dev/null || true
         mv -f "$tmp_file" "$target"
-        chmod 644 "$target"
+        chmod 644 "$target" 2>/dev/null || true
         rm -f "/usr/local/bin/${file}" "/etc/xray/${file}"
         rm -rf "$tmp_dir"
     done
@@ -999,6 +1000,7 @@ _cf_common_kill_pid() {
         sleep 0.05
     done
     kill -9 "$p" 2>/dev/null || true
+    return 0
 }
 
 cleanup_cf_bench_handoff_probe() {
@@ -1020,6 +1022,7 @@ cleanup_cf_bench_handoff_probe() {
     _CF_COMMON_PROBE_PIDS=()
     _CF_COMMON_PROBE_LOGS=()
     rm -f /etc/xray/.cf_maint.lock 2>/dev/null || true
+    return 0
 }
 
 _cf_common_stop_existing_except() {
@@ -1034,10 +1037,13 @@ _cf_common_stop_existing_except() {
             pids=$(pgrep -x cloudflared 2>/dev/null || true)
         fi
         for p in $pids; do
-            [ -n "$keep_pid" ] && [ "$p" = "$keep_pid" ] && continue
+            if [ -n "$keep_pid" ] && [ "$p" = "$keep_pid" ]; then
+                continue
+            fi
             _cf_common_kill_pid "$p"
         done
     fi
+    return 0
 }
 
 _cf_common_prewarm_dns() {
@@ -2196,7 +2202,7 @@ extract_uuid_from_config() {
     local cfg="$1"
     [ -f "$cfg" ] || return 0
     if command -v jq >/dev/null 2>&1; then
-        jq -r '(.inbounds // [])[] | (.settings.clients // [])[] | .id // empty' "$cfg" 2>/dev/null | grep -E '^[0-9a-fA-F-]{36}$' | head -n1
+        jq -r '(.inbounds // [])[] | select((.protocol // "vless") == "vless") | (.settings.clients // [])[] | .id // empty' "$cfg" 2>/dev/null | grep -E '^[0-9a-fA-F-]{36}$' | head -n1
     else
         grep -oE '"id"[[:space:]]*:[[:space:]]*"[0-9a-fA-F-]{36}"' "$cfg" 2>/dev/null | head -n1 | grep -oE '[0-9a-fA-F-]{36}'
     fi
@@ -3615,6 +3621,7 @@ apply_migrated_routing() {
           else . end
     ' "$new_cfg" > "$merged_tmp" 2>/dev/null && \
        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$merged_tmp" >/dev/null 2>&1; then
+        chmod 600 "$merged_tmp" 2>/dev/null || true
         mv -f "$merged_tmp" "$new_cfg"
         final_ds=$(jq -r '.routing.domainStrategy // "AsIs"' "$new_cfg" 2>/dev/null || echo "AsIs")
         final_cnt=$(jq -r '(.routing.rules // []) | length' "$new_cfg" 2>/dev/null || echo 0)
@@ -3921,6 +3928,7 @@ merge_preserved_xray_state() {
                   ((.streamSettings.tlsSettings.minVersion // "") == "")
                   or ((.streamSettings.tlsSettings | has("rejectUnknownSni")) | not)
                   or ($cert_checked and ((.streamSettings.tlsSettings.rejectUnknownSni // null) != $has_dns_san))
+                  or ($cert_checked and ($has_dns_san | not) and ((.streamSettings.tlsSettings.echServerKeys // "") != ""))
                 ))
               )
             | select(. == true)
@@ -4087,6 +4095,7 @@ merge_preserved_xray_state() {
           else . end
     ' "$old_cfg" "$new_cfg" > "$merged_tmp" 2>/dev/null && \
        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$merged_tmp" >/dev/null 2>&1; then
+        chmod 600 "$merged_tmp" 2>/dev/null || true
         mv -f "$merged_tmp" "$new_cfg"
         [ "${#items_desc[@]}" -gt 0 ] && [ "$migrate_user_state" = "true" ] && log_ok "✅ 已自动迁移并保留: ${items_desc[*]}"
     else
@@ -4235,6 +4244,7 @@ adapt_xray_config_to_host_stack() {
           end
     ' "$cfg_file" > "$stack_tmp" 2>/dev/null && \
        XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$stack_tmp" >/dev/null 2>&1; then
+        chmod 600 "$stack_tmp" 2>/dev/null || true
         mv -f "$stack_tmp" "$cfg_file"
         if [ "$host_v4" -eq 0 ] && [ "$host_v6" -eq 1 ]; then
             log_ok "🌐 [协议栈适配] 检测到当前 VPS 为【纯 IPv6 单栈】：直连已锁定 IPv6，纯 IPv4 站点/IP 将自动经 WARP IPv4 兜底访问。"

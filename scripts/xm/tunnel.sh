@@ -1,6 +1,20 @@
 #!/bin/bash
 # xm 模块: Cloudflare Tunnel (cloudflared) 安装升级、Token 校验、H2/H3 自动测速优选、优选 CDN 与隧道全生命周期管理
 
+: "${RED:=\033[31m}"
+: "${GREEN:=\033[32m}"
+: "${YELLOW:=\033[33m}"
+: "${BLUE:=\033[34m}"
+: "${CYAN:=\033[36m}"
+: "${PLAIN:=\033[0m}"
+: "${XRAY_BIN:=/usr/local/bin/xray}"
+: "${CF_BIN:=/usr/local/bin/cloudflared}"
+: "${XRAY_ASSET_DIR:=/usr/local/share/xray}"
+: "${CONFIG:=/etc/xray/config.json}"
+: "${TUNNEL_CONF:=/etc/xray/tunnel.conf}"
+: "${TUNNEL_ENV:=/etc/xray/tunnel.env}"
+: "${CDN_HOST:=www.shopify.com}"
+
 CF_MAINT_LOCK="${CF_MAINT_LOCK:-/etc/xray/.cf_maint.lock}"
 _CF_PROBE_PIDS=()
 _CF_PROBE_LOGS=()
@@ -10,7 +24,7 @@ _CF_HANDOFF_LOG=""
 _CF_BENCH_ABORTED=0
 
 _cf_acquire_maint_lock() {
-    mkdir -p /etc/xray 2>/dev/null || true
+    mkdir -p "$(dirname "$CF_MAINT_LOCK")" 2>/dev/null || true
     printf '%s\n' "$$" > "$CF_MAINT_LOCK" 2>/dev/null || true
 }
 
@@ -1378,6 +1392,9 @@ _cf_create_snapshot() {
     if is_xm_managed_cloudflared_unit; then
         cp -pf /etc/systemd/system/cloudflared.service "${snap_dir}/cloudflared.service"
     fi
+    if [ -f /etc/init.d/cloudflared ] && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+        cp -pf /etc/init.d/cloudflared "${snap_dir}/cloudflared.initd"
+    fi
     if is_cloudflared_running; then
         printf '1\n' > "${snap_dir}/was_running"
     else
@@ -1431,6 +1448,13 @@ _cf_restore_snapshot() {
             rm -f /etc/systemd/system/cloudflared.service
             systemctl daemon-reload >/dev/null 2>&1 || true
         fi
+    elif [ -f "${snap_dir}/cloudflared.initd" ]; then
+        cp -pf "${snap_dir}/cloudflared.initd" /etc/init.d/cloudflared
+        chmod 755 /etc/init.d/cloudflared 2>/dev/null || true
+    elif [ -f /etc/init.d/cloudflared ] && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+        command -v rc-service >/dev/null 2>&1 && rc-service cloudflared stop >/dev/null 2>&1 || true
+        command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default >/dev/null 2>&1 || true
+        rm -f /etc/init.d/cloudflared /run/cloudflared.pid 2>/dev/null || true
     fi
 
     load_tunnel_meta
@@ -1616,6 +1640,7 @@ resolve_cf_proto_choice_with_optional_bench() {
                 echo -e "\n${YELLOW}⚠️ 已中止 H2/H3 协议测速，正在恢复原有隧道状态...${PLAIN}"
                 return 130
             fi
+            _cf_release_maint_lock
             _RESOLVED_CF_PROTO="$_CF_BENCH_WINNER"
             _RESOLVED_CF_PROTO_MODE="auto"
             ;;
@@ -2222,6 +2247,10 @@ configure_cf_tunnel_flow() {
     local cli_tok="" cli_dom="" cli_port="" cli_path="" cli_proto="" cli_ipv="" cli_cdn="" has_cli_cdn=0 auto_yes=0
     while [ $# -gt 0 ]; do
         case "$1" in
+            help|-h|--help)
+                tunnel_print_help
+                return 0
+                ;;
             --token|-t)
                 [ $# -ge 2 ] || { echo -e "${RED}❌ --token 缺少参数！${PLAIN}"; return 1; }
                 cli_tok="$2"; shift 2 ;;
@@ -2256,8 +2285,13 @@ configure_cf_tunnel_flow() {
         esac
     done
 
-    local uuid cur_port cur_path default_port default_path has_existing=0
-    uuid=$(get_inbound_field "" "uuid")
+    local uuid="" cur_port="" cur_path="" default_port default_path has_existing=0
+    if declare -F get_inbound_field >/dev/null 2>&1; then
+        uuid=$(get_inbound_field "" "uuid" 2>/dev/null || true)
+    fi
+    if [ -z "$uuid" ]; then
+        uuid=$(jq -r '(.inbounds // [])[] | (.settings.clients // [])[]? | .id // empty' "$CONFIG" 2>/dev/null | grep -E '^[0-9a-fA-F-]{36}$' | head -n1 || true)
+    fi
     if [ -z "$uuid" ]; then
         echo -e "${RED}❌ 未能从 $CONFIG 解析到现有 UUID！${PLAIN}"
         return 1
@@ -2440,6 +2474,7 @@ _cf_disable_optional_tunnel() {
     local auto_yes=0 _a
     for _a in "$@"; do
         case "$_a" in
+            help|-h|--help) tunnel_print_help; return 0 ;;
             --yes|-y) auto_yes=1 ;;
         esac
     done
@@ -2492,6 +2527,10 @@ _cf_disable_optional_tunnel() {
         fi
     else
         stop_cf_tunnel_service_quiet
+        if [ -f /etc/init.d/cloudflared ] && grep -qF '/etc/xray/tunnel.env' /etc/init.d/cloudflared 2>/dev/null; then
+            command -v rc-update >/dev/null 2>&1 && rc-update del cloudflared default >/dev/null 2>&1 || true
+            rm -f /etc/init.d/cloudflared /run/cloudflared.pid 2>/dev/null || true
+        fi
     fi
 
     rm -f "$TUNNEL_CONF" "$TUNNEL_ENV" "$CF_MAINT_LOCK" /var/log/cloudflared.log
@@ -2579,15 +2618,17 @@ _cf_tunnel_interactive_menu() {
 }
 
 manage_native_tunnel() {
+    local _targ
+    for _targ in "$@"; do
+        case "$_targ" in
+            help|-h|--help)
+                tunnel_print_help
+                return 0
+                ;;
+        esac
+    done
     local sub="${1:-}"
     [ $# -gt 0 ] && shift
-
-    case "$sub" in
-        help|-h|--help)
-            tunnel_print_help
-            return 0
-            ;;
-    esac
 
     load_tunnel_meta
 

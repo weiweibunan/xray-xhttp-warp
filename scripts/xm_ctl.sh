@@ -495,7 +495,12 @@ xm_render_dashboard_header() {
             warp_b=" | WARP:${GREEN}●cli${PLAIN}"
         fi
     elif [ ! -f "$CONFIG" ] && command -v warp-cli >/dev/null 2>&1; then
-        warp_b=" | WARP:${GREEN}●cli${PLAIN}"
+        if [ "$_sysd" -eq 1 ] && ! systemctl is-active --quiet warp-svc 2>/dev/null; then
+            warp_b=" | WARP:${RED}○cli停运!${PLAIN}"
+            anom=$((anom + 1))
+        else
+            warp_b=" | WARP:${GREEN}●cli${PLAIN}"
+        fi
     else
         warp_b=" | WARP:${YELLOW}○未开${PLAIN}"
     fi
@@ -684,20 +689,20 @@ menu() {
             5) status_xray ;;
             6) show_log ;;
             7) reset_uuid ;;
-            8) manage_native_tunnel; continue ;;
+            8) manage_native_tunnel && continue ;;
             9) upgrade_core ;;
-            10) manage_geo; continue ;;
+            10) manage_geo && continue ;;
             11) test_config ;;
             12) enable_bbr ;;
             13) set_loglevel ;;
-            14) manage_cert; continue ;;
-            15) manage_warp; continue ;;
+            14) manage_cert && continue ;;
+            15) manage_warp && continue ;;
             16) update_xm_script 1 ;;
             17) reinstall_keep_params 1 ;;
-            18) manage_ssh; continue ;;
-            19) manage_routes; continue ;;
-            20) manage_hy2; continue ;;
-            21) manage_ech; continue ;;
+            18) manage_ssh && continue ;;
+            19) manage_routes && continue ;;
+            20) manage_hy2 && continue ;;
+            21) manage_ech && continue ;;
             22) show_sub ;;
             23) export_migrate_command ;;
             24) uninstall_xray ;;

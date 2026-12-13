@@ -53,12 +53,27 @@ SOCKS_PORT=""
 if [ -n "${MIGRATE_WARP_PORT:-}" ]; then
     SOCKS_PORT="$MIGRATE_WARP_PORT"
 elif command -v warp-cli >/dev/null 2>&1; then
-    SOCKS_PORT=$(warp-cli --accept-tos settings 2>/dev/null | grep -iE 'WarpProxy on port|proxy port|local proxy port' | grep -oE '[0-9]+' | tail -n1 || true)
+    SOCKS_PORT=$(warp-cli --accept-tos settings 2>/dev/null | LC_ALL=C awk '
+        {
+            gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+            line = tolower($0)
+            if (match(line, /warpproxy on port[[:space:]:=]+[0-9]+/) ||
+                match(line, /(proxy|socks5?)[[:space:]_;,-]*port[[:space:]:=]+[0-9]+/) ||
+                match(line, /mode:[[:space:]]*(warp)?proxy[^0-9]*port[[:space:]:=]+[0-9]+/)) {
+                s = substr(line, RSTART, RLENGTH); sub(/^.*[^0-9]/, "", s)
+                if ((s + 0) >= 1 && (s + 0) <= 65535) p = s + 0
+            } else if (match(line, /127\.0\.0\.1:[0-9]+/) && p == "") {
+                s = substr(line, RSTART, RLENGTH); sub(/^127\.0\.0\.1:/, "", s)
+                if ((s + 0) >= 1 && (s + 0) <= 65535) p = s + 0
+            }
+        }
+        END { if (p != "") print p }
+    ' || true)
 fi
 if [ -z "$SOCKS_PORT" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-    SOCKS_PORT=$(jq -r '.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    SOCKS_PORT=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
 fi
-[ -z "$SOCKS_PORT" ] && SOCKS_PORT=40000
+[[ "$SOCKS_PORT" =~ ^[0-9]+$ ]] && [ "$SOCKS_PORT" -ge 1 ] && [ "$SOCKS_PORT" -le 65535 ] || SOCKS_PORT=40000
 
 _PREV_HAS_WG=0
 _PREV_HAS_SOCKS=0
@@ -559,8 +574,16 @@ if [ "$USE_BUILTIN_WARP_WG" -eq 1 ]; then
     else
         log_warn "⚠️ 未能获取 Cloudflare WARP WireGuard 凭据，AI 流量将暂退化为直连出站（安装后可执行 'xm warp register' 一键补全）。"
     fi
-elif [ -n "${OPT_WARP_LICENSE:-${MIGRATE_WARP_LICENSE:-}}" ] && command -v warp-cli >/dev/null 2>&1; then
-    warp-cli --accept-tos registration license "${OPT_WARP_LICENSE:-${MIGRATE_WARP_LICENSE}}" >/dev/null 2>&1 || true
+elif [ -n "${OPT_WARP_LICENSE:-${MIGRATE_WARP_LICENSE:-}}" ]; then
+    _CLI_LIC="${OPT_WARP_LICENSE:-${MIGRATE_WARP_LICENSE}}"
+    if command -v warp-cli >/dev/null 2>&1; then
+        warp-cli --accept-tos registration license "$_CLI_LIC" >/dev/null 2>&1 || \
+            warp-cli --accept-tos set-license "$_CLI_LIC" >/dev/null 2>&1 || true
+    fi
+    _CLI_LIC_FILE="${WARP_CLIENT_LICENSE_FILE:-$(dirname "$XRAY_CONFIG")/.warp_client_license}"
+    mkdir -p "$(dirname "$_CLI_LIC_FILE")" 2>/dev/null || true
+    ( umask 077 && printf '%s\n' "$_CLI_LIC" > "$_CLI_LIC_FILE" ) 2>/dev/null || true
+    chmod 600 "$_CLI_LIC_FILE" 2>/dev/null || true
 fi
 
 [ -z "$UUID" ] && UUID=$(generate_uuid)
@@ -577,40 +600,42 @@ fi
 
 ECH_H3_JSON=""
 ECH_XC_JSON=""
-if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
-    if [ "${MIGRATE_ECH_DIRECT:-}" != "off" ]; then
-        if [ -n "${MIGRATE_ECH_KEYS:-}" ]; then
-            if ! validate_ech_server_keys "$MIGRATE_ECH_KEYS"; then
-                log_err "❌ 传入的 --ech-keys 校验失败（非有效的 Xray ECH 密钥对）！"
-                exit 1
+if [ "$TLS_REJECT_UNKNOWN_SNI" = "true" ]; then
+    if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
+        if [ "${MIGRATE_ECH_DIRECT:-}" != "off" ]; then
+            if [ -n "${MIGRATE_ECH_KEYS:-}" ]; then
+                if ! validate_ech_server_keys "$MIGRATE_ECH_KEYS"; then
+                    log_err "❌ 传入的 --ech-keys 校验失败（非有效的 Xray ECH 密钥对）！"
+                    exit 1
+                fi
+                ECH_KEYS_H3="$MIGRATE_ECH_KEYS"
+                ECH_KEYS_XC="$MIGRATE_ECH_KEYS"
+            else
+                GEN_ECH_KEYS=$(generate_ech_server_keys || true)
+                ECH_KEYS_H3="$GEN_ECH_KEYS"
+                ECH_KEYS_XC="$GEN_ECH_KEYS"
             fi
-            ECH_KEYS_H3="$MIGRATE_ECH_KEYS"
-            ECH_KEYS_XC="$MIGRATE_ECH_KEYS"
-        else
+            [ -n "$ECH_KEYS_H3" ] && ECH_H3_JSON=",
+          \"echServerKeys\": \"${ECH_KEYS_H3}\""
+            [ -n "$ECH_KEYS_XC" ] && ECH_XC_JSON=",
+          \"echServerKeys\": \"${ECH_KEYS_XC}\""
+        fi
+    elif ! is_ech_explicitly_disabled direct; then
+        ECH_KEYS_H3="${SAVED_ECH_H3:-}"
+        ECH_KEYS_XC="${SAVED_ECH_XC:-}"
+        if [ -z "$ECH_KEYS_H3" ] && [ -z "$ECH_KEYS_XC" ]; then
             GEN_ECH_KEYS=$(generate_ech_server_keys || true)
             ECH_KEYS_H3="$GEN_ECH_KEYS"
             ECH_KEYS_XC="$GEN_ECH_KEYS"
+        else
+            ECH_KEYS_H3="${ECH_KEYS_H3:-$ECH_KEYS_XC}"
+            ECH_KEYS_XC="${ECH_KEYS_XC:-$ECH_KEYS_H3}"
         fi
         [ -n "$ECH_KEYS_H3" ] && ECH_H3_JSON=",
           \"echServerKeys\": \"${ECH_KEYS_H3}\""
         [ -n "$ECH_KEYS_XC" ] && ECH_XC_JSON=",
           \"echServerKeys\": \"${ECH_KEYS_XC}\""
     fi
-elif ! is_ech_explicitly_disabled direct; then
-    ECH_KEYS_H3="${SAVED_ECH_H3:-}"
-    ECH_KEYS_XC="${SAVED_ECH_XC:-}"
-    if [ -z "$ECH_KEYS_H3" ] && [ -z "$ECH_KEYS_XC" ]; then
-        GEN_ECH_KEYS=$(generate_ech_server_keys || true)
-        ECH_KEYS_H3="$GEN_ECH_KEYS"
-        ECH_KEYS_XC="$GEN_ECH_KEYS"
-    else
-        ECH_KEYS_H3="${ECH_KEYS_H3:-$ECH_KEYS_XC}"
-        ECH_KEYS_XC="${ECH_KEYS_XC:-$ECH_KEYS_H3}"
-    fi
-    [ -n "$ECH_KEYS_H3" ] && ECH_H3_JSON=",
-          \"echServerKeys\": \"${ECH_KEYS_H3}\""
-    [ -n "$ECH_KEYS_XC" ] && ECH_XC_JSON=",
-          \"echServerKeys\": \"${ECH_KEYS_XC}\""
 fi
 
 TUNNEL_INBOUND_JSON=""
@@ -978,7 +1003,7 @@ if [ "${MIGRATE_HY2_ENABLE:-0}" = "1" ]; then
         HY2_OBFS="$MIGRATE_HY2_OBFS"
     fi
     HY2_ECH_KEYS=""
-    if [ "${MIGRATE_HY2_ECH:-}" != "off" ]; then
+    if [ "${MIGRATE_HY2_ECH:-}" != "off" ] && [ "$TLS_REJECT_UNKNOWN_SNI" = "true" ]; then
         if [ -n "${MIGRATE_HY2_ECH_KEYS:-}" ]; then
             if ! validate_ech_server_keys "$MIGRATE_HY2_ECH_KEYS"; then
                 log_err "❌ 传入的 --hy2-ech-keys 校验失败（非有效的 Xray ECH 密钥对）！"

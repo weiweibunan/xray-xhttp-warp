@@ -32,7 +32,8 @@ if [ "$_INSTALL_NEEDS_ROOT" -eq 1 ] && [ "${EUID:-$(id -u)}" -ne 0 ]; then
                   OPT_WARP_MODE OPT_WARP_LICENSE OPT_WARP_ENDPOINT \
                   MIGRATE_WARP_MODE MIGRATE_WARP_LICENSE WARP_INSTALLED_ENGINE \
                   MIGRATE_WARP_ENDPOINT MIGRATE_WARP_PORT MIGRATE_LOGLEVEL \
-                  MIGRATE_ROUTING_B64 MIGRATE_ROUTING_JSON MIGRATE_IP_STACK; do
+                  MIGRATE_ROUTING_B64 MIGRATE_ROUTING_JSON MIGRATE_IP_STACK \
+                  XM_FORCE_HOST_STACK CDN_HOST; do
             if [ "${!_v+set}" = "set" ]; then
                 _ELEVATE_ENV+=("${_v}=${!_v}")
             fi
@@ -290,7 +291,7 @@ uninstall_all() {
 
     if command -v warp-cli >/dev/null 2>&1; then
         warp-cli --accept-tos disconnect 2>/dev/null || true
-        warp-cli --accept-tos registration delete 2>/dev/null || true
+        warp-cli --accept-tos registration delete 2>/dev/null || warp-cli --accept-tos delete 2>/dev/null || true
     fi
     if is_systemd; then
         systemctl stop warp-proxy-autoconnect.service warp-svc.service xray-nft-ports.service \
@@ -373,7 +374,11 @@ uninstall_all() {
     rm -rf /usr/local/share/xray /usr/local/lib/xm /var/lib/cloudflare-warp
     is_systemd && systemctl daemon-reload 2>/dev/null || true
 
-    if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ]; then
+    local _sudo_acme=""
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ -d "/home/${SUDO_USER}/.acme.sh" ]; then
+        _sudo_acme="/home/${SUDO_USER}/.acme.sh"
+    fi
+    if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ] || [ -n "$_sudo_acme" ]; then
         if [ "$auto_yes" -ne 1 ]; then
             local rm_cert=""
             read_tty -r -p "检测到 SSL 证书 (/etc/xray/cert) 或 acme.sh，是否一并卸载清理？[y/N] (默认回车保留，防重装限频): " rm_cert || rm_cert="n"
@@ -381,8 +386,12 @@ uninstall_all() {
         fi
         if [ "$purge_cert" -eq 1 ]; then
             cleanup_xray_dir_preserving_cert 1
-            [ -x /root/.acme.sh/acme.sh ] && /root/.acme.sh/acme.sh --uninstall >/dev/null 2>&1 || true
+            [ -x /root/.acme.sh/acme.sh ] && /root/.acme.sh/acme.sh --uninstall --home /root/.acme.sh >/dev/null 2>&1 || true
             rm -rf /root/.acme.sh
+            if [ -n "$_sudo_acme" ]; then
+                [ -x "${_sudo_acme}/acme.sh" ] && "${_sudo_acme}/acme.sh" --uninstall --home "$_sudo_acme" >/dev/null 2>&1 || true
+                rm -rf "$_sudo_acme"
+            fi
             log_warn "🗑️ 已一并卸载清理 SSL 证书与 acme.sh。"
         else
             log_info "ℹ️ 已保留 SSL 证书 (/etc/xray/cert) 与 acme.sh 续期配置（下次安装可直接选择使用）。"
@@ -437,10 +446,10 @@ case "${1:-}" in
         fi
         ;;
     tunnel|container) shift; parse_install_cli_args "$@"; install_tunnel_only ;;
-    reinstall|rebuild) reinstall_existing ;;
+    reinstall|rebuild) shift; [ "$#" -gt 0 ] && parse_install_cli_args "$@"; reinstall_existing ;;
     warp) shift; install_warp_only "$@" ;;
     xray) shift; parse_install_cli_args "$@"; install_xray_only ;;
-    cert) install_cert_only "${2:-}" ;;
+    cert) shift; install_cert_only "$@" ;;
     bbr) enable_bbr ;;
     uninstall) shift; uninstall_all "$@" ;;
     help|-h|--help) print_install_cli_help ;;
