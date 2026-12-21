@@ -3592,7 +3592,7 @@ apply_migrated_routing() {
     dropped_cnt=$(jq -r --argjson rt "$norm_rt" '
         ([(.outbounds // [])[].tag]) as $valid_outs
         | [($rt.rules // [])[]
-            | (if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+            | (if .outboundTag == "warp-out" then .outboundTag = "warp-v6v4-out" else . end)
             | select(
                 (((.outboundTag // "") == "") and ((.balancerTag // "") != ""))
                 or (((.outboundTag // "") as $ot | ($valid_outs | index($ot))) != null)
@@ -3607,7 +3607,7 @@ apply_migrated_routing() {
         | .routing.rules = (
             [($rt.rules // [])[]
               | ({"type": "field"} + .)
-              | (if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+              | (if .outboundTag == "warp-out" then .outboundTag = "warp-v6v4-out" else . end)
               | select(
                   (((.outboundTag // "") == "") and ((.balancerTag // "") != ""))
                   or (((.outboundTag // "") as $ot | ($valid_outs | index($ot))) != null)
@@ -3950,7 +3950,7 @@ merge_preserved_xray_state() {
         | ([(.routing.rules // [])[]
             | select(((.ruleTag // "") | startswith("auto-ipstack-")) | not)
             | ({"type":"field"} + .)
-            | if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end
+            | if .outboundTag == "warp-out" then .outboundTag = "warp-v6v4-out" else . end
           ]) as $user_rules
         | (([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))] | length) > 0) as $had_auto_stack
         | (if ($had_auto_stack and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([ $user_rules[] | select((.ip // null) != null and .ip != ["geoip:private"]) ] | length == 0)) then
@@ -4080,7 +4080,7 @@ merge_preserved_xray_state() {
             | .routing.rules = (
                 [($old.routing.rules // [])[]
                   | ({"type": "field"} + .)
-                  | (if .outboundTag == "warp-out" then .outboundTag = "warp-ipv6-out" else . end)
+                  | (if .outboundTag == "warp-out" then .outboundTag = "warp-v6v4-out" else . end)
                   | select(
                       (((.outboundTag // "") == "") and ((.balancerTag // "") != ""))
                       or (((.outboundTag // "") as $ot | ($valid_outs | index($ot))) != null)

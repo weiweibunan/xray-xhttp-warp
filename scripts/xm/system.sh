@@ -1018,7 +1018,7 @@ export_migrate_command() {
             | ([(.routing.rules // [])[]
                 | select(((.ruleTag // "") | startswith("auto-ipstack-")) | not)
                 | ({"type":"field"} + .)
-                | if (.outboundTag == "warp-out" or .outboundTag == "socks-warp") then .outboundTag = "warp-ipv6-out" else . end
+                | if (.outboundTag == "warp-out" or .outboundTag == "socks-warp") then .outboundTag = "warp-v6v4-out" else . end
               ]) as $user_rules
             | (if ($had_auto_stack and ((.routing.domainStrategy // "AsIs") == "IPIfNonMatch") and ([ $user_rules[] | select((.ip // null) != null and .ip != ["geoip:private"]) ] | length == 0)) then
                  "AsIs"

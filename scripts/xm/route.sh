@@ -719,8 +719,8 @@ JQ
 
     if route_apply_jq "$jq_prog" --arg tag "$target" --argjson spec "$spec_json" --arg new_strategy "$ROUTE_NEW_STRATEGY"; then
         echo -e "${GREEN}✅ 已将规则加入 [${target}] (${spec_json}) 并重载 Xray！${PLAIN}"
-        if [ "$target" = "warp-ipv6-out" ] && echo "$spec_json" | jq -e '(.domain // []) | any(startswith("geosite:") and (. != "geosite:openai" and . != "geosite:google-deepmind" and . != "geosite:anthropic" and . != "geosite:google-gemini" and . != "geosite:category-ai-!cn"))' >/dev/null 2>&1; then
-            echo -e "${YELLOW}💡 提示: warp-ipv6-out 为严格纯 IPv6 (ForceIPv6)，遇到无 IPv6 记录的子域名（如 geosite:google 中的 android.clients.google.com）会直接断联。${PLAIN}"
+        if [ "$target" = "warp-ipv6-out" ] && echo "$spec_json" | jq -e '(.domain // []) | any(startswith("geosite:"))' >/dev/null 2>&1; then
+            echo -e "${YELLOW}💡 提示: warp-ipv6-out 为严格纯 IPv6 (ForceIPv6)，遇到无 IPv6 记录的子域名（如 geosite:openai 中的 openai.com 或 geosite:google 中的 android.clients.google.com）会直接断联。${PLAIN}"
             echo -e "${YELLOW}   若需“优先 IPv6、无 IPv6 自动回退 IPv4”，推荐改用: xm route add v6v4 <规则>${PLAIN}"
         fi
         if echo "$spec_json" | jq -e '(.domain | length // 0) > 0' >/dev/null 2>&1; then
@@ -1932,11 +1932,11 @@ route_preset_print_help() {
 
 内置一键分流场景预设（应用前自动通过 Xray 语法预检）：
   list         列出所有可用分流场景预设说明
-  ai           AI 全家桶防风控专线 (OpenAI/ChatGPT、Claude/Anthropic、Gemini/DeepMind、Perplexity/xAI/Grok -> warp-ipv6-out)
+  ai           AI 全家桶专线 (OpenAI/ChatGPT、Claude/Anthropic、Gemini/DeepMind、Perplexity/xAI/Grok -> warp-v6v4-out)
   streaming    流媒体解锁增强 (Netflix、Disney+、YouTube、Spotify、TikTok -> warp-v6v4-out)
   anti-bt      防版权投诉封机 (拦截全部 BitTorrent 协议流量 protocol:bittorrent -> block)
   cn-direct    中国大陆域名与 IP 直连优化 (geosite:cn + geoip:cn -> direct，自动启用 IPIfNonMatch)
-  global-warp  全局 WARP 隐藏源站 IP (除内网保护与 AI 纯 IPv6 外，全部流量默认走 warp-v6v4-out)
+  global-warp  全局 WARP 隐藏源站 IP (除内网保护与 AI 规则外，全部流量默认走 warp-v6v4-out)
   default      恢复出厂洁净标准分流 (geoip:private -> block + OpenAI/DeepMind -> warp-v6v4-out + 其余 direct)
 EOF
 }
@@ -1978,7 +1978,7 @@ route_preset() {
         echo -e "${BLUE}==================================================${PLAIN}"
         echo -e "${GREEN}           一键分流场景预设中心 (preset)          ${PLAIN}"
         echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e "  ${GREEN}1.${PLAIN} ${CYAN}ai${PLAIN}          - AI 全家桶防风控专线 (OpenAI/Claude/Gemini/Perplexity/Grok -> warp-ipv6-out)"
+        echo -e "  ${GREEN}1.${PLAIN} ${CYAN}ai${PLAIN}          - AI 全家桶专线 (OpenAI/Claude/Gemini/Perplexity/Grok -> warp-v6v4-out)"
         echo -e "  ${GREEN}2.${PLAIN} ${CYAN}streaming${PLAIN}   - 国际流媒体解锁增强 (Netflix/Disney+/YouTube/Spotify/TikTok -> warp-v6v4-out)"
         echo -e "  ${GREEN}3.${PLAIN} ${CYAN}anti-bt${PLAIN}     - 屏蔽 BT 种子流量防机房版权投诉封机 (protocol:bittorrent -> block)"
         echo -e "  ${GREEN}4.${PLAIN} ${CYAN}cn-direct${PLAIN}   - 中国大陆域名/IP 直连优化 (geosite:cn + geoip:cn -> direct)"
@@ -2017,13 +2017,7 @@ route_preset() {
     jq -e '(.outbounds // []) | any(.tag == "warp-v6v4-out")' "$CONFIG" >/dev/null 2>&1 && has_w64=1
 
     case "$preset" in
-        ai)
-            if [ "$has_w6" -eq 0 ]; then
-                echo -e "${RED}❌ 当前配置未启用 warp-ipv6-out 出站！请先执行 'xm warp mode wg' 或安装 WARP。${PLAIN}"
-                return 1
-            fi
-            ;;
-        streaming|global-warp)
+        ai|streaming|global-warp)
             if [ "$has_w64" -eq 0 ] && [ "$has_w6" -eq 0 ]; then
                 echo -e "${RED}❌ 当前配置未启用 WARP 出站 (warp-v6v4-out / warp-ipv6-out)！请先执行 'xm warp mode wg'。${PLAIN}"
                 return 1
@@ -2042,26 +2036,28 @@ route_preset() {
     local jq_prog="" desc=""
     case "$preset" in
         ai)
-            desc="AI 全家桶防风控专线 (OpenAI / Claude / Gemini / Perplexity / xAI -> warp-ipv6-out)"
+            local ai_tag="warp-v6v4-out"
+            [ "$has_w64" -eq 0 ] && ai_tag="warp-ipv6-out"
+            desc="AI 全家桶专线 (OpenAI / Claude / Gemini / Perplexity / xAI -> ${ai_tag})"
             jq_prog=$(
                 route_jq_prelude
-                cat << 'JQ'
-    (["geosite:openai","geosite:google-deepmind","domain:claude.ai","domain:anthropic.com","domain:claudeusercontent.com","domain:gemini.google.com","domain:aistudio.google.com","domain:perplexity.ai","domain:x.ai","domain:grok.com","domain:poe.com"]) as $ai_doms
+                cat << JQ
+    (["geosite:openai","geosite:google-deepmind","domain:claude.ai","domain:anthropic.com","domain:claudeusercontent.com","domain:gemini.google.com","domain:aistudio.google.com","domain:perplexity.ai","domain:x.ai","domain:grok.com","domain:poe.com"]) as \$ai_doms
     | .routing.rules |= (
         (. // [])
         | map(
-            if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != "warp-ipv6-out" and (.domain | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
-              .domain |= (. - $ai_doms)
+            if (((.ruleTag // "") | startswith("auto-ipstack-")) | not) and .outboundTag != "${ai_tag}" and (.domain | type == "array") and (([keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) then
+              .domain |= (. - \$ai_doms)
             else . end
           )
         | map(select((.domain | type != "array") or (.domain | length > 0)))
-        | ([to_entries[] | select((((.value.ruleTag // "") | startswith("auto-ipstack-")) | not) and .value.outboundTag == "warp-ipv6-out" and (.value.domain | type == "array") and (([.value | keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .key] | .[0]) as $idx
-        | if $idx != null then
-            .[$idx].domain = ((.[$idx].domain + $ai_doms) | uniq_keep)
+        | ([to_entries[] | select((((.value.ruleTag // "") | startswith("auto-ipstack-")) | not) and .value.outboundTag == "${ai_tag}" and (.value.domain | type == "array") and (([.value | keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1)) | .key] | .[0]) as \$idx
+        | if \$idx != null then
+            .[\$idx].domain = ((.[\$idx].domain + \$ai_doms) | uniq_keep)
           else
-            ([to_entries[] | select(((.value.ruleTag // "") | startswith("auto-ipstack-")) or (.value.outboundTag == "direct" and (.value.domain == null) and (.value.ip == null) and (.value.port == null) and (.value.sourcePort == null) and (.value.protocol == null) and (.value.inboundTag == null) and (.value.source == null))) | .key] | .[0]) as $ins
-            | ({"type":"field","outboundTag":"warp-ipv6-out","domain":$ai_doms}) as $nr
-            | if $ins != null then .[:$ins] + [$nr] + .[$ins:] else . + [$nr] end
+            ([to_entries[] | select(((.value.ruleTag // "") | startswith("auto-ipstack-")) or (.value.outboundTag == "direct" and (.value.domain == null) and (.value.ip == null) and (.value.port == null) and (.value.sourcePort == null) and (.value.protocol == null) and (.value.inboundTag == null) and (.value.source == null))) | .key] | .[0]) as \$ins
+            | ({"type":"field","outboundTag":"${ai_tag}","domain":\$ai_doms}) as \$nr
+            | if \$ins != null then .[:\$ins] + [\$nr] + .[\$ins:] else . + [\$nr] end
           end
       )
     | sync_ip_catchall
