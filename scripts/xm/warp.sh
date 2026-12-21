@@ -1072,7 +1072,7 @@ _warp_rewrite_config_engine() {
                     .routing.rules = (
                         .routing.rules
                         | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
-                        | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
+                        | {"type":"field","outboundTag":"warp-v6v4-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
                         | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
                     )
                   else . end
@@ -1103,7 +1103,7 @@ _warp_rewrite_config_engine() {
                     .routing.rules = (
                         .routing.rules
                         | ([to_entries[] | select(.value.outboundTag != "block") | .key] | .[0]) as $ins
-                        | {"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
+                        | {"type":"field","outboundTag":"warp-v6v4-out","domain":["geosite:openai","geosite:google-deepmind"]} as $ai_rule
                         | if $ins != null then .[:$ins] + [$ai_rule] + .[$ins:] else . + [$ai_rule] end
                     )
                   else . end
@@ -1209,7 +1209,7 @@ _warp_rewrite_config_engine() {
                 gsub(pat_tag, rep_tag, prefix)
 
                 if (suffix !~ /"outboundTag"[[:space:]]*:[[:space:]]*"(warp-|socks-warp)/ && prefix !~ /"outboundTag"[[:space:]]*:[[:space:]]*"(warp-|socks-warp)/) {
-                    ai_rule = "{\"type\":\"field\",\"outboundTag\":\"warp-ipv6-out\",\"domain\":[\"geosite:openai\",\"geosite:google-deepmind\"]},"
+                    ai_rule = "{\"type\":\"field\",\"outboundTag\":\"warp-v6v4-out\",\"domain\":[\"geosite:openai\",\"geosite:google-deepmind\"]},"
                     if (match(suffix, /"rules"[[:space:]]*:[[:space:]]*\[/)) {
                         rpos = RSTART + RLENGTH
                         suffix = substr(suffix, 1, rpos - 1) ai_rule substr(suffix, rpos)

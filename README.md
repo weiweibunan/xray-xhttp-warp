@@ -1,6 +1,6 @@
 # xray-xhttp-warp
 
-> **全官方双引擎架构**：Cloudflare 官方 WARP（**`warp-svc` MASQUE 守护进程 / Xray 内置用户态 WireGuard 双引擎自由切换 + `xm warp heal`/`watchdog` 无人值守出口自愈**，跨 Debian / Ubuntu / CentOS / Rocky / Alma / Fedora / Alpine 全发行版通用） + Xray 官方最新内核（VLESS-XHTTP `443/tcp` + `443/udp` 双栈、域名 `rejectUnknownSni` 源站隐身 + 可选 Hysteria2 端口跳跃，**全节点默认开启 TLS ECH 加密 SNI**） + WARP 三模式分流（严格 `ForceIPv6` 拯救 ChatGPT / Claude / Gemini 脏 IP + `ForceIPv6v4` 兼容泛域名 + `ForceIPv4` 按需指定） + 全栈自愈体检中心 (`xm doctor [--deep]`) 与防锁死运维体系。
+> **全官方双引擎架构**：Cloudflare 官方 WARP（**`warp-svc` MASQUE 守护进程 / Xray 内置用户态 WireGuard 双引擎自由切换 + `xm warp heal`/`watchdog` 无人值守出口自愈**，跨 Debian / Ubuntu / CentOS / Rocky / Alma / Fedora / Alpine 全发行版通用） + Xray 官方最新内核（VLESS-XHTTP `443/tcp` + `443/udp` 双栈、域名 `rejectUnknownSni` 源站隐身 + 可选 Hysteria2 端口跳跃，**全节点默认开启 TLS ECH 加密 SNI**） + WARP 三模式分流（默认 `ForceIPv6v4` IPv6 优先且兼容纯 IPv4 子域 + 严格 `ForceIPv6` 按需指定 + `ForceIPv4` 按需指定） + 全栈自愈体检中心 (`xm doctor [--deep]`) 与防锁死运维体系。
 >
 > 🌟 **容器 / NAT 穿透 & Alpine / OpenRC 全环境解锁**：全面适配 Alpine/OpenRC、Docker、PRoot、LXC、NAT VPS 等**无 Systemd 或无公网入站端口**环境；无 Systemd 原生机执行 `install.sh all` 自动启用内置 WireGuard WARP 与 OpenRC 守护，无公网端口容器基于 Cloudflare Tunnel 实现免证书纯内网回源！
 
@@ -26,12 +26,12 @@ flowchart TD
 
         OutDirect["freedom (直连)"]
         OutBlock["blackhole (拦截 geoip:private)"]
-        OutWarpIPv6["freedom (ForceIPv6 强制解析为 IPv6)"]
+        OutWarpV6V4["freedom (ForceIPv6v4 IPv6 优先，回退 IPv4)"]
         WarpEngine["内置用户态 WireGuard (自适应协议栈 domainStrategy) 或 socks-warp"]
     end
 
     TargetDirect["常规国际网站 (原生 VPS 速度)"]
-    TargetAI["OpenAI / Claude / Gemini (纯 IPv6 干净信誉)"]
+    TargetAI["OpenAI / Claude / Gemini (IPv6 优先，自动回退 IPv4)"]
 
     Client -->|直连 或 CDN 优选| In443
     Client -->|极速抗丢包 QUIC| InH3
@@ -43,10 +43,10 @@ flowchart TD
 
     Router -->|私网/回环 IP| OutBlock
     Router -->|常规流量| OutDirect --> TargetDirect
-    Router -->|geosite:openai\ngeosite:google-deepmind| OutWarpIPv6
+    Router -->|geosite:openai\ngeosite:google-deepmind| OutWarpV6V4
 
-    OutWarpIPv6 -->|dialerProxy 传递 IPv6| WarpEngine
-    WarpEngine -->|Cloudflare WARP IPv6 出口| TargetAI
+    OutWarpV6V4 -->|dialerProxy| WarpEngine
+    WarpEngine -->|Cloudflare WARP IPv6 优先出口| TargetAI
 ```
 
 ### 2. 容器 / NAT 穿透模式拓扑 (Cloudflare Tunnel + WireGuard WARP 分流)
@@ -59,7 +59,7 @@ flowchart TD
     Inbound --> Router{"Xray 路由分流 (AsIs)"}
     Router -->|私网/回环 IP| OutBlock["blackhole (拦截 geoip:private)"]
     Router -->|常规流量| OutDirect["freedom (容器直连出站)"] --> TargetDirect["国际互联网络"]
-    Router -->|geosite:openai\ngeosite:google-deepmind| OutWarp["WireGuard (noKernelTun + ForceIPv6)"] --> TargetAI["Cloudflare WARP IPv6 出口 (AI / 流媒体解锁)"]
+    Router -->|geosite:openai\ngeosite:google-deepmind| OutWarp["WireGuard (noKernelTun + ForceIPv6v4)"] --> TargetAI["Cloudflare WARP IPv6 优先出口 (AI / 流媒体解锁)"]
 ```
 
 ---
@@ -78,7 +78,7 @@ flowchart TD
    - **全栈体检与深度自愈 (`xm doctor [--fix] [--deep] [--json]`) & `<50ms` 实时仪表盘**：主菜单顶部纯 Bash ASN.1 DER 零子进程 `<50ms` 渲染状态栏；`xm doctor` 审计内核调优、`rejectUnknownSni` 与证书 SAN 同步、ECH 密钥一致性、续期定时器、`nftables` 与 Hy2 实时 NAT 跳跃规则、Tunnel `/ready` 及 SSH `StrictModes`，`--deep` 实测真实 WARP 出口并在 `--deep --fix` 下自动触发 `xm warp heal` 修复。
    - **零宕机原子更新与密码学 ECH 校验**：`xm update-core` / `xm update-geo` 强制校验官方 `.dgst` / `.sha256sum` 摘要、同目录防 `/tmp noexec` 预检，若新内核或新规则库启动失败则**自动原子回退旧版本并恢复服务在线**；`xm ech test` 基于 RFC 9849 HPKE (`echForceQuery: "full"`) 实测正向握手 RTT、同外层 SNI 错公钥密码学拒绝拦截与 DoH Type65 报文校验。
 4. **多源高可用协议栈探测、路由规则命中模拟器 (`xm route test`) 与一键场景预设 (`xm route preset`)**：
-   - 多探测源（Cloudflare + `icanhazip` + `ipify` + 内核全局单播路由兜底）精准识别纯 IPv4 / 纯 IPv6 / 双栈主机，防止单一探测 IP 被阻断导致误判；内置 `warp-ipv6-out` (`ForceIPv6`)、`warp-v6v4-out` (`ForceIPv6v4`)、`warp-ipv4-out` (`ForceIPv4`) 三套策略出口。
+   - 多探测源（Cloudflare + `icanhazip` + `ipify` + 内核全局单播路由兜底）精准识别纯 IPv4 / 纯 IPv6 / 双栈主机，防止单一探测 IP 被阻断导致误判；内置 `warp-v6v4-out` (`ForceIPv6v4`，默认用于 `geosite:openai` / `geosite:google-deepmind`，避免 `openai.com` 等纯 IPv4 域名断联)、`warp-ipv6-out` (`ForceIPv6`，按需指定)、`warp-ipv4-out` (`ForceIPv4`) 三套策略出口。
    - 支持 **`xm route test <域名|IP|URL>`** 按 `.routing.rules` 从上到下逐条模拟域名、精确 IPv4/IPv6 CIDR、端口、协议与 `domainStrategy` 二次解析命中序号及最终出站；支持 **`xm route preset`** 一键应用 `ai`（AI 全家桶）、`streaming`（国际流媒体）、`anti-bt`（屏蔽 BT 防版权投诉）、`cn-direct`（大陆直连）、`global-warp`（全局 WARP 隐藏源站 IP）或 `default`（恢复默认）。
 
 ---

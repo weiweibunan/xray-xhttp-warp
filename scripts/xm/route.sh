@@ -916,7 +916,7 @@ route_del() {
             ($mkeys[0]) as $f |
             .value.outboundTag as $out |
             .value[$f][] |
-            {kind:"item", tag:$out, field:$f, val:., disp:("(\($out) | \($f)) \(.)" + (if ($out=="warp-ipv6-out" and (.=="geosite:openai" or .=="geosite:google-deepmind")) then " [默认AI]" elif ($out=="block" and .=="geoip:private") then " [默认保护]" else "" end))}
+            {kind:"item", tag:$out, field:$f, val:., disp:("(\($out) | \($f)) \(.)" + (if ($out=="warp-v6v4-out" and (.=="geosite:openai" or .=="geosite:google-deepmind")) then " [默认AI]" elif ($out=="block" and .=="geoip:private") then " [默认保护]" else "" end))}
           else
             .value as $r |
             [
@@ -1937,7 +1937,7 @@ route_preset_print_help() {
   anti-bt      防版权投诉封机 (拦截全部 BitTorrent 协议流量 protocol:bittorrent -> block)
   cn-direct    中国大陆域名与 IP 直连优化 (geosite:cn + geoip:cn -> direct，自动启用 IPIfNonMatch)
   global-warp  全局 WARP 隐藏源站 IP (除内网保护与 AI 纯 IPv6 外，全部流量默认走 warp-v6v4-out)
-  default      恢复出厂洁净标准分流 (geoip:private -> block + OpenAI/DeepMind -> warp-ipv6-out + 其余 direct)
+  default      恢复出厂洁净标准分流 (geoip:private -> block + OpenAI/DeepMind -> warp-v6v4-out + 其余 direct)
 EOF
 }
 
@@ -2175,12 +2175,13 @@ JQ
     ([(.outbounds // [])[].tag]) as $valid_outs
     | ([(.routing.rules // [])[] | select(((.ruleTag // "") | startswith("auto-ipstack-")) and ((.outboundTag as $ot | ($valid_outs | index($ot))) != null))]) as $raw_auto
     | (if ($raw_auto | length) == 2 then $raw_auto else [] end) as $auto_rules
+    | (($valid_outs | index("warp-v6v4-out")) != null) as $has_w64
     | (($valid_outs | index("warp-ipv6-out")) != null) as $has_w6
     | (($valid_outs | index("block")) != null) as $has_blk
     | .routing.domainStrategy = (if ($auto_rules | length) > 0 then "IPIfNonMatch" else "AsIs" end)
     | .routing.rules = (
         (if $has_blk then [{"type":"field","outboundTag":"block","ip":["geoip:private"]}] else [] end)
-        + (if $has_w6 then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
+        + (if $has_w64 then [{"type":"field","outboundTag":"warp-v6v4-out","domain":["geosite:openai","geosite:google-deepmind"]}] elif $has_w6 then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
         + (if ($auto_rules | length) > 0 then $auto_rules else [{"type":"field","outboundTag":"direct","network":"tcp,udp"}] end)
       )
 '
@@ -2271,8 +2272,8 @@ manage_routes() {
                 cur_st=$(jq -r '.routing.domainStrategy // "AsIs"' "$CONFIG" 2>/dev/null || echo "AsIs")
                 echo ""
                 echo -e "${CYAN}分流路由管理 (支持 域名/URL/IP/CIDR/GeoIP/GeoSite/端口/协议/入站/组合/模拟/预设):${PLAIN}"
-                echo -e "  ${GREEN}1.${PLAIN} 添加分流规则 -> WARP IPv6优先/回退IPv4 (${CYAN}warp-v6v4-out${PLAIN}，推荐泛规则/Google)"
-                echo -e "  ${GREEN}2.${PLAIN} 添加分流规则 -> WARP 严格纯 IPv6       (${CYAN}warp-ipv6-out${PLAIN}，推荐 AI 防风控)"
+                echo -e "  ${GREEN}1.${PLAIN} 添加分流规则 -> WARP IPv6优先/回退IPv4 (${CYAN}warp-v6v4-out${PLAIN}，推荐 AI/泛规则)"
+                echo -e "  ${GREEN}2.${PLAIN} 添加分流规则 -> WARP 严格纯 IPv6       (${CYAN}warp-ipv6-out${PLAIN}，无 AAAA 将直接断联)"
                 echo -e "  ${GREEN}3.${PLAIN} 添加分流规则 -> WARP 严格纯 IPv4       (${CYAN}warp-ipv4-out${PLAIN})"
                 echo -e "  ${GREEN}4.${PLAIN} 添加分流规则 -> VPS 直连               (${CYAN}direct${PLAIN})"
                 echo -e "  ${GREEN}5.${PLAIN} 添加屏蔽规则 -> 拦截黑洞               (${CYAN}block${PLAIN}，如广告/BT)"

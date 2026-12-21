@@ -725,7 +725,7 @@ show_info() {
         fi
 
         if [ "$WARP_ENABLED" = "1" ]; then
-            warp_desc="${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out (WARP WireGuard)${PLAIN}"
+            warp_desc="${YELLOW}AI/泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv6-out (严格v6) / warp-ipv4-out (WARP WireGuard)${PLAIN}"
         else
             warp_desc="${YELLOW}已退化为容器直连 (未检测到有效 WARP 凭据)${PLAIN}"
         fi
@@ -878,8 +878,8 @@ show_info() {
 
     local warp_route_desc="${YELLOW}全局直连 -> direct (当前未启用 WARP 分流)${PLAIN}"
     if [ -f "$CONFIG" ]; then
-        if grep -q '"wireguard"' "$CONFIG" 2>/dev/null || grep -q '"warp-ipv6-out"' "$CONFIG" 2>/dev/null; then
-            warp_route_desc="${YELLOW}AI -> warp-ipv6-out (严格v6) | 泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv4-out | 其余 -> direct${PLAIN}"
+        if grep -q '"wireguard"' "$CONFIG" 2>/dev/null || grep -q '"warp-v6v4-out"' "$CONFIG" 2>/dev/null || grep -q '"warp-ipv6-out"' "$CONFIG" 2>/dev/null; then
+            warp_route_desc="${YELLOW}AI/泛分流 -> warp-v6v4-out (v6优先) | 按需 -> warp-ipv6-out (严格v6) / warp-ipv4-out | 其余 -> direct${PLAIN}"
         elif grep -q '"socks-warp"' "$CONFIG" 2>/dev/null; then
             warp_route_desc="${YELLOW}AI/分流 -> socks-warp (官方 warp-cli 本地 SOCKS5) | 其余 -> direct${PLAIN}"
         fi

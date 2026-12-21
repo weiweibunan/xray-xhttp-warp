@@ -91,7 +91,7 @@ echo -e "配置确认："
 echo -e "  - 隧道域名 : ${CYAN}${CF_DOMAIN}${PLAIN}"
 echo -e "  - 本地端口 : ${CYAN}127.0.0.1:${LOCAL_PORT}${PLAIN}"
 echo -e "  - 用户 UUID: ${CYAN}${UUID}${PLAIN}"
-echo -e "  - AI 分流  : ${GREEN}OpenAI + Gemini -> Cloudflare WARP (WireGuard ForceIPv6)${PLAIN}"
+echo -e "  - AI 分流  : ${GREEN}OpenAI + Gemini -> Cloudflare WARP (WireGuard ForceIPv6v4)${PLAIN}"
 echo -e "  - 运行环境 : $(is_systemd && echo "${GREEN}标准系统 (Systemd)${PLAIN}" || echo "${YELLOW}轻量容器/沙箱 (进程自守护)${PLAIN}")"
 echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
 
@@ -422,7 +422,7 @@ if [ "$WARP_READY" = "true" ]; then
     },"
     WARP_ROUTING_RULE='{
         "type": "field",
-        "outboundTag": "warp-ipv6-out",
+        "outboundTag": "warp-v6v4-out",
         "domain": [
           "geosite:openai",
           "geosite:google-deepmind"

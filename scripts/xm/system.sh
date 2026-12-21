@@ -1008,10 +1008,10 @@ export_migrate_command() {
     if [ "$include_routing" -eq 1 ]; then
         local export_rt_json
         export_rt_json=$(jq -c '
-            ((([(.outbounds // [])[].tag] | index("warp-ipv6-out")) != null) or (([(.outbounds // [])[].tag] | index("warp-out")) != null)) as $has_warp
+            ((([(.outbounds // [])[].tag] | index("warp-v6v4-out")) != null) or (([(.outbounds // [])[].tag] | index("warp-ipv6-out")) != null) or (([(.outbounds // [])[].tag] | index("warp-out")) != null)) as $has_warp
             | (
                 [{"type":"field","outboundTag":"block","ip":["geoip:private"]}]
-                + (if $has_warp then [{"type":"field","outboundTag":"warp-ipv6-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
+                + (if $has_warp then [{"type":"field","outboundTag":"warp-v6v4-out","domain":["geosite:openai","geosite:google-deepmind"]}] else [] end)
                 + [{"type":"field","outboundTag":"direct","network":"tcp,udp"}]
               ) as $def_rules
             | (([(.routing.rules // [])[] | select((.ruleTag // "") | startswith("auto-ipstack-"))] | length) > 0) as $had_auto_stack

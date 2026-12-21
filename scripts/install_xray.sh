@@ -775,7 +775,7 @@ if [ "$USE_BUILTIN_WARP_WG" -eq 1 ] && [ "$WARP_WG_READY" -eq 1 ]; then
     },"
     WARP_AI_RULE_JSON="      {
         \"type\": \"field\",
-        \"outboundTag\": \"warp-ipv6-out\",
+        \"outboundTag\": \"warp-v6v4-out\",
         \"domain\": [
           \"geosite:openai\",
           \"geosite:google-deepmind\"
@@ -829,7 +829,7 @@ else
     },"
     WARP_AI_RULE_JSON="      {
         \"type\": \"field\",
-        \"outboundTag\": \"warp-ipv6-out\",
+        \"outboundTag\": \"warp-v6v4-out\",
         \"domain\": [
           \"geosite:openai\",
           \"geosite:google-deepmind\"

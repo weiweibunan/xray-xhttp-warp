@@ -136,7 +136,7 @@
       },
       {
         "type": "field",
-        "outboundTag": "warp-ipv6-out",
+        "outboundTag": "warp-v6v4-out",
         "domain": [
           "geosite:openai",
           "geosite:google-deepmind"
