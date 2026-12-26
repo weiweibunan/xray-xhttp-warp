@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# sb - sing-box 多协议共存管理命令 (xray-xhttp-warp 同系列)
+# sb - sing-box SS-2022 共存管理命令 (xray-xhttp-warp 同系列)
 # ==============================================================================
 
 set -euo pipefail
@@ -33,8 +33,13 @@ load_meta() {
     source "$SB_META"
 }
 
-urlencode() {
-    jq -rn --arg s "${1:-}" '$s|@uri'
+format_ss_host() {
+    local h="${1:-127.0.0.1}"
+    case "$h" in
+        \[*\]) printf '%s' "$h" ;;
+        *:*) printf '[%s]' "$h" ;;
+        *) printf '%s' "$h" ;;
+    esac
 }
 
 compute_sha256() {
@@ -65,23 +70,17 @@ cmd_status() {
     echo -e "  运行状态      : ${GREEN}${state}${PLAIN}"
     if [ -f "$SB_META" ]; then
         load_meta
-        echo -e "  TLS 域名/SNI  : ${CYAN}${SB_SNI}${PLAIN} (来源: ${SB_CERT_SOURCE:-unknown})"
+        echo -e "  节点地址      : ${CYAN}${SB_PUBLIC_IP:-127.0.0.1}:${SB_PORT_SS}${PLAIN} (TCP+UDP, ${SB_SS_METHOD})"
         echo -e "  WARP 出口复用 : ${CYAN}${SB_WARP_MODE}${PLAIN}$([ "${SB_WARP_MODE:-off}" = "socks" ] && echo " (127.0.0.1:${SB_WARP_SOCKS_PORT:-40000})" || true)"
         echo -e "  分流规则来源  : ${CYAN}${SB_ROUTE_SOURCE:-default}${PLAIN}"
-        echo -e "  监听端口      : Naive=${SB_PORT_NAIVE}(tcp/udp) | MASQUE=${SB_PORT_MASQUE}(tcp/udp) | Hy2=${SB_PORT_HY2}(udp) | SS2022=${SB_PORT_SS}(tcp/udp)"
     fi
     echo -e "${BLUE}====================================================================${PLAIN}"
 }
 
 cmd_info() {
     load_meta
-    local host="${SB_SNI}"
-    local ss_host="${SB_PUBLIC_IP:-$SB_SNI}"
-    local n_u n_p h_p h_obfs ss_b64
-    n_u=$(urlencode "$SB_NAIVE_USER")
-    n_p=$(urlencode "$SB_NAIVE_PASS")
-    h_p=$(urlencode "$SB_HY2_PASS")
-    h_obfs=$(urlencode "$SB_HY2_OBFS")
+    local ss_host ss_b64
+    ss_host=$(format_ss_host "${SB_PUBLIC_IP:-127.0.0.1}")
     ss_b64=$(printf '%s:%s' "$SB_SS_METHOD" "$SB_SS_PASS" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')
 
     local state="inactive"
@@ -92,50 +91,25 @@ cmd_info() {
     fi
 
     echo -e "${BLUE}====================================================================${PLAIN}"
-    echo -e "${GREEN}          sing-box 多协议节点信息 (与 Xray 共存版)                  ${PLAIN}"
+    echo -e "${GREEN}           sing-box SS-2022 节点信息 (与 Xray 共存版)               ${PLAIN}"
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "  服务状态   : ${CYAN}${state}${PLAIN} | 内核: ${CYAN}v${SB_VERSION:-unknown}${PLAIN}"
-    echo -e "  证书来源   : ${CYAN}${SB_CERT_SOURCE:-unknown}${PLAIN} (${SB_CERT_FILE})"
     echo -e "  WARP 分流  : ${CYAN}${SB_WARP_MODE}${PLAIN} | 规则来源: ${CYAN}${SB_ROUTE_SOURCE:-default}${PLAIN}"
-    if [ "${SB_SELF_SIGNED:-0}" = "1" ]; then
-        echo -e "  ${YELLOW}⚠️ 当前使用自签测试证书 (SHA256 pin: ${SB_CERT_PIN_SHA256:-})${PLAIN}"
-    fi
     echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
-    echo -e "  ${GREEN}[1] NaiveProxy (HTTP/2 & HTTP/3, TCP+UDP ${SB_PORT_NAIVE})${PLAIN}"
-    echo -e "      地址: ${host}:${SB_PORT_NAIVE} | 用户: ${SB_NAIVE_USER} | 密码: ${SB_NAIVE_PASS}"
-    echo -e "      H2  : naive+https://${n_u}:${n_p}@${host}:${SB_PORT_NAIVE}?padding=true#SB-Naive-H2-${SB_PORT_NAIVE}"
-    echo -e "      H3  : naive+quic://${n_u}:${n_p}@${host}:${SB_PORT_NAIVE}?padding=true#SB-Naive-H3-${SB_PORT_NAIVE}"
-    echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
-    echo -e "  ${GREEN}[2] MASQUE (RFC 9484 CONNECT-IP, H1/H2/H3, TCP+UDP ${SB_PORT_MASQUE})${PLAIN}"
-    echo -e "      地址: ${host}:${SB_PORT_MASQUE} | 用户: ${SB_MASQUE_USER} | 密码: ${SB_MASQUE_PASS}"
-    echo -e "      虚拟双栈网段: 10.8.0.1/24, fd00:10:8::1/64 (需 sing-box v1.15.0-beta 客户端 masque-client endpoint)"
-    echo -e "      导出客户端配置: ${CYAN}sb client masque${PLAIN}"
-    echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
-    echo -e "  ${GREEN}[3] Hysteria2 (UDP ${SB_PORT_HY2}, Salamander 混淆 + BBR)${PLAIN}"
-    echo -e "      hysteria2://${h_p}@${host}:${SB_PORT_HY2}/?sni=${host}&alpn=h3&obfs=salamander&obfs-password=${h_obfs}#SB-Hy2-${SB_PORT_HY2}"
-    echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
-    echo -e "  ${GREEN}[4] Shadowsocks 2022 (${SB_SS_METHOD}, TCP+UDP ${SB_PORT_SS})${PLAIN}"
+    echo -e "  ${GREEN}Shadowsocks 2022 (${SB_SS_METHOD}, TCP+UDP ${SB_PORT_SS})${PLAIN}"
     echo -e "      地址: ${ss_host}:${SB_PORT_SS} | 密钥: ${SB_SS_PASS}"
     echo -e "      ss://${ss_b64}@${ss_host}:${SB_PORT_SS}#SB-SS2022-${SB_PORT_SS}"
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "  一键导入链接: ${CYAN}sb links${PLAIN} | Base64 订阅: ${CYAN}sb sub${PLAIN} | 同步 Xray 分流: ${CYAN}sb sync-route${PLAIN}"
-    echo -e "  完整 sing-box 客户端 JSON: ${CYAN}sb client [naive|masque|hy2|ss|all]${PLAIN}"
-    echo -e "  防火墙放行端口: ${YELLOW}${SB_PORT_NAIVE}/tcp+udp, ${SB_PORT_MASQUE}/tcp+udp, ${SB_PORT_HY2}/udp, ${SB_PORT_SS}/tcp+udp${PLAIN}"
+    echo -e "  sing-box 客户端 JSON: ${CYAN}sb client${PLAIN}"
+    echo -e "  防火墙放行端口: ${YELLOW}${SB_PORT_SS}/tcp+udp${PLAIN}"
 }
 
 cmd_links() {
     load_meta
-    local host="${SB_SNI}"
-    local ss_host="${SB_PUBLIC_IP:-$SB_SNI}"
-    local n_u n_p h_p h_obfs ss_b64
-    n_u=$(urlencode "$SB_NAIVE_USER")
-    n_p=$(urlencode "$SB_NAIVE_PASS")
-    h_p=$(urlencode "$SB_HY2_PASS")
-    h_obfs=$(urlencode "$SB_HY2_OBFS")
+    local ss_host ss_b64
+    ss_host=$(format_ss_host "${SB_PUBLIC_IP:-127.0.0.1}")
     ss_b64=$(printf '%s:%s' "$SB_SS_METHOD" "$SB_SS_PASS" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')
-    printf 'naive+https://%s:%s@%s:%s?padding=true#SB-Naive-H2-%s\n' "$n_u" "$n_p" "$host" "$SB_PORT_NAIVE" "$SB_PORT_NAIVE"
-    printf 'naive+quic://%s:%s@%s:%s?padding=true#SB-Naive-H3-%s\n' "$n_u" "$n_p" "$host" "$SB_PORT_NAIVE" "$SB_PORT_NAIVE"
-    printf 'hysteria2://%s@%s:%s/?sni=%s&alpn=h3&obfs=salamander&obfs-password=%s#SB-Hy2-%s\n' "$h_p" "$host" "$SB_PORT_HY2" "$host" "$h_obfs" "$SB_PORT_HY2"
     printf 'ss://%s@%s:%s#SB-SS2022-%s\n' "$ss_b64" "$ss_host" "$SB_PORT_SS" "$SB_PORT_SS"
 }
 
@@ -162,70 +136,20 @@ cmd_sync_route() {
 
 cmd_client() {
     load_meta
-    local target="${1:-all}"
+    local target="${1:-ss}"
     case "$target" in
-        naive|masque|hy2|ss|all) ;;
-        *) echo "用法: sb client [naive|masque|hy2|ss|all]" >&2; exit 1 ;;
+        ss|all|"") ;;
+        *) echo "用法: sb client [ss]" >&2; exit 1 ;;
     esac
-    if [ "${SB_SELF_SIGNED:-0}" = "1" ] && { [ "$target" = "naive" ] || [ "$target" = "all" ]; }; then
-        echo "⚠️ 提示: NaiveProxy 客户端不支持 insecure: true，请将下方 naive-out 的 certificate_path 替换为服务端证书本地路径（或换用正式域名证书）。" >&2
-    fi
     jq -n \
-        --arg target "$target" \
-        --arg sni "$SB_SNI" \
-        --arg ip "${SB_PUBLIC_IP:-$SB_SNI}" \
-        --argjson insecure "$([ "${SB_SELF_SIGNED:-0}" = "1" ] && echo true || echo false)" \
-        --argjson p_naive "$SB_PORT_NAIVE" \
-        --arg n_user "$SB_NAIVE_USER" \
-        --arg n_pass "$SB_NAIVE_PASS" \
-        --argjson p_masque "$SB_PORT_MASQUE" \
-        --arg m_user "$SB_MASQUE_USER" \
-        --arg m_pass "$SB_MASQUE_PASS" \
-        --argjson p_hy2 "$SB_PORT_HY2" \
-        --arg h_pass "$SB_HY2_PASS" \
-        --arg h_obfs "$SB_HY2_OBFS" \
+        --arg ip "${SB_PUBLIC_IP:-127.0.0.1}" \
         --argjson p_ss "$SB_PORT_SS" \
         --arg ss_method "$SB_SS_METHOD" \
         --arg ss_pass "$SB_SS_PASS" '
-        (if $insecure then { enabled: true, server_name: $sni, insecure: true } else { enabled: true, server_name: $sni } end) as $tls
-        | (if $insecure then { enabled: true, server_name: $sni, certificate_path: "/path/to/server-cert.crt" } else { enabled: true, server_name: $sni } end) as $naive_tls
-        | (if $target == "masque" or $target == "all" then [
-            {
-                type: "masque-client",
-                tag: "masque-out",
-                server: $sni,
-                server_port: $p_masque,
-                username: $m_user,
-                password: $m_pass,
-                mtu: 1280,
-                version: 3,
-                tls: $tls
-            }
-        ] else [] end) as $endpoints
-        | (
-            (if $target == "naive" or $target == "all" then [
-                {
-                    type: "naive",
-                    tag: "naive-out",
-                    server: $sni,
-                    server_port: $p_naive,
-                    username: $n_user,
-                    password: $n_pass,
-                    tls: $naive_tls
-                }
-            ] else [] end)
-            + (if $target == "hy2" or $target == "all" then [
-                {
-                    type: "hysteria2",
-                    tag: "hy2-out",
-                    server: $sni,
-                    server_port: $p_hy2,
-                    password: $h_pass,
-                    obfs: { type: "salamander", password: $h_obfs },
-                    tls: ($tls + { alpn: ["h3"] })
-                }
-            ] else [] end)
-            + (if $target == "ss" or $target == "all" then [
+        {
+            log: { level: "info", timestamp: true },
+            inbounds: [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 10809 }],
+            outbounds: [
                 {
                     type: "shadowsocks",
                     tag: "ss2022-out",
@@ -233,26 +157,11 @@ cmd_client() {
                     server_port: $p_ss,
                     method: $ss_method,
                     password: $ss_pass
-                }
-            ] else [] end)
-            + [{ type: "direct", tag: "direct" }]
-        ) as $outbounds
-        | (
-            if $target == "naive" then "naive-out"
-            elif $target == "masque" then "masque-out"
-            elif $target == "hy2" then "hy2-out"
-            elif $target == "ss" then "ss2022-out"
-            else "naive-out"
-            end
-        ) as $final_out
-        | {
-            log: { level: "info", timestamp: true },
-            inbounds: [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 10809 }],
-            endpoints: $endpoints,
-            outbounds: $outbounds,
-            route: { final: $final_out }
+                },
+                { type: "direct", tag: "direct" }
+            ],
+            route: { final: "ss2022-out" }
         }
-        | if (.endpoints | length) == 0 then del(.endpoints) else . end
     '
 }
 
@@ -359,7 +268,7 @@ cmd_uninstall() {
 cmd_menu() {
     while true; do
         echo -e "${BLUE}====================================================================${PLAIN}"
-        echo -e "${GREEN}            sing-box 多协议管理控制台 (sb)                          ${PLAIN}"
+        echo -e "${GREEN}            sing-box SS-2022 管理控制台 (sb)                        ${PLAIN}"
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "  1. 查看节点信息与链接 (sb info)"
         echo -e "  2. 查看纯净 v2rayN 链接 / Base64 订阅 (sb links / sb sub)"
@@ -379,7 +288,7 @@ cmd_menu() {
             1) cmd_info ;;
             2) cmd_links; echo "--- Base64 订阅 ---"; cmd_sub ;;
             3) cmd_status ;;
-            4) cmd_client all ;;
+            4) cmd_client ss ;;
             5) cmd_sync_route ;;
             6) "$SB_BIN" check -c "$SB_CONFIG" ;;
             7) is_systemd && systemctl restart sing-box.service && echo -e "${GREEN}✅ 已重启${PLAIN}" ;;
@@ -399,7 +308,7 @@ case "${1:-menu}" in
     links) cmd_links ;;
     sub) cmd_sub ;;
     sync-route) cmd_sync_route ;;
-    client) shift; cmd_client "${1:-all}" ;;
+    client) shift; cmd_client "${1:-ss}" ;;
     check) "$SB_BIN" check -c "$SB_CONFIG" ;;
     start) is_systemd && systemctl start sing-box.service ;;
     stop) is_systemd && systemctl stop sing-box.service ;;
@@ -410,7 +319,7 @@ case "${1:-menu}" in
     uninstall) shift; cmd_uninstall "${1:-}" ;;
     menu|"") cmd_menu ;;
     -h|--help|help)
-        echo "用法: sb [info|links|sub|status|client [naive|masque|hy2|ss|all]|sync-route|check|start|stop|restart|log|update-core|update-script|uninstall]"
+        echo "用法: sb [info|links|sub|status|client|sync-route|check|start|stop|restart|log|update-core|update-script|uninstall]"
         ;;
     *)
         echo -e "${RED}未知命令: $1${PLAIN}" >&2

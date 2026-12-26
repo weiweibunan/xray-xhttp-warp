@@ -1,9 +1,9 @@
 #!/bin/bash
 # ==============================================================================
-# sing-box 多协议共存一键安装脚本 (xray-xhttp-warp 同系列)
-# 支持协议: NaiveProxy (H2/H3) / MASQUE (RFC 9484 CONNECT-IP) / Hysteria2 / SS-2022
-# 默认复用现有 /etc/xray/cert 证书、WARP (SOCKS5 或 WireGuard) 与 BBR 调优
-# 默认使用独立端口 (24443/25443/28443/29443)，不修改现有 Xray 配置
+# sing-box SS-2022 共存一键安装脚本 (xray-xhttp-warp 同系列)
+# 仅部署 Shadowsocks 2022 (2022-blake3-aes-128-gcm, TCP+UDP)
+# 默认复用现有 WARP (SOCKS5 或 WireGuard)、Xray 分流规则集合与 BBR 调优
+# 默认使用独立端口 (29443)，无需 TLS 证书，不修改现有 Xray 配置
 # ==============================================================================
 
 set -euo pipefail
@@ -24,21 +24,13 @@ SB_UNIT="${SB_UNIT:-/etc/systemd/system/sing-box.service}"
 SB_CTL="${SB_CTL:-/usr/local/bin/sb}"
 
 XRAY_CONFIG="${XRAY_CONFIG:-/etc/xray/config.json}"
-XRAY_CERT="${XRAY_CERT:-/etc/xray/cert/cert.crt}"
-XRAY_KEY="${XRAY_KEY:-/etc/xray/cert/private.key}"
 XRAY_WARP_CACHE="${XRAY_WARP_CACHE:-/etc/xray/warp-tunnel.json}"
 
 # CLI / env defaults
 OPT_YES="${OPT_YES:-0}"
 OPT_TAG="${SINGBOX_TAG:-}"
-OPT_CERT="${CERT_PATH:-}"
-OPT_KEY="${KEY_PATH:-}"
-OPT_SNI="${SB_SNI:-}"
 OPT_WARP_MODE="${OPT_WARP_MODE:-auto}" # auto|socks|wg|off
 OPT_ROUTE_MODE="${OPT_ROUTE_MODE:-auto}" # auto|inherit|default
-OPT_PORT_NAIVE="${PORT_NAIVE:-}"
-OPT_PORT_MASQUE="${PORT_MASQUE:-}"
-OPT_PORT_HY2="${PORT_HY2:-}"
 OPT_PORT_SS="${PORT_SS:-}"
 OPT_RESET_CREDS=0
 DO_UNINSTALL=0
@@ -54,18 +46,12 @@ print_help() {
   bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/singbox/install.sh) [选项]
 
 选项:
-  --yes, -y                    免交互使用默认值（或复用现有配置/证书/WARP）
-  --tag <版本>                 指定 sing-box 版本（默认自动拉取最新测试版 prerelease，如 v1.15.0-beta.6）
-  --cert <路径>                指定 TLS 证书路径（默认自动复用 /etc/xray/cert/cert.crt）
-  --key <路径>                 指定 TLS 私钥路径（默认自动复用 /etc/xray/cert/private.key）
-  --sni <域名>                 覆盖 TLS server_name（默认从证书 SAN/CN 自动读取）
+  --yes, -y                    免交互使用默认值（或复用现有配置/WARP）
+  --tag <版本>                 指定 sing-box 版本（默认自动拉取最新可用版本）
   --warp-mode <auto|socks|wg|off>  WARP 出口复用模式（默认 auto: 优先本机 warp-svc，其次 warp-tunnel.json）
   --route-mode <auto|inherit|default>  分流模式（默认 auto: 若存在 /etc/xray/config.json 则继承分流并转为 rule_set）
-  --port-naive <端口>          NaiveProxy TCP+UDP 端口（默认 24443）
-  --port-masque <端口>         MASQUE TCP+UDP 端口（默认 25443）
-  --port-hy2 <端口>            Hysteria2 UDP 端口（默认 28443）
   --port-ss <端口>             Shadowsocks-2022 TCP+UDP 端口（默认 29443）
-  --reset-creds                重新生成所有协议密码/密钥（默认重装保留现有凭证）
+  --reset-creds                重新生成 SS-2022 密钥（默认重装保留现有密钥与端口）
   --uninstall                  仅卸载 sing-box 与 sb，不影响 Xray / WARP / 证书
   -h, --help                   显示本帮助信息
 EOF
@@ -77,22 +63,10 @@ parse_args() {
             --yes|-y) OPT_YES=1; shift ;;
             --tag) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少版本号"; exit 1; }; OPT_TAG="$2"; shift 2 ;;
             --tag=*) OPT_TAG="${1#*=}"; shift ;;
-            --cert) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少路径"; exit 1; }; OPT_CERT="$2"; shift 2 ;;
-            --cert=*) OPT_CERT="${1#*=}"; shift ;;
-            --key) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少路径"; exit 1; }; OPT_KEY="$2"; shift 2 ;;
-            --key=*) OPT_KEY="${1#*=}"; shift ;;
-            --sni) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少域名"; exit 1; }; OPT_SNI="$2"; shift 2 ;;
-            --sni=*) OPT_SNI="${1#*=}"; shift ;;
             --warp-mode) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少模式"; exit 1; }; OPT_WARP_MODE="$2"; shift 2 ;;
             --warp-mode=*) OPT_WARP_MODE="${1#*=}"; shift ;;
             --route-mode) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少模式"; exit 1; }; OPT_ROUTE_MODE="$2"; shift 2 ;;
             --route-mode=*) OPT_ROUTE_MODE="${1#*=}"; shift ;;
-            --port-naive) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少端口"; exit 1; }; OPT_PORT_NAIVE="$2"; shift 2 ;;
-            --port-naive=*) OPT_PORT_NAIVE="${1#*=}"; shift ;;
-            --port-masque) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少端口"; exit 1; }; OPT_PORT_MASQUE="$2"; shift 2 ;;
-            --port-masque=*) OPT_PORT_MASQUE="${1#*=}"; shift ;;
-            --port-hy2) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少端口"; exit 1; }; OPT_PORT_HY2="$2"; shift 2 ;;
-            --port-hy2=*) OPT_PORT_HY2="${1#*=}"; shift ;;
             --port-ss) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少端口"; exit 1; }; OPT_PORT_SS="$2"; shift 2 ;;
             --port-ss=*) OPT_PORT_SS="${1#*=}"; shift ;;
             --reset-creds) OPT_RESET_CREDS=1; shift ;;
@@ -115,8 +89,7 @@ elevate_if_needed() {
     log_info ">>> 检测到非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
     local -a env_args=()
     local v
-    for v in REPO_URL SINGBOX_TAG CERT_PATH KEY_PATH SB_SNI OPT_WARP_MODE OPT_ROUTE_MODE OPT_YES \
-             PORT_NAIVE PORT_MASQUE PORT_HY2 PORT_SS; do
+    for v in REPO_URL SINGBOX_TAG OPT_WARP_MODE OPT_ROUTE_MODE OPT_YES PORT_SS; do
         if [ "${!v+set}" = "set" ]; then
             env_args+=("${v}=${!v}")
         fi
@@ -185,7 +158,7 @@ detect_arch() {
 install_deps() {
     local missing=()
     local cmd
-    for cmd in curl tar jq openssl; do
+    for cmd in curl tar jq; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     [ "${#missing[@]}" -eq 0 ] && return 0
@@ -266,90 +239,6 @@ check_and_pick_port() {
     fi
 }
 
-extract_cert_sni() {
-    local cf="$1" san="" cn=""
-    san=$(openssl x509 -in "$cf" -noout -ext subjectAltName 2>/dev/null || true)
-    if ! grep -qE 'DNS:|IP Address:' <<< "$san"; then
-        san=$(openssl x509 -in "$cf" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; print}' || true)
-    fi
-    cn=$(printf '%s\n' "$san" | grep -oE 'DNS:[^, ]+' | head -n1 | sed 's/^DNS://' || true)
-    if [ -z "$cn" ]; then
-        cn=$(openssl x509 -in "$cf" -noout -subject 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*//p' | sed -E 's#[,/].*$##' | tr -d ' \r\n' || true)
-    fi
-    printf '%s' "$cn"
-}
-
-cert_is_self_signed() {
-    local cf="$1" subj="" iss=""
-    subj=$(openssl x509 -in "$cf" -noout -subject 2>/dev/null | tr -d '\r' || true)
-    iss=$(openssl x509 -in "$cf" -noout -issuer 2>/dev/null | tr -d '\r' || true)
-    [ -n "$subj" ] && [ "$subj" = "$iss" ]
-}
-
-cert_sha256_pin() {
-    local cf="$1"
-    openssl x509 -in "$cf" -outform DER 2>/dev/null | openssl dgst -sha256 -binary 2>/dev/null | base64 2>/dev/null | tr -d ' \t\r\n' || true
-}
-
-resolve_cert() {
-    SELF_SIGNED_CERT=0
-    CERT_SOURCE=""
-    if [ -n "$OPT_CERT" ] || [ -n "$OPT_KEY" ]; then
-        [ -f "$OPT_CERT" ] && [ -f "$OPT_KEY" ] || {
-            log_err "❌ 指定的证书或私钥不存在: ${OPT_CERT} / ${OPT_KEY}"
-            exit 1
-        }
-        CERT_FILE="$OPT_CERT"
-        KEY_FILE="$OPT_KEY"
-        CERT_SOURCE="custom"
-    elif [ -f "$XRAY_CERT" ] && [ -f "$XRAY_KEY" ]; then
-        CERT_FILE="$XRAY_CERT"
-        KEY_FILE="$XRAY_KEY"
-        CERT_SOURCE="reused-xray"
-        log_ok "✅ 复用现有 Xray TLS 证书: ${CERT_FILE}"
-    elif [ -f "${SB_DIR}/cert/cert.crt" ] && [ -f "${SB_DIR}/cert/private.key" ]; then
-        CERT_FILE="${SB_DIR}/cert/cert.crt"
-        KEY_FILE="${SB_DIR}/cert/private.key"
-        CERT_SOURCE="existing-sb"
-        log_ok "✅ 复用现有 sing-box 证书: ${CERT_FILE}"
-    else
-        local sni_gen="${OPT_SNI:-}"
-        if [ -z "$sni_gen" ] && [ "$OPT_YES" -eq 0 ]; then
-            read_tty -r -p "未检测到 /etc/xray/cert 证书，请输入用于自签测试证书的域名 [默认 example.com]: " sni_gen || true
-        fi
-        sni_gen="${sni_gen:-example.com}"
-        mkdir -p "${SB_DIR}/cert"
-        local cnf
-        cnf=$(mktemp)
-        printf '[req]\ndistinguished_name=dn\n[dn]\n' > "$cnf"
-        OPENSSL_CONF="$cnf" openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-            -nodes -days 365 -subj "/CN=${sni_gen}" -addext "subjectAltName=DNS:${sni_gen}" \
-            -keyout "${SB_DIR}/cert/private.key" -out "${SB_DIR}/cert/cert.crt" >/dev/null 2>&1
-        rm -f "$cnf"
-        chmod 600 "${SB_DIR}/cert/private.key"
-        chmod 644 "${SB_DIR}/cert/cert.crt"
-        CERT_FILE="${SB_DIR}/cert/cert.crt"
-        KEY_FILE="${SB_DIR}/cert/private.key"
-        CERT_SOURCE="self-signed"
-        SELF_SIGNED_CERT=1
-        log_warn "⚠️ 已在 ${SB_DIR}/cert/ 生成测试自签证书 (CN=${sni_gen})，建议后续用 --cert/--key 替换为正式域名证书。"
-    fi
-
-    openssl x509 -in "$CERT_FILE" -noout >/dev/null 2>&1 || {
-        log_err "❌ 证书格式无效: ${CERT_FILE}"
-        exit 1
-    }
-    if cert_is_self_signed "$CERT_FILE"; then
-        SELF_SIGNED_CERT=1
-    fi
-    if [ -n "$OPT_SNI" ]; then
-        SB_SNI="$OPT_SNI"
-    else
-        SB_SNI=$(extract_cert_sni "$CERT_FILE")
-        [ -n "$SB_SNI" ] || SB_SNI="example.com"
-    fi
-}
-
 fetch_public_ip() {
     local ip=""
     for url in "https://api.ipify.org" "https://icanhazip.com" "https://ipv4.icanhazip.com"; do
@@ -360,7 +249,8 @@ fetch_public_ip() {
         ip=$(curl -fsSL --connect-timeout 4 --max-time 6 "$url" 2>/dev/null | tr -d ' \t\r\n' || true)
         [ -n "$ip" ] && { printf '%s' "$ip"; return 0; }
     done
-    printf '%s' "$SB_SNI"
+    ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    printf '%s' "${ip:-127.0.0.1}"
 }
 
 resolve_singbox_release() {
@@ -373,7 +263,7 @@ resolve_singbox_release() {
             exit 1
         }
     else
-        # 默认拉取最新测试版 (prerelease)，支持 MASQUE server (v1.15.0-beta+)
+        # 默认拉取最新可用版本（保持 prerelease 渠道兼容已有 v1.15.0-beta 部署，避免跨版本降级）
         local list_json=""
         list_json=$(curl -fsSL --connect-timeout 15 --retry 3 "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=20") || {
             log_err "❌ 请求 GitHub API 获取 sing-box 版本失败！"
@@ -535,51 +425,23 @@ check_bbr_status() {
 }
 
 load_or_init_creds() {
-    NAIVE_USER=""
-    NAIVE_PASS=""
-    MASQUE_USER=""
-    MASQUE_PASS=""
-    HY2_PASS=""
-    HY2_OBFS=""
     SS_METHOD="2022-blake3-aes-128-gcm"
     SS_PASS=""
-    local prev_naive="" prev_masque="" prev_hy2="" prev_ss=""
+    local prev_ss=""
 
     if [ -f "$SB_META" ]; then
         # shellcheck disable=SC1090
         source "$SB_META" || true
-        prev_naive="${SB_PORT_NAIVE:-}"
-        prev_masque="${SB_PORT_MASQUE:-}"
-        prev_hy2="${SB_PORT_HY2:-}"
         prev_ss="${SB_PORT_SS:-}"
         if [ "$OPT_RESET_CREDS" -eq 1 ]; then
-            NAIVE_USER=""; NAIVE_PASS=""
-            MASQUE_USER=""; MASQUE_PASS=""
-            HY2_PASS=""; HY2_OBFS=""
             SS_PASS=""
         else
-            NAIVE_USER="${SB_NAIVE_USER:-}"
-            NAIVE_PASS="${SB_NAIVE_PASS:-}"
-            MASQUE_USER="${SB_MASQUE_USER:-}"
-            MASQUE_PASS="${SB_MASQUE_PASS:-}"
-            HY2_PASS="${SB_HY2_PASS:-}"
-            HY2_OBFS="${SB_HY2_OBFS:-}"
             SS_METHOD="${SB_SS_METHOD:-2022-blake3-aes-128-gcm}"
             SS_PASS="${SB_SS_PASS:-}"
         fi
     fi
 
-    SB_PORT_NAIVE="${OPT_PORT_NAIVE:-${prev_naive:-24443}}"
-    SB_PORT_MASQUE="${OPT_PORT_MASQUE:-${prev_masque:-25443}}"
-    SB_PORT_HY2="${OPT_PORT_HY2:-${prev_hy2:-28443}}"
     SB_PORT_SS="${OPT_PORT_SS:-${prev_ss:-29443}}"
-
-    [ -n "$NAIVE_USER" ] || NAIVE_USER="sb_$(openssl rand -hex 4)"
-    [ -n "$NAIVE_PASS" ] || NAIVE_PASS=$(openssl rand -base64 18 | tr -d '/+=\r\n' | head -c 20)
-    [ -n "$MASQUE_USER" ] || MASQUE_USER="mq_$(openssl rand -hex 4)"
-    [ -n "$MASQUE_PASS" ] || MASQUE_PASS=$(openssl rand -base64 18 | tr -d '/+=\r\n' | head -c 20)
-    [ -n "$HY2_PASS" ] || HY2_PASS=$(openssl rand -base64 18 | tr -d '/+=\r\n' | head -c 20)
-    [ -n "$HY2_OBFS" ] || HY2_OBFS=$(openssl rand -base64 18 | tr -d '/+=\r\n' | head -c 16)
     [ -n "$SS_PASS" ] || SS_PASS=$("$SB_BIN" generate rand --base64 16 | tr -d '\r\n')
 }
 
@@ -839,19 +701,7 @@ generate_config() {
     tmp_cfg=$(umask 077 && mktemp "${SB_DIR}/config.json.XXXXXX")
 
     jq -n \
-        --arg sni "$SB_SNI" \
-        --arg cert "$CERT_FILE" \
-        --arg key "$KEY_FILE" \
         --arg cache_db "${SB_DIR}/cache.db" \
-        --argjson p_naive "$SB_PORT_NAIVE" \
-        --arg n_user "$NAIVE_USER" \
-        --arg n_pass "$NAIVE_PASS" \
-        --argjson p_masque "$SB_PORT_MASQUE" \
-        --arg m_user "$MASQUE_USER" \
-        --arg m_pass "$MASQUE_PASS" \
-        --argjson p_hy2 "$SB_PORT_HY2" \
-        --arg h_pass "$HY2_PASS" \
-        --arg h_obfs "$HY2_OBFS" \
         --argjson p_ss "$SB_PORT_SS" \
         --arg ss_method "$SS_METHOD" \
         --arg ss_pass "$SS_PASS" \
@@ -866,24 +716,7 @@ generate_config() {
         --argjson wg_res "$WG_RES_JSON" \
         --argjson rule_sets "$SB_RULE_SETS_JSON" \
         --argjson route_rules "$SB_ROUTE_RULES_JSON" '
-        [
-            {
-                type: "masque-server",
-                tag: "masque-in",
-                listen: "::",
-                listen_port: $p_masque,
-                mtu: 1280,
-                version: [1, 2, 3],
-                address: ["10.8.0.1/24", "fd00:10:8::1/64"],
-                users: [{ username: $m_user, password: $m_pass }],
-                tls: {
-                    enabled: true,
-                    server_name: $sni,
-                    certificate_path: $cert,
-                    key_path: $key
-                }
-            }
-        ] + (
+        (
             if $warp_mode == "wg" then [
                 {
                     type: "wireguard",
@@ -929,36 +762,6 @@ generate_config() {
             endpoints: $endpoints,
             inbounds: [
                 {
-                    type: "naive",
-                    tag: "naive-in",
-                    listen: "::",
-                    listen_port: $p_naive,
-                    users: [{ username: $n_user, password: $n_pass }],
-                    quic_congestion_control: "bbr",
-                    tls: {
-                        enabled: true,
-                        server_name: $sni,
-                        certificate_path: $cert,
-                        key_path: $key
-                    }
-                },
-                {
-                    type: "hysteria2",
-                    tag: "hy2-in",
-                    listen: "::",
-                    listen_port: $p_hy2,
-                    obfs: { type: "salamander", password: $h_obfs },
-                    users: [{ password: $h_pass }],
-                    bbr_profile: "standard",
-                    tls: {
-                        enabled: true,
-                        server_name: $sni,
-                        alpn: ["h3"],
-                        certificate_path: $cert,
-                        key_path: $key
-                    }
-                },
-                {
                     type: "shadowsocks",
                     tag: "ss2022-in",
                     listen: "::",
@@ -974,6 +777,7 @@ generate_config() {
                 final: "direct"
             } + (if ($rule_sets | length) > 0 then { default_http_client: "default-http", rule_set: $rule_sets } else {} end))
         }
+        | if (.endpoints | length) == 0 then del(.endpoints) else . end
         | if (.http_clients | length) == 0 then del(.http_clients) else . end
         | if (.experimental | length) == 0 then del(.experimental) else . end
     ' > "$tmp_cfg"
@@ -989,32 +793,16 @@ generate_config() {
 }
 
 save_meta() {
-    local pin="" pub_ip=""
-    [ "$SELF_SIGNED_CERT" -eq 1 ] && pin=$(cert_sha256_pin "$CERT_FILE")
+    local pub_ip=""
     pub_ip=$(fetch_public_ip)
     local tmp_meta
     tmp_meta=$(umask 077 && mktemp "${SB_DIR}/meta.env.XXXXXX")
     {
         printf 'SB_VERSION=%q\n' "$SB_VER"
-        printf 'SB_SNI=%q\n' "$SB_SNI"
         printf 'SB_PUBLIC_IP=%q\n' "$pub_ip"
-        printf 'SB_CERT_FILE=%q\n' "$CERT_FILE"
-        printf 'SB_KEY_FILE=%q\n' "$KEY_FILE"
-        printf 'SB_CERT_SOURCE=%q\n' "$CERT_SOURCE"
-        printf 'SB_SELF_SIGNED=%q\n' "$SELF_SIGNED_CERT"
-        printf 'SB_CERT_PIN_SHA256=%q\n' "$pin"
         printf 'SB_WARP_MODE=%q\n' "$WARP_MODE"
         printf 'SB_WARP_SOCKS_PORT=%q\n' "$WARP_SOCKS_PORT"
         printf 'SB_ROUTE_SOURCE=%q\n' "${ROUTE_SOURCE:-default}"
-        printf 'SB_PORT_NAIVE=%q\n' "$SB_PORT_NAIVE"
-        printf 'SB_NAIVE_USER=%q\n' "$NAIVE_USER"
-        printf 'SB_NAIVE_PASS=%q\n' "$NAIVE_PASS"
-        printf 'SB_PORT_MASQUE=%q\n' "$SB_PORT_MASQUE"
-        printf 'SB_MASQUE_USER=%q\n' "$MASQUE_USER"
-        printf 'SB_MASQUE_PASS=%q\n' "$MASQUE_PASS"
-        printf 'SB_PORT_HY2=%q\n' "$SB_PORT_HY2"
-        printf 'SB_HY2_PASS=%q\n' "$HY2_PASS"
-        printf 'SB_HY2_OBFS=%q\n' "$HY2_OBFS"
         printf 'SB_PORT_SS=%q\n' "$SB_PORT_SS"
         printf 'SB_SS_METHOD=%q\n' "$SS_METHOD"
         printf 'SB_SS_PASS=%q\n' "$SS_PASS"
@@ -1032,7 +820,7 @@ write_systemd_and_start() {
     [ "$WARP_MODE" = "socks" ] && after_line="${after_line} warp-svc.service"
     cat > "$SB_UNIT" << EOF
 [Unit]
-Description=sing-box Multi-Protocol Service (NaiveProxy/MASQUE/Hy2/SS-2022)
+Description=sing-box SS-2022 Service (Coexisting with Xray)
 Documentation=https://sing-box.sagernet.org
 ${after_line}
 Wants=network-online.target
@@ -1117,22 +905,17 @@ main() {
     fi
 
     echo -e "${BLUE}====================================================================${PLAIN}"
-    echo -e "${GREEN}   sing-box 多协议共存安装向导 (NaiveProxy / MASQUE / Hy2 / SS-2022) ${PLAIN}"
+    echo -e "${GREEN}           sing-box SS-2022 共存安装向导 (与 Xray 共存)             ${PLAIN}"
     echo -e "${BLUE}====================================================================${PLAIN}"
 
     install_deps
     mkdir -p "$SB_DIR"
     check_bbr_status
-    resolve_cert
     detect_warp_egress
     install_singbox_binary
     load_or_init_creds
 
-    local used_ports=""
-    check_and_pick_port "NaiveProxy" "tcp,udp" "$SB_PORT_NAIVE" "$used_ports"; used_ports+=" ${SB_PORT_NAIVE}"
-    check_and_pick_port "MASQUE" "tcp,udp" "$SB_PORT_MASQUE" "$used_ports"; used_ports+=" ${SB_PORT_MASQUE}"
-    check_and_pick_port "Hysteria2" "udp" "$SB_PORT_HY2" "$used_ports"; used_ports+=" ${SB_PORT_HY2}"
-    check_and_pick_port "SS-2022" "tcp,udp" "$SB_PORT_SS" "$used_ports"
+    check_and_pick_port "SS-2022" "tcp,udp" "$SB_PORT_SS" ""
 
     build_routing_config
     generate_config
