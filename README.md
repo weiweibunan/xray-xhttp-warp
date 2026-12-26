@@ -121,6 +121,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 ---
 
+## 同系列：sing-box 多协议共存版 (`singbox/`)
+
+在不改动现有 Xray 配置的前提下，自动复用 `/etc/xray/cert` 证书、本机 WARP（`127.0.0.1:40000` 或 `/etc/xray/warp-tunnel.json`）与系统 BBR，默认错开端口（`24443 / 25443 / 28443 / 29443`）部署 **NaiveProxy + MASQUE + Hysteria2 + SS-2022**（基于最新 `sing-box` 测试版 `v1.15.0-beta+`，独立命令 `sb`）。详情见 [`singbox/README.md`](singbox/README.md)。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/singbox/install.sh)
+```
+
+---
+
 ## 快捷管理命令
 
 > 💡 所有管理功能已统一整合进 **`xm`** 控制台与命令行（`xm 1` ~ `xm 25` 及快捷体检键 `d`）；所有命令及子命令均支持免提权 `--help` 查看用法。原 `warp` 命令作为兼容软链接保留（`warp test --ai` 等价于 `xm warp test --ai`）。
