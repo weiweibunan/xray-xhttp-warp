@@ -108,7 +108,7 @@ cmd_info() {
     echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
     echo -e "  ${GREEN}[2] MASQUE (RFC 9484 CONNECT-IP, H1/H2/H3, TCP+UDP ${SB_PORT_MASQUE})${PLAIN}"
     echo -e "      地址: ${host}:${SB_PORT_MASQUE} | 用户: ${SB_MASQUE_USER} | 密码: ${SB_MASQUE_PASS}"
-    echo -e "      虚拟网段: 10.8.0.1/24 (需 sing-box v1.15.0-beta 客户端 masque-client endpoint)"
+    echo -e "      虚拟双栈网段: 10.8.0.1/24, fd00:10:8::1/64 (需 sing-box v1.15.0-beta 客户端 masque-client endpoint)"
     echo -e "      导出客户端配置: ${CYAN}sb client masque${PLAIN}"
     echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
     echo -e "  ${GREEN}[3] Hysteria2 (UDP ${SB_PORT_HY2}, Salamander 混淆 + BBR)${PLAIN}"

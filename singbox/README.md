@@ -30,7 +30,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | WARP 出口 | `127.0.0.1:40000` 或 `/etc/xray/warp-tunnel.json` | 优先复用运行中的 `warp-svc` SOCKS5，其次用 sing-box 原生 `wireguard` endpoint |
 | AI / 分流继承 | 自动继承 `/etc/xray/config.json` `routing.rules` | 将 `geosite:*` / `geoip:*` 转为 SagerNet 官方远程二进制 `.srs` `rule_set`（自动 HEAD 校验剔除 404，开启 `cache.db` 缓存）；保留 `warp-v6v4-out`(`prefer_ipv6`) / `warp-ipv6-out`(`ipv6_only`) / `warp-ipv4-out`(`ipv4_only`) 与单栈 `auto-ipstack-*` (`resolve`) 策略；无 Xray 配置时默认 `geosite-openai` / `geosite-google-deepmind` / `geosite-anthropic` |
 | NaiveProxy | `24443` (TCP + UDP) | 避开 Xray `443` / `8443` |
-| MASQUE | `25443` (TCP + UDP) | 虚拟网段 `10.8.0.1/24` |
+| MASQUE | `25443` (TCP + UDP) | 虚拟双栈网段 `10.8.0.1/24`, `fd00:10:8::1/64`（纯 IPv4 宿主机亦可经 WARP 访问 IPv6） |
 | Hysteria2 | `28443` (UDP) | 避开 Xray Hy2 默认 `18443` |
 | SS-2022 | `29443` (TCP + UDP) | 避开 `40000` / `8080` |
 | 独立路径/服务 | `/etc/sing-box/` / `sing-box.service` / `sb` | 卸载 `sb uninstall` 不会影响 Xray、WARP 或证书 |

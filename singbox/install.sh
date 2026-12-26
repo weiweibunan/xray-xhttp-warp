@@ -874,7 +874,7 @@ generate_config() {
                 listen_port: $p_masque,
                 mtu: 1280,
                 version: [1, 2, 3],
-                address: ["10.8.0.1/24"],
+                address: ["10.8.0.1/24", "fd00:10:8::1/64"],
                 users: [{ username: $m_user, password: $m_pass }],
                 tls: {
                     enabled: true,
