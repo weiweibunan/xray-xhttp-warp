@@ -20,7 +20,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/singbox/install.sh) --yes
 ```
 
-常用可选参数：`--tag v1.15.0-beta.6`、`--cert <crt> --key <key>`、`--sni <domain>`、`--warp-mode auto|socks|wg|off`、`--port-naive <N>`、`--port-masque <N>`、`--port-hy2 <N>`、`--port-ss <N>`、`--reset-creds`、`--uninstall`。
+常用可选参数：`--tag v1.15.0-beta.6`、`--cert <crt> --key <key>`、`--sni <domain>`、`--warp-mode auto|socks|wg|off`、`--route-mode auto|inherit|default`、`--port-naive <N>`、`--port-masque <N>`、`--port-hy2 <N>`、`--port-ss <N>`、`--reset-creds`、`--uninstall`。
 
 ## 资源复用与默认端口（避开现有 Xray）
 
@@ -28,7 +28,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | --- | --- | --- |
 | TLS 证书 | `/etc/xray/cert/cert.crt` + `private.key` | 缺失时可通过 `--cert/--key` 指定，或生成 `/etc/sing-box/cert/` 自签测试证书 |
 | WARP 出口 | `127.0.0.1:40000` 或 `/etc/xray/warp-tunnel.json` | 优先复用运行中的 `warp-svc` SOCKS5，其次用 sing-box 原生 `wireguard` endpoint |
-| AI 分流 | OpenAI / Claude / Gemini → `warp-out` | 其余流量走 `direct`，私网 IP `reject` |
+| AI / 分流继承 | 自动继承 `/etc/xray/config.json` `routing.rules` | 将 `geosite:*` / `geoip:*` 转为 SagerNet 官方远程二进制 `.srs` `rule_set`（自动 HEAD 校验剔除 404，开启 `cache.db` 缓存）；保留 `warp-v6v4-out`(`prefer_ipv6`) / `warp-ipv6-out`(`ipv6_only`) / `warp-ipv4-out`(`ipv4_only`) 与单栈 `auto-ipstack-*` (`resolve`) 策略；无 Xray 配置时默认 `geosite-openai` / `geosite-google-deepmind` / `geosite-anthropic` |
 | NaiveProxy | `24443` (TCP + UDP) | 避开 Xray `443` / `8443` |
 | MASQUE | `25443` (TCP + UDP) | 虚拟网段 `10.8.0.1/24` |
 | Hysteria2 | `28443` (UDP) | 避开 Xray Hy2 默认 `18443` |
@@ -41,7 +41,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 - `sb`：打开交互菜单
 - `sb info`：查看 4 个协议的连接参数、链接与防火墙提示
-- `sb status`：查看内核版本、运行状态、复用资源与端口
+- `sb links` / `sb sub`：输出 4 条可直接粘贴进 v2rayN 的链接（Naive H2/H3 + Hy2 + SS-2022）或 Base64 订阅串
+- `sb sync-route`：保留现有凭证，重新从 `/etc/xray/config.json` 继承分流并转为 `rule_set`
+- `sb status`：查看内核版本、运行状态、复用资源、分流来源与端口
 - `sb client [naive|masque|hy2|ss|all]`：导出可直接运行的 **sing-box `v1.15.0-beta`** 客户端 JSON（本地 `mixed` 监听 `127.0.0.1:10809`）
 - `sb check` / `sb restart` / `sb log`
 - `sb update-core`：校验 SHA256 并升级到最新 sing-box 测试版（`check` 或启动失败自动回滚）

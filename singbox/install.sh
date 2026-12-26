@@ -35,6 +35,7 @@ OPT_CERT="${CERT_PATH:-}"
 OPT_KEY="${KEY_PATH:-}"
 OPT_SNI="${SB_SNI:-}"
 OPT_WARP_MODE="${OPT_WARP_MODE:-auto}" # auto|socks|wg|off
+OPT_ROUTE_MODE="${OPT_ROUTE_MODE:-auto}" # auto|inherit|default
 OPT_PORT_NAIVE="${PORT_NAIVE:-}"
 OPT_PORT_MASQUE="${PORT_MASQUE:-}"
 OPT_PORT_HY2="${PORT_HY2:-}"
@@ -59,6 +60,7 @@ print_help() {
   --key <路径>                 指定 TLS 私钥路径（默认自动复用 /etc/xray/cert/private.key）
   --sni <域名>                 覆盖 TLS server_name（默认从证书 SAN/CN 自动读取）
   --warp-mode <auto|socks|wg|off>  WARP 出口复用模式（默认 auto: 优先本机 warp-svc，其次 warp-tunnel.json）
+  --route-mode <auto|inherit|default>  分流模式（默认 auto: 若存在 /etc/xray/config.json 则继承分流并转为 rule_set）
   --port-naive <端口>          NaiveProxy TCP+UDP 端口（默认 24443）
   --port-masque <端口>         MASQUE TCP+UDP 端口（默认 25443）
   --port-hy2 <端口>            Hysteria2 UDP 端口（默认 28443）
@@ -83,6 +85,8 @@ parse_args() {
             --sni=*) OPT_SNI="${1#*=}"; shift ;;
             --warp-mode) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少模式"; exit 1; }; OPT_WARP_MODE="$2"; shift 2 ;;
             --warp-mode=*) OPT_WARP_MODE="${1#*=}"; shift ;;
+            --route-mode) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少模式"; exit 1; }; OPT_ROUTE_MODE="$2"; shift 2 ;;
+            --route-mode=*) OPT_ROUTE_MODE="${1#*=}"; shift ;;
             --port-naive) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少端口"; exit 1; }; OPT_PORT_NAIVE="$2"; shift 2 ;;
             --port-naive=*) OPT_PORT_NAIVE="${1#*=}"; shift ;;
             --port-masque) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少端口"; exit 1; }; OPT_PORT_MASQUE="$2"; shift 2 ;;
@@ -111,7 +115,7 @@ elevate_if_needed() {
     log_info ">>> 检测到非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
     local -a env_args=()
     local v
-    for v in REPO_URL SINGBOX_TAG CERT_PATH KEY_PATH SB_SNI OPT_WARP_MODE OPT_YES \
+    for v in REPO_URL SINGBOX_TAG CERT_PATH KEY_PATH SB_SNI OPT_WARP_MODE OPT_ROUTE_MODE OPT_YES \
              PORT_NAIVE PORT_MASQUE PORT_HY2 PORT_SS; do
         if [ "${!v+set}" = "set" ]; then
             env_args+=("${v}=${!v}")
@@ -579,6 +583,257 @@ load_or_init_creds() {
     [ -n "$SS_PASS" ] || SS_PASS=$("$SB_BIN" generate rand --base64 16 | tr -d '\r\n')
 }
 
+build_default_routing() {
+    local warp_mode="$1"
+    if [ "$warp_mode" = "off" ]; then
+        ROUTE_SOURCE="default (direct)"
+        SB_RULE_SETS_JSON="[]"
+        SB_ROUTE_RULES_JSON='[{"action":"sniff"},{"ip_is_private":true,"action":"reject"}]'
+        return 0
+    fi
+    local -a def_tags=("geosite-openai" "geosite-google-deepmind" "geosite-anthropic")
+    local -a ok_rs=()
+    local -a ok_tags=()
+    local tag url
+    for tag in "${def_tags[@]}"; do
+        url="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/${tag}.srs"
+        if curl -fsSI --connect-timeout 5 --max-time 8 "$url" >/dev/null 2>&1; then
+            ok_tags+=("$tag")
+            ok_rs+=("{\"tag\":\"${tag}\",\"type\":\"remote\",\"format\":\"binary\",\"url\":\"${url}\",\"update_interval\":\"1d\"}")
+        fi
+    done
+    if [ "${#ok_tags[@]}" -gt 0 ]; then
+        ROUTE_SOURCE="default (rule_set: ${ok_tags[*]})"
+        SB_RULE_SETS_JSON=$(printf '%s\n' "${ok_rs[@]}" | jq -sc '.')
+        local tags_json
+        tags_json=$(printf '%s\n' "${ok_tags[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+        SB_ROUTE_RULES_JSON=$(jq -nc --argjson ts "$tags_json" '
+            [
+                { action: "sniff" },
+                { ip_is_private: true, action: "reject" },
+                { rule_set: $ts, action: "resolve", strategy: "prefer_ipv6" },
+                { rule_set: $ts, action: "route", outbound: "warp-out" }
+            ]
+        ')
+    else
+        ROUTE_SOURCE="default (domain_suffix fallback)"
+        SB_RULE_SETS_JSON="[]"
+        SB_ROUTE_RULES_JSON='[{"action":"sniff"},{"ip_is_private":true,"action":"reject"},{"domain_suffix":["openai.com","chatgpt.com","oaistatic.com","oaiusercontent.com","anthropic.com","claude.ai","gemini.google.com","generativelanguage.googleapis.com","aistudio.google.com","deepmind.google","notebooklm.google.com"],"action":"resolve","strategy":"prefer_ipv6"},{"domain_suffix":["openai.com","chatgpt.com","oaistatic.com","oaiusercontent.com","anthropic.com","claude.ai","gemini.google.com","generativelanguage.googleapis.com","aistudio.google.com","deepmind.google","notebooklm.google.com"],"action":"route","outbound":"warp-out"}]'
+    fi
+}
+
+build_routing_config() {
+    SB_RULE_SETS_JSON="[]"
+    SB_ROUTE_RULES_JSON='[{"action":"sniff"},{"ip_is_private":true,"action":"reject"}]'
+    ROUTE_SOURCE="default"
+
+    local req
+    req=$(printf '%s' "$OPT_ROUTE_MODE" | tr '[:upper:]' '[:lower:]')
+    if [ "$req" = "default" ] || { [ "$req" = "auto" ] && [ ! -f "$XRAY_CONFIG" ]; }; then
+        build_default_routing "$WARP_MODE"
+        log_ok "✅ 分流规则来源: ${ROUTE_SOURCE}"
+        return 0
+    fi
+    if [ ! -f "$XRAY_CONFIG" ]; then
+        log_warn "⚠️ 指定了 --route-mode inherit 但未找到 ${XRAY_CONFIG}，回退默认 rule_set 分流。"
+        build_default_routing "$WARP_MODE"
+        return 0
+    fi
+
+    # 将 Xray routing.rules 翻译为 sing-box rules + 候选 rule_set 标签列表
+    local raw_trans=""
+    raw_trans=$(jq -c --arg warp_mode "$WARP_MODE" '
+        def norm_out($t):
+          if $t == "block" or $t == "blackhole" then "reject"
+          elif $t == "direct" then "direct"
+          elif ($t == "warp-v6v4-out" or $t == "warp-ipv6-out" or $t == "warp-ipv4-out" or $t == "warp-out" or $t == "socks-warp") then
+            (if $warp_mode != "off" then "warp-out" else "SKIP" end)
+          else "SKIP" end;
+
+        def out_strategy($t):
+          if $t == "warp-v6v4-out" or $t == "warp-out" or $t == "socks-warp" then "prefer_ipv6"
+          elif $t == "warp-ipv6-out" then "ipv6_only"
+          elif $t == "warp-ipv4-out" then "ipv4_only"
+          else "" end;
+
+        def or_combine($parts):
+          if ($parts | length) == 0 then null
+          elif ($parts | length) == 1 then $parts[0]
+          else { type: "logical", mode: "or", rules: $parts } end;
+
+        def and_combine($parts):
+          if ($parts | length) == 0 then null
+          elif ($parts | length) == 1 then $parts[0]
+          else { type: "logical", mode: "and", rules: $parts } end;
+
+        def parse_domains($arr):
+          reduce ($arr[] | tostring) as $d (
+            {rs: [], suf: [], full: [], kw: [], rx: []};
+            if ($d | startswith("geosite:")) then
+              ($d | sub("^geosite:"; "") | ascii_downcase | split("@")[0]) as $name
+              | if ($name | test("^[a-z0-9._-]+$")) then .rs += ["geosite-" + $name] else . end
+            elif ($d | startswith("domain:")) then .suf += [($d | sub("^domain:"; ""))]
+            elif ($d | startswith("full:")) then .full += [($d | sub("^full:"; ""))]
+            elif ($d | startswith("keyword:")) then .kw += [($d | sub("^keyword:"; ""))]
+            elif ($d | startswith("regexp:")) then .rx += [($d | sub("^regexp:"; ""))]
+            elif ($d | startswith("ext:")) then .
+            else .kw += [$d] end
+          )
+          | . as $p
+          | (
+              (if ($p.rs | length) > 0 then [{ rule_set: ($p.rs | unique) }] else [] end)
+              + (if ($p.suf | length) > 0 then [{ domain_suffix: ($p.suf | unique) }] else [] end)
+              + (if ($p.full | length) > 0 then [{ domain: ($p.full | unique) }] else [] end)
+              + (if ($p.kw | length) > 0 then [{ domain_keyword: ($p.kw | unique) }] else [] end)
+              + (if ($p.rx | length) > 0 then [{ domain_regex: ($p.rx | unique) }] else [] end)
+            )
+          | { cond: or_combine(.), tags: ($p.rs | unique) };
+
+        def parse_ips($arr):
+          reduce ($arr[] | tostring) as $ip (
+            {priv: false, rs: [], cidr: []};
+            if $ip == "geoip:private" then .priv = true
+            elif ($ip | startswith("geoip:")) then
+              ($ip | sub("^geoip:"; "") | ascii_downcase) as $name
+              | if ($name | test("^[a-z0-9._-]+$")) then .rs += ["geoip-" + $name] else . end
+            elif ($ip | startswith("ext:")) then .
+            elif ($ip | test("^[0-9a-fA-F.:]+(/[0-9]+)?$")) then .cidr += [$ip]
+            else . end
+          )
+          | . as $p
+          | (
+              (if $p.priv then [{ ip_is_private: true }] else [] end)
+              + (if ($p.rs | length) > 0 then [{ rule_set: ($p.rs | unique) }] else [] end)
+              + (if ($p.cidr | length) > 0 then [{ ip_cidr: ($p.cidr | unique) }] else [] end)
+            )
+          | { cond: or_combine(.), tags: ($p.rs | unique) };
+
+        def parse_ports($p):
+          ($p | tostring | split(",") | map(gsub("\\s+"; "") | select(length > 0))) as $toks
+          | reduce $toks[] as $t (
+              {eq: [], rng: []};
+              if ($t | test("^[0-9]+$")) then .eq += [($t | tonumber)]
+              elif ($t | test("^[0-9]+-[0-9]+$")) then .rng += [($t | sub("-"; ":"))]
+              else . end
+            )
+          | (
+              (if (.eq | length) > 0 then [{ port: (.eq | unique) }] else [] end)
+              + (if (.rng | length) > 0 then [{ port_range: (.rng | unique) }] else [] end)
+            )
+          | or_combine(.);
+
+        (.routing.domainStrategy // "AsIs") as $rds
+        | (.routing.rules // []) as $xrules
+        | ([$xrules[] | select(((.ruleTag // "") == "auto-ipstack-direct") and (.ip == ["::/0"]))] | length > 0) as $v6_host
+        | (if $v6_host then "prefer_ipv6" else "prefer_ipv4" end) as $resolve_ds
+        | reduce $xrules[] as $r (
+            { rules: [{ action: "sniff" }], tags: [], skipped: 0, resolved: false };
+            ($r.outboundTag // "") as $raw_out
+            | norm_out($raw_out) as $nout
+            | (($r.ruleTag // "") | startswith("auto-ipstack-")) as $is_auto_stack
+            | (($r.network // "") == "tcp,udp" and ([$r | keys[] | select(. != "type" and . != "outboundTag" and . != "balancerTag" and . != "ruleTag")] | length) == 1) as $is_catchall
+            | if $nout == "SKIP" or ($r.balancerTag? != null) or ($r.inboundTag? != null) then
+                (if $nout == "SKIP" or ($r.inboundTag? != null) then .skipped += 1 else . end)
+              elif $is_catchall and $nout == "direct" then
+                .
+              else
+                (if ($r.domain? | type == "array") and ($r.domain | length > 0) then parse_domains($r.domain) else {cond: null, tags: []} end) as $dc
+                | (if ($r.ip? | type == "array") and ($r.ip | length > 0) then parse_ips($r.ip) else {cond: null, tags: []} end) as $ic
+                | (if ($r.port? != null) then parse_ports($r.port) else null end) as $pc
+                | (if ($r.network? != null) then { network: ($r.network | tostring | ascii_downcase | split(",") | map(gsub("\\s+"; "") | select(. == "tcp" or . == "udp"))) } else null end) as $nc
+                | (if ($r.protocol? | type == "array") then
+                     ($r.protocol | map(ascii_downcase | select(. == "http" or . == "tls" or . == "quic" or . == "stun" or . == "dns" or . == "bittorrent" or . == "dtls" or . == "ssh" or . == "rdp" or . == "ntp"))) as $ps
+                     | if ($ps | length) > 0 then { protocol: ($ps | unique) } else null end
+                   else null end) as $prc
+                | ([$dc.cond, $ic.cond, $pc, $nc, $prc] | map(select(. != null))) as $all_c
+                | and_combine($all_c) as $cond
+                | if $cond == null then
+                    .skipped += 1
+                  else
+                    (if ($is_auto_stack and ($rds == "IPIfNonMatch" or $rds == "IPOnDemand") and (.resolved | not)) then
+                       .rules += [{ action: "resolve", strategy: $resolve_ds }] | .resolved = true
+                     else . end)
+                    | ($dc.tags + $ic.tags) as $new_tags
+                    | .tags = ((.tags + $new_tags) | unique)
+                    | (if $nout == "reject" then
+                         .rules += [($cond + { action: "reject" })]
+                       else
+                         (if ($is_auto_stack | not) and (out_strategy($raw_out) != "") then
+                            .rules += [($cond + { action: "resolve", strategy: out_strategy($raw_out) })]
+                          else . end)
+                         | .rules += [($cond + { action: "route", outbound: $nout })]
+                       end)
+                  end
+              end
+          )
+        | (if ([.rules[] | select(.ip_is_private == true)] | length) == 0 then
+             .rules = ([.rules[0]] + [{ ip_is_private: true, action: "reject" }] + .rules[1:])
+           else . end)
+    ' "$XRAY_CONFIG" 2>/dev/null || true)
+
+    if [ -z "$raw_trans" ]; then
+        log_warn "⚠️ 解析 ${XRAY_CONFIG} 分流规则失败，回退默认 rule_set 分流。"
+        build_default_routing "$WARP_MODE"
+        return 0
+    fi
+
+    # 校验每个引用的 SagerNet .srs 是否真实存在 (HTTP 200)，避免 404 导致 sing-box 启动失败
+    local -a ok_rs=() bad_tags=() all_tags=()
+    local tag url repo_rs skipped_cnt
+    mapfile -t all_tags < <(printf '%s' "$raw_trans" | jq -r '.tags[]? // empty' | tr -d '\r')
+    skipped_cnt=$(printf '%s' "$raw_trans" | jq -r '.skipped // 0')
+    for tag in "${all_tags[@]}"; do
+        [ -n "$tag" ] || continue
+        if [[ "$tag" == geoip-* ]]; then
+            repo_rs="sing-geoip"
+        else
+            repo_rs="sing-geosite"
+        fi
+        url="https://raw.githubusercontent.com/SagerNet/${repo_rs}/rule-set/${tag}.srs"
+        if curl -fsSI --connect-timeout 5 --max-time 8 "$url" >/dev/null 2>&1; then
+            ok_rs+=("{\"tag\":\"${tag}\",\"type\":\"remote\",\"format\":\"binary\",\"url\":\"${url}\",\"update_interval\":\"1d\"}")
+        else
+            bad_tags+=("$tag")
+            log_warn "⚠️ SagerNet 官方规则集合中不存在或无法访问: ${tag}.srs，已自动剔除该引用。"
+        fi
+    done
+
+    local bad_json="[]"
+    [ "${#bad_tags[@]}" -gt 0 ] && bad_json=$(printf '%s\n' "${bad_tags[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+    [ "${#ok_rs[@]}" -gt 0 ] && SB_RULE_SETS_JSON=$(printf '%s\n' "${ok_rs[@]}" | jq -sc '.') || SB_RULE_SETS_JSON="[]"
+
+    SB_ROUTE_RULES_JSON=$(printf '%s' "$raw_trans" | jq -c --argjson bad "$bad_json" '
+        def prune($bad):
+          if type == "object" then
+            if .type == "logical" and (.rules | type == "array") then
+              ([.rules[] | prune($bad)]) as $raw_sub
+              | ([ $raw_sub[] | select(. != null) ]) as $sub
+              | if (.mode == "and") and (($sub | length) != ($raw_sub | length)) then null
+                elif ($sub | length) == 0 then null
+                elif ($sub | length) == 1 then
+                  ($sub[0] + (if has("action") then {action: .action} else {} end) + (if has("outbound") then {outbound: .outbound} else {} end) + (if has("strategy") then {strategy: .strategy} else {} end))
+                else .rules = $sub end
+            elif has("rule_set") and (.rule_set | type == "array") then
+              (.rule_set | map(select(. as $t | ($bad | index($t)) == null))) as $kept
+              | if ($kept | length) == 0 then null else .rule_set = $kept end
+            else . end
+          else . end;
+
+        def rule_has_cond:
+          has("rule_set") or has("domain_suffix") or has("domain") or has("domain_keyword") or has("domain_regex")
+          or has("ip_is_private") or has("ip_cidr") or has("port") or has("port_range")
+          or has("network") or has("protocol") or (.type == "logical");
+
+        [.rules[] | if (.action == "sniff" or ((.action == "resolve") and (rule_has_cond | not))) then . else (prune($bad) | select(. != null)) end]
+    ')
+
+    local rs_cnt rule_cnt
+    rs_cnt=$(printf '%s' "$SB_RULE_SETS_JSON" | jq 'length')
+    rule_cnt=$(printf '%s' "$SB_ROUTE_RULES_JSON" | jq 'length')
+    ROUTE_SOURCE="inherited (${XRAY_CONFIG}, ${rs_cnt} rule_set, ${rule_cnt} rules$([ "${skipped_cnt:-0}" -gt 0 ] && printf ', skipped %s' "$skipped_cnt" || true))"
+    log_ok "✅ 已继承 Xray 分流并转换为 sing-box rule_set: ${rs_cnt} 个规则集合 / ${rule_cnt} 条规则"
+}
+
 generate_config() {
     local tmp_cfg
     tmp_cfg=$(umask 077 && mktemp "${SB_DIR}/config.json.XXXXXX")
@@ -587,6 +842,7 @@ generate_config() {
         --arg sni "$SB_SNI" \
         --arg cert "$CERT_FILE" \
         --arg key "$KEY_FILE" \
+        --arg cache_db "${SB_DIR}/cache.db" \
         --argjson p_naive "$SB_PORT_NAIVE" \
         --arg n_user "$NAIVE_USER" \
         --arg n_pass "$NAIVE_PASS" \
@@ -607,7 +863,9 @@ generate_config() {
         --arg wg_v6 "${WG_V6%/128}" \
         --arg wg_ep_h "$WG_EP_HOST" \
         --argjson wg_ep_p "$WG_EP_PORT" \
-        --argjson wg_res "$WG_RES_JSON" '
+        --argjson wg_res "$WG_RES_JSON" \
+        --argjson rule_sets "$SB_RULE_SETS_JSON" \
+        --argjson route_rules "$SB_ROUTE_RULES_JSON" '
         [
             {
                 type: "masque-server",
@@ -652,32 +910,13 @@ generate_config() {
                 { type: "socks", tag: "warp-out", server: "127.0.0.1", server_port: $warp_sp }
             ] else [] end
         ) as $outbounds
-        | [
-            { action: "sniff" },
-            { ip_is_private: true, action: "reject" }
-        ] + (
-            if $warp_mode != "off" then [
-                {
-                    domain_suffix: [
-                        "openai.com",
-                        "chatgpt.com",
-                        "oaistatic.com",
-                        "oaiusercontent.com",
-                        "anthropic.com",
-                        "claude.ai",
-                        "gemini.google.com",
-                        "generativelanguage.googleapis.com",
-                        "aistudio.google.com",
-                        "deepmind.google",
-                        "notebooklm.google.com"
-                    ],
-                    action: "route",
-                    outbound: "warp-out"
-                }
-            ] else [] end
-        ) as $rules
         | {
             log: { level: "warn", timestamp: true },
+            experimental: (
+                if ($rule_sets | length) > 0 then {
+                    cache_file: { enabled: true, path: $cache_db }
+                } else {} end
+            ),
             dns: {
                 servers: [{ tag: "local", type: "local" }],
                 strategy: "prefer_ipv4"
@@ -724,12 +963,13 @@ generate_config() {
                 }
             ],
             outbounds: $outbounds,
-            route: {
+            route: ({
                 default_domain_resolver: "local",
-                rules: $rules,
+                rules: $route_rules,
                 final: "direct"
-            }
+            } + (if ($rule_sets | length) > 0 then { rule_set: $rule_sets } else {} end))
         }
+        | if (.experimental | length) == 0 then del(.experimental) else . end
     ' > "$tmp_cfg"
 
     if ! "$SB_BIN" check -c "$tmp_cfg"; then
@@ -759,6 +999,7 @@ save_meta() {
         printf 'SB_CERT_PIN_SHA256=%q\n' "$pin"
         printf 'SB_WARP_MODE=%q\n' "$WARP_MODE"
         printf 'SB_WARP_SOCKS_PORT=%q\n' "$WARP_SOCKS_PORT"
+        printf 'SB_ROUTE_SOURCE=%q\n' "${ROUTE_SOURCE:-default}"
         printf 'SB_PORT_NAIVE=%q\n' "$SB_PORT_NAIVE"
         printf 'SB_NAIVE_USER=%q\n' "$NAIVE_USER"
         printf 'SB_NAIVE_PASS=%q\n' "$NAIVE_PASS"
@@ -887,6 +1128,7 @@ main() {
     check_and_pick_port "Hysteria2" "udp" "$SB_PORT_HY2" "$used_ports"; used_ports+=" ${SB_PORT_HY2}"
     check_and_pick_port "SS-2022" "tcp,udp" "$SB_PORT_SS" "$used_ports"
 
+    build_routing_config
     generate_config
     save_meta
     write_systemd_and_start

@@ -67,6 +67,7 @@ cmd_status() {
         load_meta
         echo -e "  TLS 域名/SNI  : ${CYAN}${SB_SNI}${PLAIN} (来源: ${SB_CERT_SOURCE:-unknown})"
         echo -e "  WARP 出口复用 : ${CYAN}${SB_WARP_MODE}${PLAIN}$([ "${SB_WARP_MODE:-off}" = "socks" ] && echo " (127.0.0.1:${SB_WARP_SOCKS_PORT:-40000})" || true)"
+        echo -e "  分流规则来源  : ${CYAN}${SB_ROUTE_SOURCE:-default}${PLAIN}"
         echo -e "  监听端口      : Naive=${SB_PORT_NAIVE}(tcp/udp) | MASQUE=${SB_PORT_MASQUE}(tcp/udp) | Hy2=${SB_PORT_HY2}(udp) | SS2022=${SB_PORT_SS}(tcp/udp)"
     fi
     echo -e "${BLUE}====================================================================${PLAIN}"
@@ -95,7 +96,7 @@ cmd_info() {
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "  服务状态   : ${CYAN}${state}${PLAIN} | 内核: ${CYAN}v${SB_VERSION:-unknown}${PLAIN}"
     echo -e "  证书来源   : ${CYAN}${SB_CERT_SOURCE:-unknown}${PLAIN} (${SB_CERT_FILE})"
-    echo -e "  WARP 分流  : ${CYAN}${SB_WARP_MODE}${PLAIN} (OpenAI/Claude/Gemini -> WARP, 其余直连)"
+    echo -e "  WARP 分流  : ${CYAN}${SB_WARP_MODE}${PLAIN} | 规则来源: ${CYAN}${SB_ROUTE_SOURCE:-default}${PLAIN}"
     if [ "${SB_SELF_SIGNED:-0}" = "1" ]; then
         echo -e "  ${YELLOW}⚠️ 当前使用自签测试证书 (SHA256 pin: ${SB_CERT_PIN_SHA256:-})${PLAIN}"
     fi
@@ -117,8 +118,46 @@ cmd_info() {
     echo -e "      地址: ${ss_host}:${SB_PORT_SS} | 密钥: ${SB_SS_PASS}"
     echo -e "      ss://${ss_b64}@${ss_host}:${SB_PORT_SS}#SB-SS2022-${SB_PORT_SS}"
     echo -e "${BLUE}====================================================================${PLAIN}"
+    echo -e "  一键导入链接: ${CYAN}sb links${PLAIN} | Base64 订阅: ${CYAN}sb sub${PLAIN} | 同步 Xray 分流: ${CYAN}sb sync-route${PLAIN}"
     echo -e "  完整 sing-box 客户端 JSON: ${CYAN}sb client [naive|masque|hy2|ss|all]${PLAIN}"
     echo -e "  防火墙放行端口: ${YELLOW}${SB_PORT_NAIVE}/tcp+udp, ${SB_PORT_MASQUE}/tcp+udp, ${SB_PORT_HY2}/udp, ${SB_PORT_SS}/tcp+udp${PLAIN}"
+}
+
+cmd_links() {
+    load_meta
+    local host="${SB_SNI}"
+    local ss_host="${SB_PUBLIC_IP:-$SB_SNI}"
+    local n_u n_p h_p h_obfs ss_b64
+    n_u=$(urlencode "$SB_NAIVE_USER")
+    n_p=$(urlencode "$SB_NAIVE_PASS")
+    h_p=$(urlencode "$SB_HY2_PASS")
+    h_obfs=$(urlencode "$SB_HY2_OBFS")
+    ss_b64=$(printf '%s:%s' "$SB_SS_METHOD" "$SB_SS_PASS" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')
+    printf 'naive+https://%s:%s@%s:%s?padding=true#SB-Naive-H2-%s\n' "$n_u" "$n_p" "$host" "$SB_PORT_NAIVE" "$SB_PORT_NAIVE"
+    printf 'naive+quic://%s:%s@%s:%s?padding=true#SB-Naive-H3-%s\n' "$n_u" "$n_p" "$host" "$SB_PORT_NAIVE" "$SB_PORT_NAIVE"
+    printf 'hysteria2://%s@%s:%s/?sni=%s&alpn=h3&obfs=salamander&obfs-password=%s#SB-Hy2-%s\n' "$h_p" "$host" "$SB_PORT_HY2" "$host" "$h_obfs" "$SB_PORT_HY2"
+    printf 'ss://%s@%s:%s#SB-SS2022-%s\n' "$ss_b64" "$ss_host" "$SB_PORT_SS" "$SB_PORT_SS"
+}
+
+cmd_sub() {
+    cmd_links | base64 | tr -d '\r\n'
+    echo ""
+}
+
+cmd_sync_route() {
+    local tmp
+    tmp=$(mktemp /tmp/sb-sync.XXXXXX.sh)
+    echo -e "${CYAN}>>> 正在拉取最新 install.sh 并保留凭证重新继承 Xray 分流...${PLAIN}"
+    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/singbox/install.sh?_ts=$(date +%s)" -o "$tmp"; then
+        rm -f "$tmp"
+        echo -e "${RED}❌ 下载 singbox/install.sh 失败！${PLAIN}"
+        return 1
+    fi
+    bash -n "$tmp" || { rm -f "$tmp"; echo -e "${RED}❌ 脚本校验失败！${PLAIN}"; return 1; }
+    local rc=0
+    REPO_URL="$REPO_URL" bash "$tmp" --yes --route-mode inherit || rc=$?
+    rm -f "$tmp"
+    return "$rc"
 }
 
 cmd_client() {
@@ -323,27 +362,31 @@ cmd_menu() {
         echo -e "${GREEN}            sing-box 多协议管理控制台 (sb)                          ${PLAIN}"
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "  1. 查看节点信息与链接 (sb info)"
-        echo -e "  2. 查看服务状态 (sb status)"
-        echo -e "  3. 导出 sing-box 客户端 JSON (sb client)"
-        echo -e "  4. 校验配置文件 (sb check)"
-        echo -e "  5. 重启 sing-box (sb restart)"
-        echo -e "  6. 查看实时日志 (sb log)"
-        echo -e "  7. 升级 sing-box 测试版内核 (sb update-core)"
-        echo -e "  8. 更新 sb 管理脚本 (sb update-script)"
-        echo -e "  9. 仅卸载 sing-box 与 sb (sb uninstall)"
+        echo -e "  2. 查看纯净 v2rayN 链接 / Base64 订阅 (sb links / sb sub)"
+        echo -e "  3. 查看服务状态 (sb status)"
+        echo -e "  4. 导出 sing-box 客户端 JSON (sb client)"
+        echo -e "  5. 同步继承 Xray 分流规则集合 (sb sync-route)"
+        echo -e "  6. 校验配置文件 (sb check)"
+        echo -e "  7. 重启 sing-box (sb restart)"
+        echo -e "  8. 查看实时日志 (sb log)"
+        echo -e "  9. 升级 sing-box 测试版内核 (sb update-core)"
+        echo -e " 10. 更新 sb 管理脚本 (sb update-script)"
+        echo -e " 11. 仅卸载 sing-box 与 sb (sb uninstall)"
         echo -e "  0. 退出"
         echo -e "${BLUE}====================================================================${PLAIN}"
-        read -r -p "请选择 [0-9]: " choice || exit 0
+        read -r -p "请选择 [0-11]: " choice || exit 0
         case "$choice" in
             1) cmd_info ;;
-            2) cmd_status ;;
-            3) cmd_client all ;;
-            4) "$SB_BIN" check -c "$SB_CONFIG" ;;
-            5) is_systemd && systemctl restart sing-box.service && echo -e "${GREEN}✅ 已重启${PLAIN}" ;;
-            6) is_systemd && journalctl -u sing-box.service -f -n 50 || true ;;
-            7) cmd_update_core ;;
-            8) cmd_update_script ;;
-            9) cmd_uninstall; exit 0 ;;
+            2) cmd_links; echo "--- Base64 订阅 ---"; cmd_sub ;;
+            3) cmd_status ;;
+            4) cmd_client all ;;
+            5) cmd_sync_route ;;
+            6) "$SB_BIN" check -c "$SB_CONFIG" ;;
+            7) is_systemd && systemctl restart sing-box.service && echo -e "${GREEN}✅ 已重启${PLAIN}" ;;
+            8) is_systemd && journalctl -u sing-box.service -f -n 50 || true ;;
+            9) cmd_update_core ;;
+            10) cmd_update_script ;;
+            11) cmd_uninstall; exit 0 ;;
             0) exit 0 ;;
             *) echo -e "${RED}输入无效${PLAIN}" ;;
         esac
@@ -353,6 +396,9 @@ cmd_menu() {
 case "${1:-menu}" in
     status) cmd_status ;;
     info) cmd_info ;;
+    links) cmd_links ;;
+    sub) cmd_sub ;;
+    sync-route) cmd_sync_route ;;
     client) shift; cmd_client "${1:-all}" ;;
     check) "$SB_BIN" check -c "$SB_CONFIG" ;;
     start) is_systemd && systemctl start sing-box.service ;;
@@ -364,7 +410,7 @@ case "${1:-menu}" in
     uninstall) shift; cmd_uninstall "${1:-}" ;;
     menu|"") cmd_menu ;;
     -h|--help|help)
-        echo "用法: sb [info|status|client [naive|masque|hy2|ss|all]|check|start|stop|restart|log|update-core|update-script|uninstall]"
+        echo "用法: sb [info|links|sub|status|client [naive|masque|hy2|ss|all]|sync-route|check|start|stop|restart|log|update-core|update-script|uninstall]"
         ;;
     *)
         echo -e "${RED}未知命令: $1${PLAIN}" >&2
