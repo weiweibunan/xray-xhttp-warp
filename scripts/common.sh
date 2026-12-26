@@ -2223,39 +2223,45 @@ check_port_conflict() {
     local proto="$1"
     local port="$2"
     [[ "$port" =~ ^[0-9]+$ ]] || return 1
-    local flag line="" hex_port proc_net
+    local flag line="" hex_port proc_net have_tool=0 tool_out=""
+    proc_net="${XM_PROC_NET_DIR:-${XM_PROC_ROOT:+${XM_PROC_ROOT%/}/net}}"
+    [ -n "$proc_net" ] || proc_net="/proc/net"
     if command -v ss >/dev/null 2>&1; then
         [ "$proto" = "udp" ] && flag="-unp" || flag="-tlnp"
-        line=$(LC_ALL=C ss "$flag" 2>/dev/null | awk -v tp="$port" '
-            $1 == "State" || $1 == "Netid" { next }
-            /"xray"|[0-9]+\/xray([^a-zA-Z0-9_-]|$)/ { next }
-            {
-                loc = ($1 ~ /^(tcp|udp)/) ? $5 : $4
-                n = split(loc, a, ":")
-                if (n >= 2 && a[n] == tp) {
-                    print $0
-                    exit
+        if tool_out=$(LC_ALL=C ss "$flag" 2>/dev/null); then
+            have_tool=1
+            line=$(printf '%s\n' "$tool_out" | awk -v tp="$port" '
+                $1 == "State" || $1 == "Netid" { next }
+                /"xray"|[0-9]+\/xray([^a-zA-Z0-9_-]|$)/ { next }
+                {
+                    loc = ($1 ~ /^(tcp|udp)/) ? $5 : $4
+                    n = split(loc, a, ":")
+                    if (n >= 2 && a[n] == tp) {
+                        print $0
+                        exit
+                    }
                 }
-            }
-        ' || true)
+            ' || true)
+        fi
     elif command -v netstat >/dev/null 2>&1; then
         [ "$proto" = "udp" ] && flag="-uanp" || flag="-tlnp"
-        line=$(LC_ALL=C netstat "$flag" 2>/dev/null | awk -v pr="$proto" -v tp="$port" '
-            tolower($1) ~ ("^" pr "6?$") && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
-                if (pr == "tcp" && $6 != "LISTEN") next
-                if ($0 ~ /"xray"|[0-9]+\/xray([^a-zA-Z0-9_-]|$)/) next
-                n = split($4, a, ":")
-                if (n >= 2 && a[n] == tp) {
-                    print $0
-                    exit
+        if tool_out=$(LC_ALL=C netstat "$flag" 2>/dev/null); then
+            have_tool=1
+            line=$(printf '%s\n' "$tool_out" | awk -v pr="$proto" -v tp="$port" '
+                tolower($1) ~ ("^" pr "6?$") && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ {
+                    if (pr == "tcp" && $6 != "LISTEN") next
+                    if ($0 ~ /"xray"|[0-9]+\/xray([^a-zA-Z0-9_-]|$)/) next
+                    n = split($4, a, ":")
+                    if (n >= 2 && a[n] == tp) {
+                        print $0
+                        exit
+                    }
                 }
-            }
-        ' || true)
+            ' || true)
+        fi
     fi
 
-    if [ -z "$line" ]; then
-        proc_net="${XM_PROC_NET_DIR:-${XM_PROC_ROOT:+${XM_PROC_ROOT%/}/net}}"
-        [ -n "$proc_net" ] || proc_net="/proc/net"
+    if [ -z "$line" ] && { [ "$have_tool" -eq 0 ] || [ "$proc_net" != "/proc/net" ]; }; then
         hex_port=$(printf '%04X' "$port" 2>/dev/null || true)
         if [ -n "$hex_port" ]; then
             local -a pfiles=()
@@ -2275,7 +2281,7 @@ check_port_conflict() {
                     line=$(LC_ALL=C awk -v hp=":${hex_port}$" 'FNR > 1 && toupper($4) == "0A" && toupper($2) ~ hp {print "proc-tcp:" $2; exit}' "${pfiles[@]}" 2>/dev/null || true)
                 fi
             fi
-            if [ -n "$line" ] && [ "$proc_net" = "/proc/net" ] && is_xray_config_port_used_common "$port" && pgrep -x xray >/dev/null 2>&1; then
+            if [ -n "$line" ] && [ "$proc_net" = "/proc/net" ] && is_xray_any_config_port_common "$port" && pgrep -x xray >/dev/null 2>&1; then
                 line=""
             fi
         fi
@@ -2291,6 +2297,18 @@ check_port_conflict() {
 
 check_udp_port_conflict() {
     check_port_conflict udp "$1"
+}
+
+is_xray_any_config_port_common() {
+    local port="$1"
+    local cfg="${2:-$XRAY_CONFIG}"
+    [ -f "$cfg" ] && command -v jq >/dev/null 2>&1 || return 1
+    jq -e --argjson p "$port" '
+        (
+            [(.inbounds // [])[] | .port // empty]
+            + [(.outbounds // [])[] | select(.tag == "socks-warp") | (.settings.port // .settings.servers[0].port // empty)]
+        ) | any(. == $p)
+    ' "$cfg" >/dev/null 2>&1
 }
 
 is_xray_config_port_used_common() {
