@@ -103,7 +103,6 @@
       "protocol": "wireguard",
       "settings": {
         "noKernelTun": true,
-        "domainStrategy": "ForceIPv4v6",
         "secretKey": "YOUR_WARP_SECRET_KEY_HERE",
         "address": [
           "172.16.0.2/32",
@@ -117,6 +116,11 @@
           }
         ],
         "mtu": 1280
+      },
+      "streamSettings": {
+        "sockopt": {
+          "domainStrategy": "ForceIPv4v6"
+        }
       }
     },
     {

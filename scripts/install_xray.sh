@@ -756,7 +756,6 @@ if [ "$USE_BUILTIN_WARP_WG" -eq 1 ] && [ "$WARP_WG_READY" -eq 1 ]; then
       \"protocol\": \"wireguard\",
       \"settings\": {
         \"noKernelTun\": true,
-        \"domainStrategy\": \"${_WG_DOMAIN_STRATEGY}\",
         \"secretKey\": \"${WG_PRIV_KEY}\",
         \"address\": [
           \"${WG_V4%/32}/32\",
@@ -771,6 +770,11 @@ if [ "$USE_BUILTIN_WARP_WG" -eq 1 ] && [ "$WARP_WG_READY" -eq 1 ]; then
           }
         ],
         \"mtu\": 1280
+      },
+      \"streamSettings\": {
+        \"sockopt\": {
+          \"domainStrategy\": \"${_WG_DOMAIN_STRATEGY}\"
+        }
       }
     },"
     WARP_AI_RULE_JSON="      {

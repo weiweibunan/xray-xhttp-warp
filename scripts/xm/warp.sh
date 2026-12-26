@@ -1042,13 +1042,17 @@ _warp_rewrite_config_engine() {
                     settings: (
                         {
                             noKernelTun: true,
-                            domainStrategy: $ds,
                             secretKey: $sk,
                             address: [$v4, $v6],
                             peers: [{publicKey: $pk, endpoint: $ep, keepAlive: 25}],
                             mtu: 1280
                         } + (if $res != null then {reserved: $res} else {} end)
-                    )
+                    ),
+                    streamSettings: {
+                        sockopt: {
+                            domainStrategy: $ds
+                        }
+                    }
                 }
             ')
             if ! jq --argjson wgo "$wg_obj" '
@@ -1118,7 +1122,7 @@ _warp_rewrite_config_engine() {
         if [ "$target_engine" = "wg" ]; then
             local res_field=""
             [ "$res_lit" != "null" ] && res_field="\"reserved\":${res_lit},"
-            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-out\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"domainStrategy\":\"${wg_ds}\",\"secretKey\":\"$(_warp_json_escape "${_WARP_PRIV_KEY:-}")\",\"address\":[\"$(_warp_json_escape "$v4_cidr")\",\"$(_warp_json_escape "$v6_cidr")\"],${res_field}\"peers\":[{\"publicKey\":\"$(_warp_json_escape "${_WARP_PUB_KEY:-}")\",\"endpoint\":\"$(_warp_json_escape "$ep_use")\",\"keepAlive\":25}],\"mtu\":1280}}"
+            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"warp-out\"}}},{\"tag\":\"warp-out\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"secretKey\":\"$(_warp_json_escape "${_WARP_PRIV_KEY:-}")\",\"address\":[\"$(_warp_json_escape "$v4_cidr")\",\"$(_warp_json_escape "$v6_cidr")\"],${res_field}\"peers\":[{\"publicKey\":\"$(_warp_json_escape "${_WARP_PUB_KEY:-}")\",\"endpoint\":\"$(_warp_json_escape "$ep_use")\",\"keepAlive\":25}],\"mtu\":1280},\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"${wg_ds}\"}}}"
             remap_from="socks-warp"
             remap_to="warp-out"
         else
@@ -1258,7 +1262,8 @@ _warp_update_config_wg_endpoint() {
         if ! jq --arg ep "$new_ep" --arg ds "$wg_ds" '
             (.outbounds // []) |= map(
                 if .protocol == "wireguard" and (.settings.peers | length) > 0 then
-                    .settings.domainStrategy = $ds
+                    .settings |= del(.domainStrategy)
+                    | .streamSettings = ((.streamSettings // {}) | .sockopt = ((.sockopt // {}) + {domainStrategy: $ds}))
                     | .settings.mtu = (.settings.mtu // 1280)
                     | .settings.peers[0].endpoint = $ep
                     | .settings.peers[0].keepAlive = (.settings.peers[0].keepAlive // 25)
@@ -2084,7 +2089,7 @@ warp_wg_scan_endpoints() {
             sp="${ports[$idx]}"
             e_ep=$(_warp_json_escape "$ep")
             inbs="${inbs:+${inbs},}{\"tag\":\"in-${idx}\",\"listen\":\"127.0.0.1\",\"port\":${sp},\"protocol\":\"socks\",\"settings\":{\"udp\":true}}"
-            outs="${outs:+${outs},}{\"tag\":\"wg-${idx}\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"domainStrategy\":\"${wg_ds}\",\"secretKey\":\"${e_sk}\",\"address\":[\"${e_v4}\",\"${e_v6}\"],${res_field}\"peers\":[{\"publicKey\":\"${e_pk}\",\"endpoint\":\"${e_ep}\",\"keepAlive\":25}],\"mtu\":1280}}"
+            outs="${outs:+${outs},}{\"tag\":\"wg-${idx}\",\"protocol\":\"wireguard\",\"settings\":{\"noKernelTun\":true,\"secretKey\":\"${e_sk}\",\"address\":[\"${e_v4}\",\"${e_v6}\"],${res_field}\"peers\":[{\"publicKey\":\"${e_pk}\",\"endpoint\":\"${e_ep}\",\"keepAlive\":25}],\"mtu\":1280},\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"${wg_ds}\"}}}"
             rules="${rules:+${rules},}{\"type\":\"field\",\"inboundTag\":[\"in-${idx}\"],\"outboundTag\":\"wg-${idx}\"}"
         done
 
@@ -2539,7 +2544,7 @@ warp_test_egress() {
                 res_field="\"reserved\":${_WARP_RESERVED},"
             fi
             cat > "$tmp_cfg" << EOF
-{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-test-out","protocol":"wireguard","settings":{"noKernelTun":true,"domainStrategy":"${wg_ds}","secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-test-out"}]}}
+{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-test-out","protocol":"wireguard","settings":{"noKernelTun":true,"secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280},"streamSettings":{"sockopt":{"domainStrategy":"${wg_ds}"}}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-test-out"}]}}
 EOF
             if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
                 echo -e "${RED}❌ WireGuard 沙箱配置校验失败！${PLAIN}"
@@ -2687,7 +2692,7 @@ _warp_heal_run_probe() {
                 res_field="\"reserved\":${_WARP_RESERVED},"
             fi
             cat > "$tmp_cfg" << EOF
-{"log":{"loglevel":"error"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-heal-out","protocol":"wireguard","settings":{"noKernelTun":true,"domainStrategy":"${wg_ds}","secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-heal-out"}]}}
+{"log":{"loglevel":"error"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":${p_test},"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"wg-heal-out","protocol":"wireguard","settings":{"noKernelTun":true,"secretKey":"$(_warp_json_escape "$_WARP_PRIV_KEY")","address":["$(_warp_json_escape "${_WARP_V4:-172.16.0.2}/32")","$(_warp_json_escape "${_WARP_V6}/128")"],${res_field}"peers":[{"publicKey":"$(_warp_json_escape "$_WARP_PUB_KEY")","endpoint":"$(_warp_json_escape "$ep_cur")","keepAlive":25}],"mtu":1280},"streamSettings":{"sockopt":{"domainStrategy":"${wg_ds}"}}}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","inboundTag":["socks-in"],"outboundTag":"wg-heal-out"}]}}
 EOF
             XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1 || exit 1
             XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -c "$tmp_cfg" >"$tmp_log" 2>&1 &

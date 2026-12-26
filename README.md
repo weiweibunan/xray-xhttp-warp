@@ -67,7 +67,7 @@ flowchart TD
 ## 项目亮点
 
 1. **跨全发行版双引擎 WARP、协议栈自适应 WireGuard 与无人值守出口自愈 (`xm warp heal` / `watchdog`)**：
-   - **双引擎无损切换 (`xm warp mode [wg|client]`) & 宿主协议栈感知**：在 **Alpine / Rocky / Alma / CentOS / Fedora**、OpenRC/无 Systemd 环境或 `<400MB` 低内存机器上自动启用 **Xray 内置用户态 WireGuard (`noKernelTun: true`)**（立省 ~100MB 内存），并按宿主机 IPv4/IPv6 栈自动注入 `settings.domainStrategy` (`ForceIPv4` / `ForceIPv6` / `ForceIPv4v6`)、`mtu: 1280` 与 `keepAlive: 25`；支持 `wg` 与 `client` 双向无损切换。
+   - **双引擎无损切换 (`xm warp mode [wg|client]`) & 宿主协议栈感知**：在 **Alpine / Rocky / Alma / CentOS / Fedora**、OpenRC/无 Systemd 环境或 `<400MB` 低内存机器上自动启用 **Xray 内置用户态 WireGuard (`noKernelTun: true`)**（立省 ~100MB 内存），并按宿主机 IPv4/IPv6 栈自动注入 `streamSettings.sockopt.domainStrategy` (`ForceIPv4` / `ForceIPv6` / `ForceIPv4v6`)、`mtu: 1280` 与 `keepAlive: 25`；支持 `wg` 与 `client` 双向无损切换。
    - **自治出口自愈与 AI 脏 IP 换新 (`xm warp heal [--ai]` / `xm warp watchdog`)**：出口失联时自动并发扫描 `2408 / 500 / 1701 / 4500` Anycast 节点并故障切换至最快接入点，仍不通则自动重注册刷新凭据并保留已绑定的 WARP+ `license_key`；附带 `--ai` 自动探测 ChatGPT/Claude 是否遭遇 `403/429` 封禁并自动轮换新 WARP IP；支持 `xm warp watchdog [on|off|status]` 部署 Systemd Timer 或 Cron 定时巡检（含防抖冷却锁）。
 2. **源站主动探测隐身 (`rejectUnknownSni`)、抗 DPI 流量整形、6 天短期 IP 证书无人值守续期与 Alpine/OpenRC 解锁**：
    - **同端口双栈与源站防扫隐身**：原生默认同端口监听 `443/tcp` + `443/udp` H3/QUIC（端口占用自动回退 `8443/udp`）；域名 SAN 证书自动开启 **`rejectUnknownSni: true`** 拒绝未知 SNI 扫段探测（裸 IP 证书自动关闭防误拒，换证时动态同步全 TLS 入站）及 TLS `minVersion` (`1.2`/`1.3`)；XHTTP 默认注入 `xPaddingBytes: "100-1000"`、`scStreamUpServerSecs: "20-80"` 与 `Server: nginx` 抗 DPI 指纹特征。

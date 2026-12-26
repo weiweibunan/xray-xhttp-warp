@@ -403,7 +403,6 @@ if [ "$WARP_READY" = "true" ]; then
       \"protocol\": \"wireguard\",
       \"settings\": {
         \"noKernelTun\": true,
-        \"domainStrategy\": \"${_WG_DOMAIN_STRATEGY}\",
         \"secretKey\": \"${WARP_SECRET_KEY}\",
         \"address\": [
           \"${WARP_IPV4}/32\",
@@ -418,6 +417,11 @@ if [ "$WARP_READY" = "true" ]; then
           }
         ],
         \"mtu\": 1280
+      },
+      \"streamSettings\": {
+        \"sockopt\": {
+          \"domainStrategy\": \"${_WG_DOMAIN_STRATEGY}\"
+        }
       }
     },"
     WARP_ROUTING_RULE='{
