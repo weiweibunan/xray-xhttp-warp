@@ -967,7 +967,15 @@ cat > "$TMP_CFG" << JSON
 ${WARP_OUTBOUNDS_JSON}
     {
       "tag": "block",
-      "protocol": "blackhole"
+      "protocol": "freedom",
+      "settings": {
+        "firewall": [
+          {
+            "action": "block",
+            "logLevel": "none"
+          }
+        ]
+      }
     }
   ],
   "routing": {

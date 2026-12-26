@@ -25,7 +25,7 @@ flowchart TD
         Router{"Xray 路由分流 (AsIs 零延迟)"}
 
         OutDirect["freedom (直连)"]
-        OutBlock["blackhole (拦截 geoip:private)"]
+        OutBlock["freedom firewall (拦截 geoip:private)"]
         OutWarpV6V4["freedom (ForceIPv6v4 IPv6 优先，回退 IPv4)"]
         WarpEngine["内置用户态 WireGuard (自适应协议栈 domainStrategy) 或 socks-warp"]
     end
@@ -57,7 +57,7 @@ flowchart TD
     CFTunnel -->|HTTP 127.0.0.1:8080| Inbound["Xray (xhttp-tunnel-in)"]
 
     Inbound --> Router{"Xray 路由分流 (AsIs)"}
-    Router -->|私网/回环 IP| OutBlock["blackhole (拦截 geoip:private)"]
+    Router -->|私网/回环 IP| OutBlock["freedom firewall (拦截 geoip:private)"]
     Router -->|常规流量| OutDirect["freedom (容器直连出站)"] --> TargetDirect["国际互联网络"]
     Router -->|geosite:openai\ngeosite:google-deepmind| OutWarp["WireGuard (noKernelTun + ForceIPv6v4)"] --> TargetAI["Cloudflare WARP IPv6 优先出口 (AI / 流媒体解锁)"]
 ```
