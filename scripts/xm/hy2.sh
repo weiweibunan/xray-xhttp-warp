@@ -1536,7 +1536,7 @@ hy2_enable() {
     xc_port=$(get_inbound_field "xhttp-cdn-443-in" "port")
     [ -z "$xc_port" ] && xc_port=$(get_inbound_field "xhttp-direct-in" "port")
     xt_port=$(get_inbound_field "xhttp-tunnel-in" "port")
-    socks_port=$(jq -r '(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
+    socks_port=$(jq -r '(.outbounds // [])[] | select(.tag=="socks-warp") | (.settings.port // .settings.servers[0].port // empty)' "$CONFIG" 2>/dev/null | head -n1 || true)
     ip=$(fetch_public_ip)
 
     if [ -n "$cur_port" ]; then

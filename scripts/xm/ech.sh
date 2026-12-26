@@ -843,14 +843,14 @@ ech_build_test_client_config() {
 
         inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_ok" '$arr + [{tag:"in-tcp-ech", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
         outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg mode "$tcp_mode" --arg ech "$tcp_cfg" --arg pin "$tcp_pin" '
-            $arr + [{tag:"out-tcp-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+            $arr + [{tag:"out-tcp-ech", protocol:"vless", settings:{address:$addr, port:$port, id:$uuid, encryption:"none"}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
         ')
         rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-ech"], outboundTag:"out-tcp-ech"}]')
         _ECH_TEST_SPECS+=("expect_ok:${p_ok}:直连 XHTTP TCP (${tcp_port:-443}) + HPKE ECH (outer=${tcp_outer})")
 
         inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_compat" '$arr + [{tag:"in-tcp-noech", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
         outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg mode "$tcp_mode" --arg pin "$tcp_pin" '
-            $arr + [{tag:"out-tcp-noech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"]} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+            $arr + [{tag:"out-tcp-noech", protocol:"vless", settings:{address:$addr, port:$port, id:$uuid, encryption:"none"}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"]} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
         ')
         rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-noech"], outboundTag:"out-tcp-noech"}]')
         _ECH_TEST_SPECS+=("expect_ok:${p_compat}:直连 XHTTP TCP (${tcp_port:-443}) 无 ECH 向下兼容")
@@ -859,7 +859,7 @@ ech_build_test_client_config() {
             p_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_bad}"
             inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_bad" '$arr + [{tag:"in-tcp-bad", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
             outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${tcp_port:-443}" --arg uuid "$uuid" --arg sni "$tcp_sni" --arg path "$tcp_path" --arg mode "$tcp_mode" --arg ech "$tcp_wrong" --arg pin "$tcp_pin" '
-                $arr + [{tag:"out-tcp-bad", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+                $arr + [{tag:"out-tcp-bad", protocol:"vless", settings:{address:$addr, port:$port, id:$uuid, encryption:"none"}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h2","http/1.1"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
             ')
             rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-bad"], outboundTag:"out-tcp-bad"}]')
             _ECH_TEST_SPECS+=("expect_fail:${p_bad}:直连 XHTTP TCP 错误 HPKE 密钥拦截 (outer=${tcp_outer}, echForceQuery=full)")
@@ -891,7 +891,7 @@ ech_build_test_client_config() {
 
         inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_h3" '$arr + [{tag:"in-h3-ech", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
         outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${h3_port:-443}" --arg uuid "$uuid" --arg sni "$h3_sni" --arg path "$h3_path" --arg mode "$h3_mode" --arg ech "$h3_cfg" --arg pin "$h3_pin" '
-            $arr + [{tag:"out-h3-ech", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+            $arr + [{tag:"out-h3-ech", protocol:"vless", settings:{address:$addr, port:$port, id:$uuid, encryption:"none"}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
         ')
         rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-h3-ech"], outboundTag:"out-h3-ech"}]')
         _ECH_TEST_SPECS+=("expect_ok:${p_h3}:直连 XHTTP H3 (${h3_port:-443}/udp) + HPKE ECH (outer=${h3_outer})")
@@ -900,7 +900,7 @@ ech_build_test_client_config() {
             p_h3_bad=$(ech_pick_free_local_port "$used_ports"); used_ports="${used_ports} ${p_h3_bad}"
             inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$p_h3_bad" '$arr + [{tag:"in-h3-bad", listen:$l, port:$p, protocol:"socks", settings:{udp:true}}]')
             outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "${h3_port:-443}" --arg uuid "$uuid" --arg sni "$h3_sni" --arg path "$h3_path" --arg mode "$h3_mode" --arg ech "$h3_wrong" --arg pin "$h3_pin" '
-                $arr + [{tag:"out-h3-bad", protocol:"vless", settings:{vnext:[{address:$addr, port:$port, users:[{id:$uuid, encryption:"none"}]}]}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
+                $arr + [{tag:"out-h3-bad", protocol:"vless", settings:{address:$addr, port:$port, id:$uuid, encryption:"none"}, streamSettings:{network:"xhttp", security:"tls", tlsSettings:({serverName:$sni, alpn:["h3"], echConfigList:$ech, echForceQuery:"full"} + (if ($pin | length) > 0 then {pinnedPeerCertSha256:$pin} else {} end)), xhttpSettings:{mode:$mode, path:$path}}}]
             ')
             rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-h3-bad"], outboundTag:"out-h3-bad"}]')
             _ECH_TEST_SPECS+=("expect_fail:${p_h3_bad}:直连 XHTTP H3 错误 HPKE 密钥拦截 (outer=${h3_outer}, echForceQuery=full)")

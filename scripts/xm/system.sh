@@ -1048,7 +1048,7 @@ export_migrate_command() {
     jq -e '(.outbounds // []) | any(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1 && has_wg_warp=1
     jq -e '(.outbounds // []) | any(.tag=="socks-warp")' "$CONFIG" >/dev/null 2>&1 && has_socks_warp=1
     wg_ep=$(jq -r '([(.outbounds // [])[] | select(.protocol=="wireguard") | .settings.peers[0].endpoint // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
-    socks_port=$(jq -r '([(.outbounds // [])[] | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+    socks_port=$(jq -r '([(.outbounds // [])[] | select(.tag=="socks-warp") | (.settings.port // .settings.servers[0].port // empty)][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
     for warp_cache_path in "${WARP_CACHE_FILE:-}" "$(_xm_etc_dir)/warp-tunnel.json" "/etc/xray/warp-tunnel.json"; do
         if [ -n "$warp_cache_path" ] && [ -f "$warp_cache_path" ]; then
             warp_lic=$(jq -r '.license_key // empty' "$warp_cache_path" 2>/dev/null | tr -d '\r' || true)
@@ -2291,7 +2291,7 @@ _doctor_probe_live_warp_egress() {
     elif [ "$uses_socks" -eq 1 ]; then
         local sp=40000
         if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1; then
-            sp=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
+            sp=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | (.settings.port // .settings.servers[0].port // empty)][0]) // empty' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
         fi
         if [ -z "$sp" ] && declare -F warp_detect_socks_port >/dev/null 2>&1; then
             sp=$(warp_detect_socks_port "" "$(command -v warp-cli || true)" 2>/dev/null || echo 40000)

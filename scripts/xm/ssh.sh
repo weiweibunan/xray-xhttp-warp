@@ -839,7 +839,7 @@ ssh_check_port_conflict() {
                         | "Xray 入站 " + (.tag // .protocol // "inbound") + " (TCP " + ($p|tostring) + ")"),
                     ((.outbounds // [])[]
                         | select((.tag // "") == "socks-warp")
-                        | select((.settings.servers[0].port // 0) == $p)
+                        | select((.settings.port // .settings.servers[0].port // 0) == $p)
                         | "WARP 本地 SOCKS5 代理 (127.0.0.1:" + ($p|tostring) + ")")
                 ] | .[0] // empty
             ' "$cfg_file" 2>/dev/null | tr -d '\r\n' || true)

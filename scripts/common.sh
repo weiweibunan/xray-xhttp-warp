@@ -2300,7 +2300,7 @@ is_xray_config_port_used_common() {
     jq -e --argjson p "$port" '
         (
             [(.inbounds // [])[] | select(.tag != "xhttp-tunnel-in") | .port // empty]
-            + [(.outbounds // [])[] | select(.tag == "socks-warp") | .settings.servers[0].port // empty]
+            + [(.outbounds // [])[] | select(.tag == "socks-warp") | (.settings.port // .settings.servers[0].port // empty)]
         ) | any(. == $p)
     ' "$cfg" >/dev/null 2>&1
 }

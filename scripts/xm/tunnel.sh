@@ -395,7 +395,7 @@ check_cf_local_port_conflict() {
                 printf '与现有 Xray 入站 %s 端口冲突\n' "$hit_tag"
                 return 0
             fi
-            socks_p=$(jq -r '(.outbounds // [])[] | select(.tag == "socks-warp") | .settings.servers[0].port // empty' "$CONFIG" 2>/dev/null | head -n1 || true)
+            socks_p=$(jq -r '(.outbounds // [])[] | select(.tag == "socks-warp") | (.settings.port // .settings.servers[0].port // empty)' "$CONFIG" 2>/dev/null | head -n1 || true)
             if [ -n "$socks_p" ] && [ "$cand_port" = "$socks_p" ]; then
                 printf '与本地 WARP SOCKS5 代理端口 (%s) 冲突\n' "$socks_p"
                 return 0

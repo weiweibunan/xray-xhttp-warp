@@ -1341,7 +1341,7 @@ _route_warn_if_warp_unreachable() {
     local has_socks_warp=0 socks_p="" has_wg_warp=0 wg_sk="" wg_ep=""
     if jq -e '(.outbounds // []) | any(.tag == "socks-warp")' "$CONFIG" >/dev/null 2>&1; then
         has_socks_warp=1
-        socks_p=$(jq -r '(.outbounds // [])[] | select(.tag == "socks-warp") | .settings.servers[0].port // 40000' "$CONFIG" 2>/dev/null | head -n1 || echo 40000)
+        socks_p=$(jq -r '(.outbounds // [])[] | select(.tag == "socks-warp") | (.settings.port // .settings.servers[0].port // 40000)' "$CONFIG" 2>/dev/null | head -n1 || echo 40000)
     fi
     if jq -e '(.outbounds // []) | any(.protocol == "wireguard")' "$CONFIG" >/dev/null 2>&1; then
         has_wg_warp=1

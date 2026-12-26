@@ -1087,7 +1087,7 @@ _warp_rewrite_config_engine() {
                     {"tag":"warp-ipv6-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6","dialerProxy":"socks-warp"}}},
                     {"tag":"warp-v6v4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv6v4","dialerProxy":"socks-warp"}}},
                     {"tag":"warp-ipv4-out","protocol":"freedom","streamSettings":{"sockopt":{"domainStrategy":"ForceIPv4","dialerProxy":"socks-warp"}}},
-                    {"tag":"socks-warp","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":$sp}]}}
+                    {"tag":"socks-warp","protocol":"socks","settings":{"address":"127.0.0.1","port":$sp}}
                 ] as $bundle
                 | .outbounds = (
                     ((.outbounds // []) | map(select(.tag != "warp-ipv6-out" and .tag != "warp-v6v4-out" and .tag != "warp-ipv4-out" and .tag != "warp-out" and .tag != "socks-warp" and .protocol != "wireguard")))
@@ -1122,7 +1122,7 @@ _warp_rewrite_config_engine() {
             remap_from="socks-warp"
             remap_to="warp-out"
         else
-            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"socks-warp\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":${socks_port}}]}}"
+            bundle_json="{\"tag\":\"warp-ipv6-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"warp-v6v4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv6v4\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"warp-ipv4-out\",\"protocol\":\"freedom\",\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"ForceIPv4\",\"dialerProxy\":\"socks-warp\"}}},{\"tag\":\"socks-warp\",\"protocol\":\"socks\",\"settings\":{\"address\":\"127.0.0.1\",\"port\":${socks_port}}}"
             remap_from="warp-out"
             remap_to="socks-warp"
         fi
@@ -1341,7 +1341,7 @@ warp_detect_socks_port() {
     fi
     if { [ -z "$port" ] || [[ ! "$port" =~ ^[0-9]+$ ]]; } && [ -f "$CONFIG" ]; then
         if command -v jq >/dev/null 2>&1; then
-            port=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$CONFIG" 2>/dev/null | tr -d ' \t\r\n' || true)
+            port=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | (.settings.port // .settings.servers[0].port // empty)][0]) // empty' "$CONFIG" 2>/dev/null | tr -d ' \t\r\n' || true)
         fi
         if [ -z "$port" ] || [[ ! "$port" =~ ^[0-9]+$ ]]; then
             port=$(LC_ALL=C awk '
@@ -1395,7 +1395,16 @@ warp_sync_xray_socks_port() {
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
     if ! jq --argjson p "$new_port" '
-        .outbounds |= map(if .tag == "socks-warp" and (.settings.servers | length) > 0 then .settings.servers[0].port = $p else . end)
+        .outbounds |= map(
+            if .tag == "socks-warp" then
+                if ((.settings.servers // []) | length) > 0 then
+                    .settings = ({address: (.settings.servers[0].address // "127.0.0.1"), port: $p}
+                        + (if ((.settings.servers[0].users // []) | length) > 0 then {user: .settings.servers[0].users[0].user, pass: .settings.servers[0].users[0].pass} else {} end))
+                else
+                    .settings = (((.settings // {}) | del(.servers)) + {address: (.settings.address // "127.0.0.1"), port: $p})
+                end
+            else . end
+        )
     ' "$CONFIG" > "$tmp_cfg" 2>/dev/null; then
         rm -rf "$tmp_dir"
         echo -e "${RED}❌ 生成更新后的 $CONFIG 失败！${PLAIN}"

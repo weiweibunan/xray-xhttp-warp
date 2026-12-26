@@ -71,7 +71,7 @@ elif command -v warp-cli >/dev/null 2>&1; then
     ' || true)
 fi
 if [ -z "$SOCKS_PORT" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-    SOCKS_PORT=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
+    SOCKS_PORT=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | (.settings.port // .settings.servers[0].port // empty)][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
 fi
 [[ "$SOCKS_PORT" =~ ^[0-9]+$ ]] && [ "$SOCKS_PORT" -ge 1 ] && [ "$SOCKS_PORT" -le 65535 ] || SOCKS_PORT=40000
 
@@ -819,12 +819,8 @@ else
       \"tag\": \"socks-warp\",
       \"protocol\": \"socks\",
       \"settings\": {
-        \"servers\": [
-          {
-            \"address\": \"127.0.0.1\",
-            \"port\": ${SOCKS_PORT}
-          }
-        ]
+        \"address\": \"127.0.0.1\",
+        \"port\": ${SOCKS_PORT}
       }
     },"
     WARP_AI_RULE_JSON="      {

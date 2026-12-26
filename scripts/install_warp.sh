@@ -303,7 +303,7 @@ try_install_warp_official_client() {
         ' || true)
     fi
     if [ -z "$socks_port" ] && [ -f "$XRAY_CONFIG" ] && command -v jq >/dev/null 2>&1; then
-        socks_port=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | .settings.servers[0].port // empty][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
+        socks_port=$(jq -r '([.outbounds[]? | select(.tag=="socks-warp") | (.settings.port // .settings.servers[0].port // empty)][0]) // empty' "$XRAY_CONFIG" 2>/dev/null || true)
     fi
     [[ "$socks_port" =~ ^[0-9]+$ ]] && [ "$socks_port" -ge 1 ] && [ "$socks_port" -le 65535 ] || socks_port=40000
 
