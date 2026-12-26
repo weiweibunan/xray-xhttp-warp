@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: Shell, Regression & Xray-core Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Run bash syntax & regression tests
+        run: bash tests/test_regressions.sh
+
+      - name: Run shellcheck (fail on errors; summarize warnings)
+        run: |
+          mapfile -t SH_FILES < <(find . -name '*.sh' -not -path './.git/*' | sort)
+          shellcheck --severity=error "${SH_FILES[@]}"
+          echo "=== ShellCheck warning count (non-blocking baseline) ==="
+          shellcheck --severity=warning -f gcc "${SH_FILES[@]}" | wc -l || true
+
+      - name: Download latest Xray-core release (linux-64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/xray
+          gh release download --repo XTLS/Xray-core --pattern 'Xray-linux-64.zip' --dir /tmp/xray
+          unzip -q -o /tmp/xray/Xray-linux-64.zip -d /tmp/xray
+          chmod +x /tmp/xray/xray
+          /tmp/xray/xray version
+
+      - name: Verify LF endings, schema invariants & xray run -test
+        env:
+          XRAY_BIN: /tmp/xray/xray
+        run: python tests/verify_configs.py

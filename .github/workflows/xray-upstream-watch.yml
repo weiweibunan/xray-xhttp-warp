@@ -1,0 +1,70 @@
+name: Xray Upstream Compatibility Watch
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    name: Test templates against latest XTLS/Xray-core
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Download latest Xray-core release
+        id: dl
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="$(gh release view --repo XTLS/Xray-core --json tagName --jq .tagName)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          mkdir -p /tmp/xray
+          gh release download "$TAG" --repo XTLS/Xray-core --pattern 'Xray-linux-64.zip' --dir /tmp/xray
+          unzip -q -o /tmp/xray/Xray-linux-64.zip -d /tmp/xray
+          chmod +x /tmp/xray/xray
+          /tmp/xray/xray version
+
+      - name: Run config & Xray validation
+        id: test
+        continue-on-error: true
+        env:
+          XRAY_BIN: /tmp/xray/xray
+        run: |
+          set -o pipefail
+          python tests/verify_configs.py 2>&1 | tee /tmp/verify.log
+
+      - name: Open deduplicated issue on breakage
+        if: steps.test.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XRAY_TAG: ${{ steps.dl.outputs.tag }}
+        run: |
+          TITLE="[Upstream Watch] Xray-core ${XRAY_TAG} 模板兼容性校验失败"
+          EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            echo "Issue #$EXISTING already open for $XRAY_TAG; skipping duplicate."
+            exit 0
+          fi
+          gh label create upstream-breakage --color B60205 --description "Automated Xray-core upstream compatibility alert" --repo "${GITHUB_REPOSITORY}" 2>/dev/null || true
+          {
+            echo "每日定时兼容巡检检测到最新 **XTLS/Xray-core \`${XRAY_TAG}\`** 与当前 \`main\` 模板不兼容。"
+            echo ""
+            echo "### 失败日志"
+            echo '```text'
+            tail -n 120 /tmp/verify.log
+            echo '```'
+            echo ""
+            echo "Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          } > /tmp/issue_body.md
+          gh issue create --repo "${GITHUB_REPOSITORY}" --title "$TITLE" --label upstream-breakage --body-file /tmp/issue_body.md
