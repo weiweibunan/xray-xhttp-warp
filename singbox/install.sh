@@ -912,6 +912,11 @@ generate_config() {
         ) as $outbounds
         | {
             log: { level: "warn", timestamp: true },
+            http_clients: (
+                if ($rule_sets | length) > 0 then [
+                    { tag: "default-http", engine: "go" }
+                ] else [] end
+            ),
             experimental: (
                 if ($rule_sets | length) > 0 then {
                     cache_file: { enabled: true, path: $cache_db }
@@ -967,8 +972,9 @@ generate_config() {
                 default_domain_resolver: "local",
                 rules: $route_rules,
                 final: "direct"
-            } + (if ($rule_sets | length) > 0 then { rule_set: $rule_sets } else {} end))
+            } + (if ($rule_sets | length) > 0 then { default_http_client: "default-http", rule_set: $rule_sets } else {} end))
         }
+        | if (.http_clients | length) == 0 then del(.http_clients) else . end
         | if (.experimental | length) == 0 then del(.experimental) else . end
     ' > "$tmp_cfg"
 
