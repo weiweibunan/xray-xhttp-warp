@@ -1,6 +1,6 @@
 # sing-box SS-2022 共存版 (`singbox/`)
 
-与 `xray-xhttp-warp` 同系列的轻量 **sing-box SS-2022** 部署脚本（仅保留 `Shadowsocks 2022` `2022-blake3-aes-128-gcm`，TCP+UDP），**不修改现有 Xray 配置**，默认错开端口（`29443`）并自动复用已有 WARP、分流规则集合与 BBR 优化，无需 TLS 证书。
+与 `xray-xhttp-warp` 同系列的轻量 **sing-box SS-2022** 部署脚本（仅保留 `Shadowsocks 2022` `2022-blake3-aes-128-gcm`，TCP+UDP），**不修改现有 Xray 配置**，默认错开端口（`29443`）并自动复用已有 WARP 与 BBR 优化，无需 TLS 证书。
 
 ## 一键安装
 
@@ -8,13 +8,13 @@
 bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/singbox/install.sh)
 ```
 
-免交互直接安装（复用现有 WARP 与 `/etc/xray/config.json` 分流）：
+免交互直接安装（复用现有 WARP）：
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/singbox/install.sh) --yes
 ```
 
-常用可选参数：`--tag <版本>`、`--warp-mode auto|socks|wg|off`、`--route-mode auto|inherit|default`、`--port-ss <N>`、`--reset-creds`、`--uninstall`。
+常用可选参数：`--tag <版本>`、`--warp-mode auto|socks|wg|off`、`--port-ss <N>`、`--reset-creds`、`--uninstall`。
 
 ## 资源复用与默认端口（避开现有 Xray）
 
@@ -22,7 +22,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | --- | --- | --- |
 | TLS 证书 | 无需 | 纯 AEAD SS-2022，无需域名或证书 |
 | WARP 出口 | `127.0.0.1:40000` 或 `/etc/xray/warp-tunnel.json` | 优先复用运行中的 `warp-svc` SOCKS5，其次用 sing-box 原生 `wireguard` endpoint |
-| AI / 分流继承 | 自动继承 `/etc/xray/config.json` `routing.rules` | 将 `geosite:*` / `geoip:*` 转为 SagerNet 官方远程二进制 `.srs` `rule_set`（自动 HEAD 校验剔除 404，开启 `cache.db` 缓存与显式 `http_clients`）；无 Xray 配置时默认 `geosite-openai` / `geosite-google-deepmind` / `geosite-anthropic` |
+| 默认分流 | OpenAI + Gemini → WARP（IPv6 优先，无则回退 IPv4） | 默认使用 SagerNet 官方 `.srs` `rule_set`（`geosite-openai`、`geosite-google-deepmind`，不可达时回退 `domain_suffix`），开启 `cache.db` 与显式 `http_clients`；拦截私网，其余流量 `direct`（如需其他分流可自行编辑 `/etc/sing-box/config.json`） |
 | SS-2022 | `29443` (TCP + UDP) | 避开 Xray `443` / `8443` / `18443` / `8080` / `40000` |
 | 独立路径/服务 | `/etc/sing-box/` / `sing-box.service` / `sb` | 卸载 `sb uninstall` 不会影响 Xray、WARP 或证书 |
 
@@ -33,7 +33,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 - `sb`：打开交互菜单
 - `sb info`：查看 SS-2022 连接参数、`ss://` 链接与防火墙提示
 - `sb links` / `sb sub`：输出可直接粘贴进 v2rayN 的 `ss://` 链接或 Base64 订阅串
-- `sb sync-route`：保留现有密钥与端口，重新从 `/etc/xray/config.json` 继承分流并转为 `rule_set`
 - `sb status`：查看内核版本、运行状态、复用资源、分流来源与端口
 - `sb client`：导出可直接运行的 sing-box 客户端 JSON（本地 `mixed` 监听 `127.0.0.1:10809`）
 - `sb check` / `sb restart` / `sb log`

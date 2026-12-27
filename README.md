@@ -123,7 +123,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 ## 同系列：sing-box SS-2022 共存版 (`singbox/`)
 
-在不改动现有 Xray 配置的前提下，无需 TLS 证书，自动复用本机 WARP（`127.0.0.1:40000` 或 `/etc/xray/warp-tunnel.json`）、系统 BBR 与 Xray 分流规则集合（`.srs` `rule_set`），默认错开端口（`29443/tcp+udp`）部署 **Shadowsocks 2022**（`2022-blake3-aes-128-gcm`，独立命令 `sb`）。详情见 [`singbox/README.md`](singbox/README.md)。
+在不改动现有 Xray 配置的前提下，无需 TLS 证书，自动复用本机 WARP（`127.0.0.1:40000` 或 `/etc/xray/warp-tunnel.json`）与系统 BBR，默认仅将 **OpenAI / Gemini** 分流至 WARP（IPv6 优先、无则回退 IPv4，其余直连），错开端口（`29443/tcp+udp`）部署 **Shadowsocks 2022**（`2022-blake3-aes-128-gcm`，独立命令 `sb`）。详情见 [`singbox/README.md`](singbox/README.md)。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/singbox/install.sh)

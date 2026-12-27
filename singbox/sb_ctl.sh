@@ -100,7 +100,7 @@ cmd_info() {
     echo -e "      地址: ${ss_host}:${SB_PORT_SS} | 密钥: ${SB_SS_PASS}"
     echo -e "      ss://${ss_b64}@${ss_host}:${SB_PORT_SS}#SB-SS2022-${SB_PORT_SS}"
     echo -e "${BLUE}====================================================================${PLAIN}"
-    echo -e "  一键导入链接: ${CYAN}sb links${PLAIN} | Base64 订阅: ${CYAN}sb sub${PLAIN} | 同步 Xray 分流: ${CYAN}sb sync-route${PLAIN}"
+    echo -e "  一键导入链接: ${CYAN}sb links${PLAIN} | Base64 订阅: ${CYAN}sb sub${PLAIN}"
     echo -e "  sing-box 客户端 JSON: ${CYAN}sb client${PLAIN}"
     echo -e "  防火墙放行端口: ${YELLOW}${SB_PORT_SS}/tcp+udp${PLAIN}"
 }
@@ -116,22 +116,6 @@ cmd_links() {
 cmd_sub() {
     cmd_links | base64 | tr -d '\r\n'
     echo ""
-}
-
-cmd_sync_route() {
-    local tmp
-    tmp=$(mktemp /tmp/sb-sync.XXXXXX.sh)
-    echo -e "${CYAN}>>> 正在拉取最新 install.sh 并保留凭证重新继承 Xray 分流...${PLAIN}"
-    if ! curl -fsSL --connect-timeout 15 --retry 3 "${REPO_URL}/singbox/install.sh?_ts=$(date +%s)" -o "$tmp"; then
-        rm -f "$tmp"
-        echo -e "${RED}❌ 下载 singbox/install.sh 失败！${PLAIN}"
-        return 1
-    fi
-    bash -n "$tmp" || { rm -f "$tmp"; echo -e "${RED}❌ 脚本校验失败！${PLAIN}"; return 1; }
-    local rc=0
-    REPO_URL="$REPO_URL" bash "$tmp" --yes --route-mode inherit || rc=$?
-    rm -f "$tmp"
-    return "$rc"
 }
 
 cmd_client() {
@@ -274,28 +258,26 @@ cmd_menu() {
         echo -e "  2. 查看纯净 v2rayN 链接 / Base64 订阅 (sb links / sb sub)"
         echo -e "  3. 查看服务状态 (sb status)"
         echo -e "  4. 导出 sing-box 客户端 JSON (sb client)"
-        echo -e "  5. 同步继承 Xray 分流规则集合 (sb sync-route)"
-        echo -e "  6. 校验配置文件 (sb check)"
-        echo -e "  7. 重启 sing-box (sb restart)"
-        echo -e "  8. 查看实时日志 (sb log)"
-        echo -e "  9. 升级 sing-box 测试版内核 (sb update-core)"
-        echo -e " 10. 更新 sb 管理脚本 (sb update-script)"
-        echo -e " 11. 仅卸载 sing-box 与 sb (sb uninstall)"
+        echo -e "  5. 校验配置文件 (sb check)"
+        echo -e "  6. 重启 sing-box (sb restart)"
+        echo -e "  7. 查看实时日志 (sb log)"
+        echo -e "  8. 升级 sing-box 测试版内核 (sb update-core)"
+        echo -e "  9. 更新 sb 管理脚本 (sb update-script)"
+        echo -e " 10. 仅卸载 sing-box 与 sb (sb uninstall)"
         echo -e "  0. 退出"
         echo -e "${BLUE}====================================================================${PLAIN}"
-        read -r -p "请选择 [0-11]: " choice || exit 0
+        read -r -p "请选择 [0-10]: " choice || exit 0
         case "$choice" in
             1) cmd_info ;;
             2) cmd_links; echo "--- Base64 订阅 ---"; cmd_sub ;;
             3) cmd_status ;;
             4) cmd_client ss ;;
-            5) cmd_sync_route ;;
-            6) "$SB_BIN" check -c "$SB_CONFIG" ;;
-            7) is_systemd && systemctl restart sing-box.service && echo -e "${GREEN}✅ 已重启${PLAIN}" ;;
-            8) is_systemd && journalctl -u sing-box.service -f -n 50 || true ;;
-            9) cmd_update_core ;;
-            10) cmd_update_script ;;
-            11) cmd_uninstall; exit 0 ;;
+            5) "$SB_BIN" check -c "$SB_CONFIG" ;;
+            6) is_systemd && systemctl restart sing-box.service && echo -e "${GREEN}✅ 已重启${PLAIN}" ;;
+            7) is_systemd && journalctl -u sing-box.service -f -n 50 || true ;;
+            8) cmd_update_core ;;
+            9) cmd_update_script ;;
+            10) cmd_uninstall; exit 0 ;;
             0) exit 0 ;;
             *) echo -e "${RED}输入无效${PLAIN}" ;;
         esac
@@ -307,7 +289,6 @@ case "${1:-menu}" in
     info) cmd_info ;;
     links) cmd_links ;;
     sub) cmd_sub ;;
-    sync-route) cmd_sync_route ;;
     client) shift; cmd_client "${1:-ss}" ;;
     check) "$SB_BIN" check -c "$SB_CONFIG" ;;
     start) is_systemd && systemctl start sing-box.service ;;
@@ -319,7 +300,7 @@ case "${1:-menu}" in
     uninstall) shift; cmd_uninstall "${1:-}" ;;
     menu|"") cmd_menu ;;
     -h|--help|help)
-        echo "用法: sb [info|links|sub|status|client|sync-route|check|start|stop|restart|log|update-core|update-script|uninstall]"
+        echo "用法: sb [info|links|sub|status|client|check|start|stop|restart|log|update-core|update-script|uninstall]"
         ;;
     *)
         echo -e "${RED}未知命令: $1${PLAIN}" >&2
