@@ -41,7 +41,7 @@ GEO_CRON_TAG="# xray-xhttp-warp-geo-update"
 GEO_CRON_CONF="/etc/xray/geo-cron.conf"
 GEO_DEFAULT_HOUR="23"
 
-XM_MODULES=(core tunnel hy2 ech geo_core route warp system ssh)
+XM_MODULES=(core tunnel hy2 ech geo_core route warp system ssh vision)
 
 _xm_resolve_self_real_dir() {
     local src="${BASH_SOURCE[0]:-$0}" dir=""
@@ -234,7 +234,7 @@ xm_print_help() {
 ====================================================================
 用法:
   xm                            打开交互式综合管理主菜单 (含实时健康状态仪表盘)
-  xm <1-25> [参数...]           按主菜单序号直接执行对应功能 (如: xm 8, xm 19, xm 25)
+  xm <1-26> [参数...]           按主菜单序号直接执行对应功能 (如: xm 8, xm 19, xm 25)
   xm <子命令> [参数...]         按功能子命令执行非交互管理
 
 核心子命令 (括号内为等价数字快捷方式):
@@ -263,6 +263,7 @@ xm_print_help() {
   migrate [--help] (23)         导出跨机迁移 / 明文带参重装一键命令
   uninstall [--yes] (24)        彻底卸载清理 Xray、隧道服务与相关组件
   doctor [--fix] [--deep] [--json] (25) 全栈健康体检、深度出口探测与一键自愈 (快捷键: d，别名: xm check)
+  vision [子命令] (26)          管理 VLESS + TCP (RAW) + TLS + Vision (status|enable [端口]|link|disable)
   help / -h / --help            显示本帮助信息
 ====================================================================
 EOF
@@ -675,10 +676,13 @@ menu() {
         echo -e "--------------------------------------------------"
         echo -e " ${RED}24.${PLAIN} 彻底卸载清理组件 (uninstall)"
         echo -e " ${GREEN}25.${PLAIN} 全栈健康体检与一键自愈 (doctor) ${CYAN}[快捷键: d]${PLAIN}"
+        local _vision_port
+        _vision_port=$(vision_port 2>/dev/null || true)
+        echo -e " ${GREEN}26.${PLAIN} 管理 VLESS + TCP (RAW) + TLS + Vision (vision) [${_vision_port:-未开启}]"
         echo -e " ${YELLOW}0.${PLAIN} 退出菜单"
         echo -e "${BLUE}==================================================${PLAIN}"
         local choice=""
-        read_tty -r -p "请输入选项 [0-25 / d]: " choice || break
+        read_tty -r -p "请输入选项 [0-26 / d]: " choice || break
         choice="${choice//[[:space:]]/}"
         case "$choice" in
             "") continue ;;
@@ -706,6 +710,7 @@ menu() {
             22) show_sub ;;
             23) export_migrate_command ;;
             24) uninstall_xray ;;
+            26) manage_vision ;;
             25|d|D|doctor|check)
                 local _doc_rc=0
                 manage_doctor --interactive || _doc_rc=$?
@@ -746,6 +751,7 @@ if _xm_args_want_help "$@"; then
             ech_print_help
             exit 0
             ;;
+        26|vision) vision_help; exit 0 ;;
         25|doctor|check|d)
             doctor_print_help
             exit 0
@@ -784,6 +790,7 @@ case "${1:-}" in
     19|route|routes) shift; manage_routes "$@" ;;
     20|hy2|hysteria|hysteria2) shift; manage_hy2 "$@" ;;
     21|ech|tls-ech) shift; manage_ech "$@" ;;
+    26|vision) shift; manage_vision "$@" ;;
     24|uninstall|del) shift; uninstall_xray "$@" ;;
     25|doctor|check|d) shift; manage_doctor "$@" ;;
     *)

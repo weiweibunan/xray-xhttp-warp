@@ -942,6 +942,11 @@ show_info() {
             echo -e "  ${RED}⚠️ 附加隧道尚未绑定合法域名 (${CF_TUNNEL_DOMAIN:-未设置})，请运行 'xm 8' 更新绑定域名以生成有效隧道节点！${PLAIN}"
         fi
     fi
+    local vision_uri=""
+    if declare -F vision_build_share_uri >/dev/null && vision_uri=$(vision_build_share_uri "$ip" 2>/dev/null); then
+        echo -e "\n${GREEN}附加节点：【VLESS + TCP (RAW) + TLS + Vision】${PLAIN}"
+        printf '%s\n' "$vision_uri"
+    fi
     local hy2_uri="" hy2_port=""
     if declare -F hy2_build_share_uri >/dev/null 2>&1; then
         hy2_uri=$(hy2_build_share_uri "$ip" 2>/dev/null || true)
@@ -1081,6 +1086,9 @@ collect_share_uris() {
                 _idx=$((_idx + 1))
             done
         fi
+    fi
+    if declare -F vision_build_share_uri >/dev/null; then
+        vision_build_share_uri "$ip" 2>/dev/null || true
     fi
     local hy2_uri=""
     if declare -F hy2_build_share_uri >/dev/null 2>&1; then

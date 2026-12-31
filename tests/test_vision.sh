@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/xm/core.sh
+source scripts/xm/vision.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+CONFIG="$tmp/config.json"
+sed "s/YOUR_UUID_HERE/00000000-0000-4000-8000-000000000001/g" config/config.json.template > "$tmp/base"
+cp "$tmp/base" "$CONFIG"
+XRAY_BIN=true
+TUNNEL_CONF="$tmp/tunnel.conf"
+ECH_CONF="$tmp/ech.conf"
+fetch_public_ip() { echo '2001:db8::1'; }
+openssl() { return 0; }
+extract_sni_from_cert() { echo example.com; }
+ssh_check_port_conflict() { [ "$1" = 443 ]; }
+_hy2_is_local_tcp_port_bound() { [ "$1" = 8080 ]; }
+_core_was_xray_running() { return 0; }
+restart_xray_only() { [ "$(vision_port)" != 9444 ]; }
+open_firewall_port_xm() { echo "open $*" >> "$tmp/fw"; }
+close_firewall_port_xm() { echo "close $*" >> "$tmp/fw"; }
+
+for port in 0 65536 443 8080 bad; do
+    if manage_vision enable "$port" >/dev/null 2>&1; then exit 1; fi
+done
+cmp "$CONFIG" "$tmp/base"
+manage_vision enable >/dev/null
+jq -e '.inbounds[-1] | .port == 9443 and .settings.clients[0].flow == "xtls-rprx-vision"
+    and .streamSettings.network == "raw" and .streamSettings.security == "tls"
+    and (.streamSettings | has("xhttpSettings") | not)' "$CONFIG" >/dev/null
+uri=$(manage_vision link)
+[[ "$uri" == 'vless://00000000-0000-4000-8000-000000000001@[2001:db8::1]:9443?'*'type=tcp&flow=xtls-rprx-vision'*'sni=example.com#'* ]]
+load_tunnel_meta() { TUNNEL_MODE=0; CF_TUNNEL_ENABLED=0; }
+load_ech_meta() { CF_ECH_ENABLED=0; }
+collect_share_uris 1 > "$tmp/sub"
+grep -Fx "$uri" "$tmp/sub" >/dev/null
+# Exercise the installer merge without sourcing its installation side effects.
+eval "$(awk '/^merge_preserved_xray_state\(\) \{/{p=1} p{print} p && /^}$/{exit}' scripts/common.sh)"
+log_info() { :; }
+log_ok() { :; }
+log_warn() { echo "$*" >&2; }
+REINSTALL_MODE=1
+sed 's/000000000001/000000000002/g' "$tmp/base" > "$tmp/fresh"
+merge_preserved_xray_state "$CONFIG" "$tmp/fresh" native 443
+jq -e '.inbounds[-1] | .tag == "vision-in" and .port == 9443 and
+    .settings.clients[0].id == "00000000-0000-4000-8000-000000000002"' "$tmp/fresh" >/dev/null
+cp "$CONFIG" "$tmp/good"
+if manage_vision enable 9444 >/dev/null 2>&1; then exit 1; fi
+cmp "$CONFIG" "$tmp/good"
+if XRAY_BIN=false manage_vision disable >/dev/null 2>&1; then exit 1; fi
+cmp "$CONFIG" "$tmp/good"
+manage_vision enable 9445 >/dev/null
+[ "$(vision_port)" = 9445 ]
+manage_vision disable >/dev/null
+jq -es '.[0] == .[1]' "$CONFIG" "$tmp/base" >/dev/null
+printf '%s\n' 'open tcp 9443' 'close tcp 9443' 'open tcp 9445' 'close tcp 9445' | cmp - "$tmp/fw"
+cp config/config_tunnel.json.template "$CONFIG"
+if manage_vision enable >/dev/null 2>&1; then exit 1; fi
+cmp "$CONFIG" config/config_tunnel.json.template
+echo "[OK] Vision lifecycle, subscription, port conflicts, rollback and tunnel isolation"

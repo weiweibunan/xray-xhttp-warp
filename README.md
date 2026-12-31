@@ -133,13 +133,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 ## 快捷管理命令
 
-> 💡 所有管理功能已统一整合进 **`xm`** 控制台与命令行（`xm 1` ~ `xm 25` 及快捷体检键 `d`）；所有命令及子命令均支持免提权 `--help` 查看用法。原 `warp` 命令作为兼容软链接保留（`warp test --ai` 等价于 `xm warp test --ai`）。
+> 💡 所有管理功能已统一整合进 **`xm`** 控制台与命令行（`xm 1` ~ `xm 26` 及快捷体检键 `d`）；所有命令及子命令均支持免提权 `--help` 查看用法。原 `warp` 命令作为兼容软链接保留（`warp test --ai` 等价于 `xm warp test --ai`）。
 
 ### 1. Xray 统一管理器 (`xm`)
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `xm` / `xm --help` | 打开带 **`<50ms` 实时健康状态栏** 的交互式管理控制台菜单（支持 `xm 1` ~ `xm 25` / `d` 快捷调用；`--help` 免提权查看完整帮助） |
+| `xm` / `xm --help` | 打开带 **`<50ms` 实时健康状态栏** 的交互式管理控制台菜单（支持 `xm 1` ~ `xm 26` / `d` 快捷调用；`--help` 免提权查看完整帮助） |
 | `xm doctor [--fix] [--deep] [--json]` (`xm 25` / `xm check`) | **全栈健康体检、深度出口探测与一键自愈**：扫描低延迟 BBR/缓冲/`nf_conntrack`、Xray 配置与存活、`geosite`/`geoip`、SSL/6 天短期 IP 证书续期定时器与 `rejectUnknownSni` 同步、ECH 密钥一致性、`nftables` 与 Hy2 跳跃 NAT、Tunnel `/ready`、WARP 双引擎及 SSH `StrictModes`；**`--deep`** 实测端到端 WARP 出口（`--deep --fix` 自动联动 `xm warp heal` 自愈），`--json` 输出机器可读报告 |
 | `xm info` / `xm 1` | 查看当前所有活跃节点详情与 `vless://` / `hysteria2://` 分享链接 |
 | `xm sub [base64\|raw] [--no-ech]` / `xm 22` | 一键导出当前全部活跃节点的合并 Base64 订阅串或原始链接列表（附带 `--no-ech` 可剥离 `&ech=` 参数兼容第三方内核客户端） |
@@ -149,6 +149,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm loglevel <级别>` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
 | `xm uuid [UUID]` | 更换或自定义 36 位 UUID 并自动同步入站路径 |
 | `xm tunnel` / `xm 8` | Cloudflare Tunnel 全功能管理：`enable\|disable`、`status`（实时 HA 连接数/边缘机房/QUIC RTT）、`proto [auto\|http2\|quic\|default]`（ABBA 双轮测速择优）、`cdn`（自定义/实测优选地址）、`ip-version [auto\|4\|6]`、`restart`、`log`、`update-core` |
+| `xm vision` / `xm 26` | 管理 VLESS + TCP (RAW) + TLS 1.3 + Vision 直连节点。用 `xm vision enable 9443` 启用或改端口，`status` 查看配置，`link` 导出链接，`disable` 关闭。沿用原生直连节点的证书、UUID 与分流，独立监听 TCP，默认 9443。请在云安全组放行该端口。变更会重启正在运行的 Xray。链接加入 `xm info` 和 `xm sub`，不经过 HTTP CDN，纯隧道模式不支持。 |
 | `xm hy2` / `xm 20` | Hysteria2 QUIC 节点管理：`enable\|disable`、`cc` (`standard\|conservative\|aggressive\|reno\|brutal UP/DOWN`)、`hop <on\|off\|20000-20999\|heal>`（实时核验内核 NAT 规则防假绿灯，联动持久化 `nftables` 放行）、**`xm hy2 test [--fix]`**（构建匹配沙箱配置执行本地真 QUIC 握手与跳跃自检） |
 | `xm ech` / `xm 21` | TLS ECH (加密 SNI) 独立三开关（`direct` / `hy2` / `cdn`）、密钥轮换 `rotate` 与 **`xm ech test [--build-only <文件>]`** RFC 9849 HPKE (`echForceQuery: "full"`) 正向 RTT + 同外层 SNI 错公钥密码学拦截 + DoH Type65 自检 |
 | `xm cert` / `xm 14` | SSL 与 6 天短期裸 IP 证书管理：`status` 查看、`issue` 申请/更换（动态同步全入站 `rejectUnknownSni`）、`renew` 强制续期及 6 小时 `xray-cert-renew.timer`/Cron 无人值守续期 |
@@ -250,6 +251,7 @@ xray-xhttp-warp/
 │       ├── route.sh                   # 分流路由引擎、命中模拟器 (test)、场景预设 (preset) 与多源协议栈自适应
 │       ├── warp.sh                    # 双引擎 WARP (wg/client)、自治自愈 (heal/watchdog)、WARP+、Endpoint 优选与 AI 探测
 │       ├── system.sh                  # 全栈体检自愈 (doctor --deep)、BBR 调优、热更新、无损重装、迁移与 6h 证书续期
+│       ├── vision.sh                  # VLESS RAW + TLS + Vision 直连节点
 │       └── ssh.sh                     # 防火墙持久化放行 (ufw/firewalld/iptables/nftables) 与 SSH 密钥/StrictModes 安全中心
 ├── systemd/
 │   ├── cloudflared.service            # Cloudflare Tunnel 官方服务配置（EnvironmentFile 模式）

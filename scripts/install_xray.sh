@@ -1485,6 +1485,8 @@ fi
 open_firewall_port tcp "$PORT_XC"
 open_firewall_port udp "$PORT_H3"
 if command -v jq >/dev/null 2>&1; then
+    _PRESERVED_VISION_PORT=$(jq -r '.inbounds[]? | select(.tag=="vision-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
+    [ -z "$_PRESERVED_VISION_PORT" ] || open_firewall_port tcp "$_PRESERVED_VISION_PORT"
     _PRESERVED_HY2_PORT=$(jq -r '(.inbounds // [])[] | select(.tag=="hysteria2-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | head -n1 || true)
     if [ -n "$_PRESERVED_HY2_PORT" ]; then
         open_firewall_port udp "$_PRESERVED_HY2_PORT"

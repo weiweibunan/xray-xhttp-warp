@@ -528,6 +528,9 @@ uninstall_xray() {
 
     stop_xray
     hy2_hop_teardown
+    local vision_tcp
+    vision_tcp=$(vision_port 2>/dev/null || true)
+    [ -z "$vision_tcp" ] || close_firewall_port_xm tcp "$vision_tcp" || true
     if [ -x /etc/xray/nft_ports_apply.sh ]; then
         /etc/xray/nft_ports_apply.sh stop >/dev/null 2>&1 || /etc/xray/nft_ports_apply.sh flush >/dev/null 2>&1 || true
     fi
@@ -713,7 +716,7 @@ update_xm_script() {
     fi
 
     local mod_list=("${XM_MODULES[@]}")
-    [ "${#mod_list[@]}" -eq 0 ] && mod_list=(core tunnel hy2 ech geo_core route warp system ssh)
+    [ "${#mod_list[@]}" -eq 0 ] && mod_list=(core tunnel hy2 ech geo_core route warp system ssh vision)
     for _m in "${mod_list[@]}"; do
         if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/xm/${_m}.sh${_cb}" -o "${tmp_dir}/xm/${_m}.sh"; then
             rm -rf "$tmp_dir"
@@ -840,7 +843,7 @@ reinstall_keep_params() {
     local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
     local stage_dir rc=0 s _m
     local mod_list=("${XM_MODULES[@]}")
-    [ "${#mod_list[@]}" -eq 0 ] && mod_list=(core tunnel hy2 ech geo_core route warp system ssh)
+    [ "${#mod_list[@]}" -eq 0 ] && mod_list=(core tunnel hy2 ech geo_core route warp system ssh vision)
     stage_dir=$(mktemp -d /tmp/xm-reinstall.XXXXXX)
     mkdir -p "${stage_dir}/scripts/xm"
 

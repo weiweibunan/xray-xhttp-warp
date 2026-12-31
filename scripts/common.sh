@@ -3881,6 +3881,10 @@ merge_preserved_xray_state() {
         fi
     fi
 
+    local has_vision=0
+    if [ "$mode" = native ] && jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$old_cfg" >/dev/null; then
+        has_vision=1
+    fi
     local has_hy2=0 has_ech=0 has_custom_route=0 has_custom_log=0 has_custom_xhttp=0 needs_schema_upgrade=0
     local def_hy2_ech="" hy2_cert_checked="false" hy2_has_dns_san="$has_dns_san"
     if [ "$mode" = "native" ] && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$old_cfg" >/dev/null 2>&1; then
@@ -3982,9 +3986,10 @@ merge_preserved_xray_state() {
         has_custom_route=1
     fi
 
-    [ "$has_hy2" -eq 0 ] && [ "$has_ech" -eq 0 ] && [ "$has_custom_route" -eq 0 ] && [ "$has_custom_log" -eq 0 ] && [ "$has_custom_xhttp" -eq 0 ] && [ "$needs_schema_upgrade" -eq 0 ] && return 0
+    [ "$has_vision" -eq 0 ] && [ "$has_hy2" -eq 0 ] && [ "$has_ech" -eq 0 ] && [ "$has_custom_route" -eq 0 ] && [ "$has_custom_log" -eq 0 ] && [ "$has_custom_xhttp" -eq 0 ] && [ "$needs_schema_upgrade" -eq 0 ] && return 0
 
     local items_desc=() ans="y" migrate_user_state="true"
+    [ "$has_vision" -eq 1 ] && items_desc+=("TLS Vision 节点")
     [ "$has_hy2" -eq 1 ] && items_desc+=("Hysteria2 节点")
     [ "$has_ech" -eq 1 ] && items_desc+=("TLS ECH 服务端密钥")
     [ "$has_custom_route" -eq 1 ] && items_desc+=("自定义分流规则")
@@ -4090,6 +4095,16 @@ merge_preserved_xray_state() {
                     else . end)
                 ) as $hy2_fixed
                 | .inbounds = ((.inbounds | map(select(.tag != "hysteria2-in"))) + [$hy2_fixed])
+              else . end
+          else . end
+        | if $migrate_user and ($mode == "native") then
+            (first($old.inbounds[]? | select(.tag == "vision-in")) // null) as $vis
+            | (first(.inbounds[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in")) // null) as $src
+            | if $vis and $src and ($vis.port != $src.port) then
+                .inbounds += [($vis | .listen = $src.listen
+                    | .settings.clients[0].id = $src.settings.clients[0].id
+                    | .streamSettings.tlsSettings.certificates = $src.streamSettings.tlsSettings.certificates
+                    | .streamSettings.tlsSettings.rejectUnknownSni = ($src.streamSettings.tlsSettings.rejectUnknownSni // false))]
               else . end
           else . end
         | if $migrate_user and ($old.routing? != null) then
@@ -4329,7 +4344,7 @@ install_ctl_script() {
     fi
 }
 
-XM_MODULE_LIST=(core tunnel hy2 ech geo_core route warp system ssh)
+XM_MODULE_LIST=(core tunnel hy2 ech geo_core route warp system ssh vision)
 
 install_unified_xm_ctl() {
     local caller_dir="${1:-}"
