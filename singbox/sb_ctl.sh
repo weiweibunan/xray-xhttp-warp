@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================================
-# sb - sing-box SS-2022 共存管理命令 (xray-xhttp-warp 同系列)
+# sb - sing-box ShadowTLS v3 + SS-2022 共存管理命令 (xray-xhttp-warp 同系列)
 # ==============================================================================
 
 set -euo pipefail
@@ -55,6 +55,17 @@ compute_sha256() {
     fi
 }
 
+url_encode() {
+    jq -rn --arg v "$1" '$v | @uri'
+}
+
+require_stls_meta() {
+    if [ -z "${SB_STLS_PASS:-}" ] || [ -z "${SB_STLS_SNI:-}" ]; then
+        echo -e "${RED}❌ 当前配置为旧版裸 SS-2022（缺少 ShadowTLS v3 参数），请重新运行 singbox/install.sh --yes 升级！${PLAIN}" >&2
+        exit 1
+    fi
+}
+
 cmd_status() {
     local ver="未安装" state="unknown"
     [ -x "$SB_BIN" ] && ver=$("$SB_BIN" version 2>/dev/null | head -n1 || echo "unknown")
@@ -70,7 +81,8 @@ cmd_status() {
     echo -e "  运行状态      : ${GREEN}${state}${PLAIN}"
     if [ -f "$SB_META" ]; then
         load_meta
-        echo -e "  节点地址      : ${CYAN}${SB_PUBLIC_IP:-127.0.0.1}:${SB_PORT_SS}${PLAIN} (TCP+UDP, ${SB_SS_METHOD})"
+        echo -e "  节点地址      : ${CYAN}${SB_PUBLIC_IP:-127.0.0.1}:${SB_PORT_SS}${PLAIN} (TCP, ShadowTLS v3 + ${SB_SS_METHOD})"
+        echo -e "  TLS 伪装 SNI  : ${CYAN}${SB_STLS_SNI:-未配置(请重装升级)}${PLAIN}"
         echo -e "  WARP 出口复用 : ${CYAN}${SB_WARP_MODE}${PLAIN}$([ "${SB_WARP_MODE:-off}" = "socks" ] && echo " (127.0.0.1:${SB_WARP_SOCKS_PORT:-40000})" || true)"
         echo -e "  分流规则来源  : ${CYAN}${SB_ROUTE_SOURCE:-default}${PLAIN}"
     fi
@@ -79,9 +91,10 @@ cmd_status() {
 
 cmd_info() {
     load_meta
-    local ss_host ss_b64
+    require_stls_meta
+    local ss_host link
     ss_host=$(format_ss_host "${SB_PUBLIC_IP:-127.0.0.1}")
-    ss_b64=$(printf '%s:%s' "$SB_SS_METHOD" "$SB_SS_PASS" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')
+    link=$(cmd_links)
 
     local state="inactive"
     if is_systemd; then
@@ -91,26 +104,30 @@ cmd_info() {
     fi
 
     echo -e "${BLUE}====================================================================${PLAIN}"
-    echo -e "${GREEN}           sing-box SS-2022 节点信息 (与 Xray 共存版)               ${PLAIN}"
+    echo -e "${GREEN}      sing-box ShadowTLS v3 + SS-2022 节点信息 (与 Xray 共存版)     ${PLAIN}"
     echo -e "${BLUE}====================================================================${PLAIN}"
     echo -e "  服务状态   : ${CYAN}${state}${PLAIN} | 内核: ${CYAN}v${SB_VERSION:-unknown}${PLAIN}"
     echo -e "  WARP 分流  : ${CYAN}${SB_WARP_MODE}${PLAIN} | 规则来源: ${CYAN}${SB_ROUTE_SOURCE:-default}${PLAIN}"
     echo -e "${BLUE}--------------------------------------------------------------------${PLAIN}"
-    echo -e "  ${GREEN}Shadowsocks 2022 (${SB_SS_METHOD}, TCP+UDP ${SB_PORT_SS})${PLAIN}"
-    echo -e "      地址: ${ss_host}:${SB_PORT_SS} | 密钥: ${SB_SS_PASS}"
-    echo -e "      ss://${ss_b64}@${ss_host}:${SB_PORT_SS}#SB-SS2022-${SB_PORT_SS}"
+    echo -e "  ${GREEN}ShadowTLS v3 + Shadowsocks 2022 (${SB_SS_METHOD}, TCP ${SB_PORT_SS})${PLAIN}"
+    echo -e "      地址: ${ss_host}:${SB_PORT_SS} | 伪装 SNI: ${SB_STLS_SNI}"
+    echo -e "      SS-2022 密钥: ${SB_SS_PASS}"
+    echo -e "      ShadowTLS v3 密码: ${SB_STLS_PASS}"
+    echo -e "      ${link}"
     echo -e "${BLUE}====================================================================${PLAIN}"
-    echo -e "  一键导入链接: ${CYAN}sb links${PLAIN} | Base64 订阅: ${CYAN}sb sub${PLAIN}"
-    echo -e "  sing-box 客户端 JSON: ${CYAN}sb client${PLAIN}"
-    echo -e "  防火墙放行端口: ${YELLOW}${SB_PORT_SS}/tcp+udp${PLAIN}"
+    echo -e "  SIP002 链接: ${CYAN}sb links${PLAIN} | Base64 订阅: ${CYAN}sb sub${PLAIN}"
+    echo -e "  客户端配置: ${CYAN}sb client${PLAIN} (sing-box JSON) | ${CYAN}sb client mihomo${PLAIN} (Clash Meta YAML)"
+    echo -e "  防火墙放行端口: ${YELLOW}${SB_PORT_SS}/tcp${PLAIN} (无需放行 UDP，已通过 UoT 封装在 TLS 内)"
 }
 
 cmd_links() {
     load_meta
-    local ss_host ss_b64
+    require_stls_meta
+    local ss_host ss_b64 plugin_enc
     ss_host=$(format_ss_host "${SB_PUBLIC_IP:-127.0.0.1}")
     ss_b64=$(printf '%s:%s' "$SB_SS_METHOD" "$SB_SS_PASS" | base64 | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')
-    printf 'ss://%s@%s:%s#SB-SS2022-%s\n' "$ss_b64" "$ss_host" "$SB_PORT_SS" "$SB_PORT_SS"
+    plugin_enc=$(url_encode "shadow-tls;host=${SB_STLS_SNI};password=${SB_STLS_PASS};version=3")
+    printf 'ss://%s@%s:%s/?plugin=%s#SB-STLS3-SS2022-%s\n' "$ss_b64" "$ss_host" "$SB_PORT_SS" "$plugin_enc" "$SB_PORT_SS"
 }
 
 cmd_sub() {
@@ -120,33 +137,74 @@ cmd_sub() {
 
 cmd_client() {
     load_meta
-    local target="${1:-ss}"
+    require_stls_meta
+    local target="${1:-singbox}"
     case "$target" in
-        ss|all|"") ;;
-        *) echo "用法: sb client [ss]" >&2; exit 1 ;;
-    esac
-    jq -n \
-        --arg ip "${SB_PUBLIC_IP:-127.0.0.1}" \
-        --argjson p_ss "$SB_PORT_SS" \
-        --arg ss_method "$SB_SS_METHOD" \
-        --arg ss_pass "$SB_SS_PASS" '
-        {
-            log: { level: "info", timestamp: true },
-            inbounds: [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 10809 }],
-            outbounds: [
+        singbox|ss|all|"")
+            jq -n \
+                --arg ip "${SB_PUBLIC_IP:-127.0.0.1}" \
+                --argjson p_ss "$SB_PORT_SS" \
+                --arg ss_method "$SB_SS_METHOD" \
+                --arg ss_pass "$SB_SS_PASS" \
+                --arg stls_pass "$SB_STLS_PASS" \
+                --arg stls_sni "$SB_STLS_SNI" '
                 {
-                    type: "shadowsocks",
-                    tag: "ss2022-out",
-                    server: $ip,
-                    server_port: $p_ss,
-                    method: $ss_method,
-                    password: $ss_pass
-                },
-                { type: "direct", tag: "direct" }
-            ],
-            route: { final: "ss2022-out" }
-        }
-    '
+                    log: { level: "info", timestamp: true },
+                    inbounds: [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 10809 }],
+                    outbounds: [
+                        {
+                            type: "shadowsocks",
+                            tag: "ss2022-out",
+                            method: $ss_method,
+                            password: $ss_pass,
+                            udp_over_tcp: true,
+                            detour: "shadowtls-out"
+                        },
+                        {
+                            type: "shadowtls",
+                            tag: "shadowtls-out",
+                            server: $ip,
+                            server_port: $p_ss,
+                            version: 3,
+                            password: $stls_pass,
+                            tls: {
+                                enabled: true,
+                                server_name: $stls_sni,
+                                utls: {
+                                    enabled: true,
+                                    fingerprint: "chrome"
+                                }
+                            }
+                        },
+                        { type: "direct", tag: "direct" }
+                    ],
+                    route: { final: "ss2022-out" }
+                }
+            '
+            ;;
+        mihomo|clash)
+            cat << EOF
+proxies:
+  - name: "SB-STLS3-SS2022-${SB_PORT_SS}"
+    type: ss
+    server: "${SB_PUBLIC_IP:-127.0.0.1}"
+    port: ${SB_PORT_SS}
+    cipher: "${SB_SS_METHOD}"
+    password: "${SB_SS_PASS}"
+    udp: true
+    plugin: shadow-tls
+    plugin-opts:
+      host: "${SB_STLS_SNI}"
+      password: "${SB_STLS_PASS}"
+      version: 3
+    client-fingerprint: chrome
+EOF
+            ;;
+        *)
+            echo "用法: sb client [singbox|mihomo]" >&2
+            exit 1
+            ;;
+    esac
 }
 
 cmd_update_core() {
@@ -252,32 +310,34 @@ cmd_uninstall() {
 cmd_menu() {
     while true; do
         echo -e "${BLUE}====================================================================${PLAIN}"
-        echo -e "${GREEN}            sing-box SS-2022 管理控制台 (sb)                        ${PLAIN}"
+        echo -e "${GREEN}        sing-box ShadowTLS v3 + SS-2022 管理控制台 (sb)             ${PLAIN}"
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "  1. 查看节点信息与链接 (sb info)"
-        echo -e "  2. 查看纯净 v2rayN 链接 / Base64 订阅 (sb links / sb sub)"
+        echo -e "  2. 查看 SIP002 链接 / Base64 订阅 (sb links / sb sub)"
         echo -e "  3. 查看服务状态 (sb status)"
         echo -e "  4. 导出 sing-box 客户端 JSON (sb client)"
-        echo -e "  5. 校验配置文件 (sb check)"
-        echo -e "  6. 重启 sing-box (sb restart)"
-        echo -e "  7. 查看实时日志 (sb log)"
-        echo -e "  8. 升级 sing-box 测试版内核 (sb update-core)"
-        echo -e "  9. 更新 sb 管理脚本 (sb update-script)"
-        echo -e " 10. 仅卸载 sing-box 与 sb (sb uninstall)"
+        echo -e "  5. 导出 Mihomo / Clash Meta YAML (sb client mihomo)"
+        echo -e "  6. 校验配置文件 (sb check)"
+        echo -e "  7. 重启 sing-box (sb restart)"
+        echo -e "  8. 查看实时日志 (sb log)"
+        echo -e "  9. 升级 sing-box 测试版内核 (sb update-core)"
+        echo -e " 10. 更新 sb 管理脚本 (sb update-script)"
+        echo -e " 11. 仅卸载 sing-box 与 sb (sb uninstall)"
         echo -e "  0. 退出"
         echo -e "${BLUE}====================================================================${PLAIN}"
-        read -r -p "请选择 [0-10]: " choice || exit 0
+        read -r -p "请选择 [0-11]: " choice || exit 0
         case "$choice" in
             1) cmd_info ;;
             2) cmd_links; echo "--- Base64 订阅 ---"; cmd_sub ;;
             3) cmd_status ;;
-            4) cmd_client ss ;;
-            5) "$SB_BIN" check -c "$SB_CONFIG" ;;
-            6) is_systemd && systemctl restart sing-box.service && echo -e "${GREEN}✅ 已重启${PLAIN}" ;;
-            7) is_systemd && journalctl -u sing-box.service -f -n 50 || true ;;
-            8) cmd_update_core ;;
-            9) cmd_update_script ;;
-            10) cmd_uninstall; exit 0 ;;
+            4) cmd_client singbox ;;
+            5) cmd_client mihomo ;;
+            6) "$SB_BIN" check -c "$SB_CONFIG" ;;
+            7) is_systemd && systemctl restart sing-box.service && echo -e "${GREEN}✅ 已重启${PLAIN}" ;;
+            8) is_systemd && journalctl -u sing-box.service -f -n 50 || true ;;
+            9) cmd_update_core ;;
+            10) cmd_update_script ;;
+            11) cmd_uninstall; exit 0 ;;
             0) exit 0 ;;
             *) echo -e "${RED}输入无效${PLAIN}" ;;
         esac
@@ -289,7 +349,7 @@ case "${1:-menu}" in
     info) cmd_info ;;
     links) cmd_links ;;
     sub) cmd_sub ;;
-    client) shift; cmd_client "${1:-ss}" ;;
+    client) shift; cmd_client "${1:-singbox}" ;;
     check) "$SB_BIN" check -c "$SB_CONFIG" ;;
     start) is_systemd && systemctl start sing-box.service ;;
     stop) is_systemd && systemctl stop sing-box.service ;;

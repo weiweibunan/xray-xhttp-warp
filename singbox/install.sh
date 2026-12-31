@@ -1,9 +1,9 @@
 #!/bin/bash
 # ==============================================================================
-# sing-box SS-2022 共存一键安装脚本 (xray-xhttp-warp 同系列)
-# 仅部署 Shadowsocks 2022 (2022-blake3-aes-128-gcm, TCP+UDP)
+# sing-box ShadowTLS v3 + SS-2022 共存一键安装脚本 (xray-xhttp-warp 同系列)
+# 使用 ShadowTLS v3 (strict_mode) 伪装真实 TLS 1.3 握手，内部 detour 至仅监听 127.0.0.1 的 Shadowsocks 2022
 # 默认复用现有 WARP (SOCKS5 或 WireGuard) 与 BBR 调优；默认仅将 OpenAI/Gemini 分流至 WARP (IPv6 优先，回退 IPv4)
-# 默认使用独立端口 (29443)，无需 TLS 证书，不修改现有 Xray 配置
+# 默认使用独立端口 (29443/tcp)，免域名免证书，不暴露裸 SS-2022 端口，不修改现有 Xray 配置
 # ==============================================================================
 
 set -euo pipefail
@@ -31,6 +31,7 @@ OPT_YES="${OPT_YES:-0}"
 OPT_TAG="${SINGBOX_TAG:-}"
 OPT_WARP_MODE="${OPT_WARP_MODE:-auto}" # auto|socks|wg|off
 OPT_PORT_SS="${PORT_SS:-}"
+OPT_STLS_SNI="${STLS_SNI:-}"
 OPT_RESET_CREDS=0
 DO_UNINSTALL=0
 
@@ -48,8 +49,9 @@ print_help() {
   --yes, -y                    免交互使用默认值（或复用现有配置/WARP）
   --tag <版本>                 指定 sing-box 版本（默认自动拉取最新可用版本）
   --warp-mode <auto|socks|wg|off>  WARP 出口复用模式（默认 auto: 优先本机 warp-svc，其次 warp-tunnel.json）
-  --port-ss <端口>             Shadowsocks-2022 TCP+UDP 端口（默认 29443）
-  --reset-creds                重新生成 SS-2022 密钥（默认重装保留现有密钥与端口）
+  --port-ss <端口>             ShadowTLS v3 对外监听 TCP 端口（默认 29443）
+  --sni <域名>                 ShadowTLS v3 TLS 1.3 伪装握手域名（默认 gateway.icloud.com）
+  --reset-creds                重新生成 SS-2022 与 ShadowTLS v3 密钥（默认重装保留现有密钥与端口）
   --uninstall                  仅卸载 sing-box 与 sb，不影响 Xray / WARP / 证书
   -h, --help                   显示本帮助信息
 EOF
@@ -65,6 +67,8 @@ parse_args() {
             --warp-mode=*) OPT_WARP_MODE="${1#*=}"; shift ;;
             --port-ss) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少端口"; exit 1; }; OPT_PORT_SS="$2"; shift 2 ;;
             --port-ss=*) OPT_PORT_SS="${1#*=}"; shift ;;
+            --sni|--handshake) [ "$#" -ge 2 ] || { log_err "❌ $1 缺少伪装域名"; exit 1; }; OPT_STLS_SNI="$2"; shift 2 ;;
+            --sni=*|--handshake=*) OPT_STLS_SNI="${1#*=}"; shift ;;
             --reset-creds) OPT_RESET_CREDS=1; shift ;;
             --uninstall|uninstall) DO_UNINSTALL=1; shift ;;
             -h|--help|help) print_help; exit 0 ;;
@@ -85,7 +89,7 @@ elevate_if_needed() {
     log_info ">>> 检测到非 root 用户 ($(id -un))，正在通过 sudo 自动提权..."
     local -a env_args=()
     local v
-    for v in REPO_URL SINGBOX_TAG OPT_WARP_MODE OPT_YES PORT_SS; do
+    for v in REPO_URL SINGBOX_TAG OPT_WARP_MODE OPT_YES PORT_SS STLS_SNI; do
         if [ "${!v+set}" = "set" ]; then
             env_args+=("${v}=${!v}")
         fi
@@ -123,6 +127,11 @@ read_tty() {
 validate_port() {
     local p="${1:-}"
     [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -ge 1 ] && [ "$p" -le 65535 ]
+}
+
+validate_sni() {
+    local d="${1:-}"
+    [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
 }
 
 compute_sha256() {
@@ -423,22 +432,33 @@ check_bbr_status() {
 load_or_init_creds() {
     SS_METHOD="2022-blake3-aes-128-gcm"
     SS_PASS=""
-    local prev_ss=""
+    STLS_PASS=""
+    STLS_SNI=""
+    local prev_ss="" prev_sni=""
 
     if [ -f "$SB_META" ]; then
         # shellcheck disable=SC1090
         source "$SB_META" || true
         prev_ss="${SB_PORT_SS:-}"
+        prev_sni="${SB_STLS_SNI:-}"
         if [ "$OPT_RESET_CREDS" -eq 1 ]; then
             SS_PASS=""
+            STLS_PASS=""
         else
             SS_METHOD="${SB_SS_METHOD:-2022-blake3-aes-128-gcm}"
             SS_PASS="${SB_SS_PASS:-}"
+            STLS_PASS="${SB_STLS_PASS:-}"
         fi
     fi
 
     SB_PORT_SS="${OPT_PORT_SS:-${prev_ss:-29443}}"
+    STLS_SNI="${OPT_STLS_SNI:-${prev_sni:-gateway.icloud.com}}"
+    if ! validate_sni "$STLS_SNI"; then
+        log_err "❌ ShadowTLS 伪装域名无效: ${STLS_SNI}（示例: gateway.icloud.com）"
+        exit 1
+    fi
     [ -n "$SS_PASS" ] || SS_PASS=$("$SB_BIN" generate rand --base64 16 | tr -d '\r\n')
+    [ -n "$STLS_PASS" ] || STLS_PASS=$("$SB_BIN" generate rand --base64 16 | tr -d '\r\n' | tr '+/' '-_' | tr -d '=')
 }
 
 build_default_routing() {
@@ -489,6 +509,8 @@ generate_config() {
         --argjson p_ss "$SB_PORT_SS" \
         --arg ss_method "$SS_METHOD" \
         --arg ss_pass "$SS_PASS" \
+        --arg stls_pass "$STLS_PASS" \
+        --arg stls_sni "$STLS_SNI" \
         --arg warp_mode "$WARP_MODE" \
         --argjson warp_sp "$WARP_SOCKS_PORT" \
         --arg wg_priv "$WG_PRIV" \
@@ -548,10 +570,26 @@ generate_config() {
             endpoints: $endpoints,
             inbounds: [
                 {
-                    type: "shadowsocks",
-                    tag: "ss2022-in",
+                    type: "shadowtls",
+                    tag: "shadowtls-in",
                     listen: "::",
                     listen_port: $p_ss,
+                    version: 3,
+                    users: [
+                        { name: "sb", password: $stls_pass }
+                    ],
+                    handshake: {
+                        server: $stls_sni,
+                        server_port: 443
+                    },
+                    strict_mode: true,
+                    detour: "ss2022-in"
+                },
+                {
+                    type: "shadowsocks",
+                    tag: "ss2022-in",
+                    listen: "127.0.0.1",
+                    network: "tcp",
                     method: $ss_method,
                     password: $ss_pass
                 }
@@ -592,6 +630,8 @@ save_meta() {
         printf 'SB_PORT_SS=%q\n' "$SB_PORT_SS"
         printf 'SB_SS_METHOD=%q\n' "$SS_METHOD"
         printf 'SB_SS_PASS=%q\n' "$SS_PASS"
+        printf 'SB_STLS_PASS=%q\n' "$STLS_PASS"
+        printf 'SB_STLS_SNI=%q\n' "$STLS_SNI"
     } > "$tmp_meta"
     chmod 600 "$tmp_meta"
     mv -f "$tmp_meta" "$SB_META"
@@ -606,7 +646,7 @@ write_systemd_and_start() {
     [ "$WARP_MODE" = "socks" ] && after_line="${after_line} warp-svc.service"
     cat > "$SB_UNIT" << EOF
 [Unit]
-Description=sing-box SS-2022 Service (Coexisting with Xray)
+Description=sing-box ShadowTLS v3 + SS-2022 Service (Coexisting with Xray)
 Documentation=https://sing-box.sagernet.org
 ${after_line}
 Wants=network-online.target
@@ -691,7 +731,7 @@ main() {
     fi
 
     echo -e "${BLUE}====================================================================${PLAIN}"
-    echo -e "${GREEN}           sing-box SS-2022 共存安装向导 (与 Xray 共存)             ${PLAIN}"
+    echo -e "${GREEN}      sing-box ShadowTLS v3 + SS-2022 共存安装向导 (与 Xray 共存)    ${PLAIN}"
     echo -e "${BLUE}====================================================================${PLAIN}"
 
     install_deps
@@ -701,7 +741,7 @@ main() {
     install_singbox_binary
     load_or_init_creds
 
-    check_and_pick_port "SS-2022" "tcp,udp" "$SB_PORT_SS" ""
+    check_and_pick_port "ShadowTLS v3 + SS-2022" "tcp" "$SB_PORT_SS" ""
 
     build_default_routing "$WARP_MODE"
     log_ok "✅ 分流规则来源: ${ROUTE_SOURCE}"
