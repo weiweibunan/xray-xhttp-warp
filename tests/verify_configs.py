@@ -24,7 +24,6 @@ def check_lf_line_endings():
     targets = (
         list(REPO_ROOT.glob("*.sh"))
         + list((REPO_ROOT / "scripts").rglob("*.sh"))
-        + list((REPO_ROOT / "singbox").rglob("*.sh"))
         + list((REPO_ROOT / "systemd").glob("*"))
         + list((REPO_ROOT / "config").glob("*.template"))
         + list((REPO_ROOT / "tests").glob("*.sh"))

@@ -121,16 +121,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 ---
 
-## 同系列：sing-box SS-2022 共存版 (`singbox/`)
-
-在不改动现有 Xray 配置的前提下，无需 TLS 证书，自动复用本机 WARP（`127.0.0.1:40000` 或 `/etc/xray/warp-tunnel.json`）与系统 BBR，默认仅将 **OpenAI / Gemini** 分流至 WARP（IPv6 优先、无则回退 IPv4，其余直连），错开端口（`29443/tcp+udp`）部署 **Shadowsocks 2022**（`2022-blake3-aes-128-gcm`，独立命令 `sb`）。详情见 [`singbox/README.md`](singbox/README.md)。
-
-```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main/singbox/install.sh)
-```
-
----
-
 ## 快捷管理命令
 
 > **升级提醒**　菜单已按功能重新编号，命令行数字快捷方式同步调整。Vision 改为 `xm 10`，体检改为 `xm 21`，卸载改为 `xm 26`。请将旧自动化脚本中的数字替换为英文命令。
@@ -192,7 +182,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 * **🌐 优选节点：【VLESS - XHTTP - CDN / Cloudflare Tunnel 优选节点】(隧道模式默认 / 原生模式节点 1 & 可选节点 4)**
   * 连接地址：隧道节点可通过 `xm 12` (`xm tunnel cdn`) 自定义单个或多个 Cloudflare 优选 IP/优选域名与官方 HTTPS 端口（如 `443/2053/2083/2087/2096/8443`，支持 IPv6 自动方括号封装与 `xm sub` 多节点展开）。
-  * 特点：源站隐藏在 Cloudflare 后面，防墙、救砖、晚高峰优化；**节点 4 (CF Tunnel 优选)** 由 `cloudflared -> HTTP://127.0.0.1:8080` 免证书纯内网回源，无需暴露公网入站端口。若使用 Clash.Meta (Mihomo) / sing-box 等不支持 Xray `domain+DoH` 动态 ECH 语法的客户端，可使用 `xm sub --no-ech` 导出或执行 `xm ech cdn off`。
+  * 特点：源站隐藏在 Cloudflare 后面，防墙、救砖、晚高峰优化；**节点 4 (CF Tunnel 优选)** 由 `cloudflared -> HTTP://127.0.0.1:8080` 免证书纯内网回源，无需暴露公网入站端口。若客户端不支持 Xray `domain+DoH` 动态 ECH 语法，可使用 `xm sub --no-ech` 导出或执行 `xm ech cdn off`。
 * **🛡️ 直连节点：【VLESS - XHTTP - TCP 直连】(仅原生 VPS 模式)**
   * 连接地址：你的真实域名/IP (默认 443)
   * 特点：直接连 VPS TCP 端口，无 CDN 中转延迟损耗，默认开启服务端 TLS ECH 加密 SNI。
