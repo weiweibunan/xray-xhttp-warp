@@ -1422,7 +1422,9 @@ hy2_show_status() {
     echo -e "${BLUE}==================================================${PLAIN}"
 }
 
-hy2_enable() {
+hy2_enable() { xm_config_locked hy2_enable_locked "$@"; }
+
+hy2_enable_locked() {
     case "${1:-}" in
         help|-h|--help) hy2_print_help; return 0 ;;
     esac
@@ -1904,8 +1906,7 @@ hy2_enable() {
         fi
     fi
 
-    chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
 
     if [ -n "$cur_port" ] && [ "$cur_port" != "$hy2_port" ]; then
@@ -1920,7 +1921,6 @@ hy2_enable() {
         hy2_ensure_hop_rules_live >/dev/null 2>&1 || true
     fi
     hy2_ensure_hop_rules_live >/dev/null 2>&1 || true
-    restart_xray_only
     echo -e "${GREEN}✅ Hysteria2 节点配置已生效（自动共享当前 WARP AI / xm route 分流规则）！${PLAIN}"
     hy2_show_status
     hy2_load_hop_meta
@@ -1931,7 +1931,9 @@ hy2_enable() {
     fi
 }
 
-hy2_disable() {
+hy2_disable() { xm_config_locked hy2_disable_locked "$@"; }
+
+hy2_disable_locked() {
     local flag="${1:-}"
     case "$flag" in
         help|-h|--help) hy2_print_help; return 0 ;;
@@ -1965,17 +1967,17 @@ hy2_disable() {
         echo -e "${RED}❌ 移除 Hysteria2 后配置校验失败，已保留原配置！${PLAIN}"
         return 1
     fi
-    chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
     hy2_hop_teardown
     [ -n "$old_hy2_port" ] && hy2_close_udp_port "$old_hy2_port"
     rm -f /etc/xray/cert/hy2_self.crt /etc/xray/cert/hy2_self.key
-    restart_xray_only
     echo -e "${GREEN}✅ 已关闭并移除 Hysteria2 节点、防火墙规则及端口跳跃规则（原有 XHTTP 与分流规则不受影响）！${PLAIN}"
 }
 
-hy2_set_cc() {
+hy2_set_cc() { xm_config_locked hy2_set_cc_locked "$@"; }
+
+hy2_set_cc_locked() {
     case "${1:-}" in
         help|-h|--help) hy2_print_help; return 0 ;;
     esac
@@ -2112,10 +2114,8 @@ hy2_set_cc() {
         echo "$err_out"
         return 1
     fi
-    chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
-    restart_xray_only
     echo -e "${GREEN}✅ Hysteria2 服务端拥塞控制已切换: ${prev_badge} -> ${desc}${PLAIN}"
     hy2_show_status
 }

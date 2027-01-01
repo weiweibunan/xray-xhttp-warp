@@ -243,7 +243,9 @@ route_normalize_domain() {
     esac
 }
 
-route_apply_jq() {
+route_apply_jq() { xm_config_locked route_apply_jq_locked "$@"; }
+
+route_apply_jq_locked() {
     local jq_expr="$1"
     shift
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG${PLAIN}"; return 1; }
@@ -266,10 +268,8 @@ route_apply_jq() {
         echo -e "${RED}❌ Xray 配置校验失败，已自动回滚未做任何更改！${PLAIN}"
         return 1
     fi
-    chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
-    restart_xray_only || return 1
     return 0
 }
 

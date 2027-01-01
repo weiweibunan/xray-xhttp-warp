@@ -203,6 +203,10 @@ _xm_load_modules() {
             if [ -f "${_XM_MOD_DIR}/${_m}.sh" ]; then
                 continue
             fi
+            if [ "$_m" = vision ]; then
+                echo "缺少可选模块 vision，请在联网后执行 xm update-script" >&2
+                continue
+            fi
             if ! curl -fsSL --connect-timeout 15 --retry 3 "${_repo}/scripts/xm/${_m}.sh${_cb}" -o "${_stage}/${_m}.sh" || \
                ! bash -n "${_stage}/${_m}.sh" 2>/dev/null; then
                 rm -rf "$_stage"
@@ -220,6 +224,12 @@ _xm_load_modules() {
     fi
 
     for _m in "${XM_MODULES[@]}"; do
+        if [ "$_m" = vision ] && [ ! -f "$_XM_MOD_DIR/vision.sh" ]; then
+            vision_port() { return 1; }
+            vision_help() { echo "请运行 xm update-script 补齐 Vision 模块" >&2; }
+            manage_vision() { vision_help; return 1; }
+            continue
+        fi
         # shellcheck disable=SC1090
         . "${_XM_MOD_DIR}/${_m}.sh"
     done
@@ -253,7 +263,7 @@ xm_print_help() {
   cert [status|issue|renew](14) 管理 SSL 与短期 IP 证书 (acme.sh + 6h 自动续期)
   warp [子命令] (15)            管理双引擎 WARP 分流与自愈 (mode [wg|client]|heal [--ai]|watchdog [on|off|status])
                                 (支持: test [--ai]|endpoint [auto]|license|register|status|--help)
-  update-script (16)            在线热更新 xm 管理脚本与子模块
+  update-script [--rollback] (16)            在线热更新 xm 管理脚本与子模块
   reinstall [--yes] (17)        保持当前参数一键重装并同步最新配置结构
   ssh [子命令|端口] (18)        SSH 安全加固与密钥管理中心 (status|port|key|password|fix-perms|--help)
   route [test|preset|...] (19)  分流路由管理、规则命中模拟器与场景预设 (xm route --help)
@@ -261,7 +271,7 @@ xm_print_help() {
   ech [子命令] (21)             管理 TLS ECH 加密 SNI 三开关与 HPKE 密码学自检 (xm ech --help)
   sub [base64|raw|--no-ech](22) 导出全节点聚合订阅串或原始链接列表
   migrate [--help] (23)         导出跨机迁移 / 明文带参重装一键命令
-  uninstall [--yes] (24)        彻底卸载清理 Xray、隧道服务与相关组件
+  uninstall [--yes] (24)        卸载 Xray，默认保留证书、acme.sh 和 WARP 客户端
   doctor [--fix] [--deep] [--json] (25) 全栈健康体检、深度出口探测与一键自愈 (快捷键: d，别名: xm check)
   vision [子命令] (26)          管理 VLESS + TCP (RAW) + TLS + Vision (status|enable [端口]|link|disable)
   help / -h / --help            显示本帮助信息

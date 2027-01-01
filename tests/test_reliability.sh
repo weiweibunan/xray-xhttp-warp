@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/xm/core.sh
+source scripts/xm/route.sh
+source scripts/xm/system.sh
+source scripts/xm/vision.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+CONFIG="$tmp/config.json"
+XRAY_BIN=true
+TUNNEL_CONF="$tmp/tunnel.conf"
+ECH_CONF="$tmp/ech.conf"
+load_tunnel_meta() { TUNNEL_MODE=0; CF_TUNNEL_ENABLED=0; }
+load_ech_meta() { CF_ECH_ENABLED=0; }
+_core_was_xray_running() { return 0; }
+restart_xray_only() { echo restart >> "$tmp/restarts"; return 1; }
+show_info() { echo unexpected > "$tmp/success"; }
+log_info() { :; }
+log_ok() { :; }
+log_err() { echo "$*" >&2; }
+log_warn() { echo "$*" >&2; }
+sed 's/YOUR_UUID_HERE/00000000-0000-4000-8000-000000000001/g' config/config.json.template > "$tmp/base"
+cp "$tmp/base" "$CONFIG"
+if route_apply_jq '.routing.rules=[]' 2>/dev/null; then exit 1; fi
+cmp "$tmp/base" "$CONFIG"
+if reset_uuid 00000000-0000-4000-8000-000000000003 >/dev/null 2>&1; then exit 1; fi
+[ ! -f "$tmp/success" ]
+cmp "$tmp/base" "$CONFIG"
+[ "$(wc -l < "$tmp/restarts")" -eq 4 ]
+_core_was_xray_running() { return 1; }
+route_apply_jq '.log.loglevel="warning"'
+jq -e '.log.loglevel=="warning"' "$CONFIG" >/dev/null
+[ "$(wc -l < "$tmp/restarts")" -eq 4 ]
+# An independent writer cannot start while the first holds the lock.
+_hold_lock() {
+    touch "$tmp/locked"
+    for ((i=0;i<150;i++)); do [ -e "$tmp/release" ] && return 0; sleep .05; done
+    return 1
+}
+xm_config_locked _hold_lock &
+pid=$!
+for ((i=0;i<100;i++)); do [ ! -e "$tmp/locked" ] || break; sleep .05; done
+[ -e "$tmp/locked" ]
+if xm_config_locked true 2>/dev/null; then exit 1; fi
+touch "$tmp/release"
+wait "$pid"
+xm_config_locked xm_config_locked true
+echo "[OK] Config rollback, stopped service and concurrent writers"
+
+eval "$(awk '/^parse_install_cli_args\(\) \{/{p=1} p{print} p && /^}$/{exit}' scripts/common.sh)"
+eval "$(awk '/^merge_preserved_xray_state\(\) \{/{p=1} p{print} p && /^}$/{exit}' scripts/common.sh)"
+unset MIGRATE_VISION_PORT
+_vision_render 19443 "$tmp/base" > "$CONFIG"
+export_migrate_command --raw --oneline --no-warp-license > "$tmp/export"
+grep -q -- '--vision --vision-port 19443' "$tmp/export"
+(
+    parse_install_cli_args --vision
+    [ "$MIGRATE_VISION_PORT" = 9443 ]
+    parse_install_cli_args --vision --vision-port 19443
+    [ "$MIGRATE_VISION_PORT" = 19443 ]
+    _vision_render "$MIGRATE_VISION_PORT" "$tmp/base" > "$tmp/import"
+    cmp "$CONFIG" "$tmp/import"
+    parse_install_cli_args --vision-port=12345
+    [ "$MIGRATE_VISION_PORT" = 12345 ]
+)
+for p in 0 bad 0001 65536; do
+    if (parse_install_cli_args --vision-port "$p") 2>/dev/null; then exit 1; fi
+done
+REINSTALL_MODE=1
+jq '(.inbounds[]|select(.tag=="xhttp-cdn-443-in").port)=19443' "$tmp/base" > "$tmp/conflict"
+cp "$tmp/conflict" "$tmp/untouched"
+if merge_preserved_xray_state "$CONFIG" "$tmp/conflict" native 443 2>/dev/null; then exit 1; fi
+cmp "$tmp/conflict" "$tmp/untouched"
+if _vision_render 19443 "$tmp/conflict" >/dev/null 2>&1; then exit 1; fi
+echo "[OK] Vision export/import, invalid ports and reinstall conflicts"
+
+# Exercise both the installer's success path and failed activation without touching a service.
+(
+    eval "$(awk '/^install_config_begin\(\) \{/{p=1} /^install_ctl_script\(\) \{/{exit} p{print}' scripts/common.sh)"
+    XRAY_CONFIG="$CONFIG"
+    is_systemd() { return 0; }
+    systemctl() { echo "$*" >> "$tmp/services"; }
+    cp "$CONFIG" "$tmp/pre-install"
+    install_config_begin
+    if xm_config_locked true 2>/dev/null; then exit 1; fi
+    atomic_write_xray_config "$tmp/base" "$XRAY_CONFIG"
+    XRAY_INSTALL_ACTIVATING=1
+    install_config_finish failed 2>/dev/null
+    cmp "$CONFIG" "$tmp/pre-install"
+    grep -q '^restart xray$' "$tmp/services"
+    install_config_begin
+    atomic_write_xray_config "$tmp/base" "$XRAY_CONFIG"
+    install_config_finish ok
+    cmp "$CONFIG" "$tmp/base"
+    xm_config_locked true
+)
+echo "[OK] Installer lock and failed activation recovery"
+
+target="$tmp/lib"
+cli="$tmp/xm"
+mkdir -p "$target" "$tmp/release-files/scripts/xm"
+cp scripts/xm/*.sh "$tmp/release-files/scripts/xm/"
+cp scripts/{common,install_cert,xm_ctl}.sh "$tmp/release-files/scripts/"
+sed 's/ ssh vision)/ ssh)/' scripts/xm_ctl.sh > "$cli"
+cp "$cli" "$tmp/original"
+cp scripts/xm/*.sh scripts/{common,install_cert}.sh "$target/"
+rm "$target/vision.sh"
+echo '# old' >> "$target/core.sh"
+cp "$target/core.sh" "$tmp/oldcore"
+# Stage a broken target, then simulate an entry point replacement failure.
+mv "$tmp/release-files/scripts/xm/vision.sh" "$tmp/hidden"
+if _xm_publish_release "$tmp/release-files" "$target" "$cli" 2>/dev/null; then exit 1; fi
+cmp "$tmp/oldcore" "$target/core.sh"
+mv "$tmp/hidden" "$tmp/release-files/scripts/xm/vision.sh"
+mv() {
+    if [ "${!#}" = "$cli" ]; then return 1; fi
+    command mv "$@"
+}
+if _xm_publish_release "$tmp/release-files" "$target" "$cli" 2>/dev/null; then exit 1; fi
+unset -f mv
+cmp "$tmp/original" "$cli"
+cmp "$tmp/oldcore" "$target/core.sh"
+[ ! -f "$target/vision.sh" ]
+_xm_publish_release "$tmp/release-files" "$target" "$cli"
+cmp scripts/xm/vision.sh "$target/vision.sh"
+cmp scripts/xm_ctl.sh "$cli"
+_xm_update_files offline "$target" "$cli" --rollback
+cmp "$tmp/original" "$cli"
+cmp "$tmp/oldcore" "$target/core.sh"
+echo "[OK] Target module list, incomplete update, failed publish and offline rollback"
+
+# Only inspect uninstall scope. Never invoke the actual remover in tests.
+uninstall_body=$(declare -f uninstall_xray)
+[[ "$uninstall_body" == *'keep_warp=1'* && "$uninstall_body" == *'--purge-warp'* ]]
+[[ "$uninstall_body" != *'/root/.acme.sh'* && "$uninstall_body" != *'autoremove'* ]]
+echo "[OK] Shared acme.sh and WARP preservation defaults"

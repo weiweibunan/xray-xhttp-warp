@@ -999,7 +999,9 @@ _warp_wg_api_register_only() {
 }
 
 # 无损重写 config.json 中的 WARP 出站引擎 (wg <-> client)，100% 保留 .inbounds、自定义 .outbounds 与 .routing.rules
-_warp_rewrite_config_engine() {
+_warp_rewrite_config_engine() { xm_config_locked _warp_rewrite_config_engine_locked "$@"; }
+
+_warp_rewrite_config_engine_locked() {
     local target_engine="$1" socks_port="${2:-40000}" do_backup="${3:-1}"
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG！${PLAIN}"; return 1; }
     [[ "$socks_port" =~ ^[0-9]+$ ]] || socks_port="40000"
@@ -1238,20 +1240,18 @@ _warp_rewrite_config_engine() {
         fi
     fi
 
-    chmod 600 "$tmp_cfg" 2>/dev/null || true
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
 
     if [ -f "$TUNNEL_CONF" ]; then
         sed -i 's/^WARP_ENABLED=.*/WARP_ENABLED="1"/' "$TUNNEL_CONF" 2>/dev/null || true
     fi
-    if declare -F restart_xray_only >/dev/null 2>&1; then
-        restart_xray_only || return 1
-    fi
     return 0
 }
 
-_warp_update_config_wg_endpoint() {
+_warp_update_config_wg_endpoint() { xm_config_locked _warp_update_config_wg_endpoint_locked "$@"; }
+
+_warp_update_config_wg_endpoint_locked() {
     local new_ep="$1"
     [ -f "$CONFIG" ] || return 0
     local tmp_dir tmp_cfg wg_ds
@@ -1303,12 +1303,8 @@ _warp_update_config_wg_endpoint() {
             return 1
         fi
     fi
-    chmod 600 "$tmp_cfg" 2>/dev/null || true
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
-    if declare -F restart_xray_only >/dev/null 2>&1; then
-        restart_xray_only || true
-    fi
     return 0
 }
 
@@ -1386,7 +1382,9 @@ warp_detect_socks_port() {
     echo "$port"
 }
 
-warp_sync_xray_socks_port() {
+warp_sync_xray_socks_port() { xm_config_locked warp_sync_xray_socks_port_locked "$@"; }
+
+warp_sync_xray_socks_port_locked() {
     local new_port="$1"
     [ -f "$CONFIG" ] || return 0
     warp_has_client_outbound || return 0
@@ -1416,13 +1414,9 @@ warp_sync_xray_socks_port() {
         return 1
     fi
     if { [ ! -x "$XRAY_BIN" ] && ! command -v "$XRAY_BIN" >/dev/null 2>&1; } || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-        chmod 600 "$tmp_cfg" 2>/dev/null || true
-        mv -f "$tmp_cfg" "$CONFIG"
+        xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
         rm -rf "$tmp_dir"
-        if declare -F restart_xray_only >/dev/null 2>&1; then
-            restart_xray_only || return 1
-        fi
-        echo -e "${GREEN}✅ 已同步更新 Xray socks-warp 出站端口为 ${new_port} 并重载服务。${PLAIN}"
+        echo -e "${GREEN}✅ 已同步更新 Xray socks-warp 出站端口为 ${new_port} 。${PLAIN}"
         return 0
     else
         rm -rf "$tmp_dir"
@@ -3565,7 +3559,7 @@ manage_warp() {
             ;;
         restart|reload)
             if [ "$eng" = "wg" ]; then
-                declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only || true
+                restart_xray_only || return 1
                 echo -e "${GREEN}✅ 已重载 Xray 内置 WireGuard 出站连接！${PLAIN}"
             elif [ -n "$cli" ]; then
                 if is_systemd && ! systemctl is-active --quiet warp-svc 2>/dev/null; then

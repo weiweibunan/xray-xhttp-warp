@@ -168,6 +168,9 @@ EOF
     )
 fi
 
-if command -v jq >/dev/null; then bash tests/test_vision.sh; fi
+if command -v jq >/dev/null; then
+    bash tests/test_vision.sh
+    bash tests/test_reliability.sh
+fi
 
 echo "=== ALL REGRESSION TESTS PASSED ==="

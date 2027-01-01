@@ -3062,6 +3062,8 @@ print_install_cli_help() {
   --ech-direct <on|off>       开启或关闭直连 XHTTP 节点 ECH
   --ech-cdn <配置串|off>      指定优选 CDN 订阅客户端 ECH 参数或设为 off 关闭
   --hy2 / --no-hy2            启用或不启用 Hysteria2 UDP 节点 (默认锁定 BBR standard 防断流)
+  --vision                    启用直连 VLESS RAW + TLS + Vision，默认 9443/tcp
+  --vision-port <端口>        指定 Vision TCP 端口并启用节点
   --hy2-port <端口>           指定 Hysteria2 UDP 监听端口 (如 18443)
   --hy2-auth <密码>           指定 Hysteria2 认证密码
   --hy2-obfs <密码>           指定 Hysteria2 Salamander UDP 混淆密码
@@ -3208,6 +3210,20 @@ parse_install_cli_args() {
                 val=$(printf '%s' "$val" | tr -d '\r\n"')
                 [ -z "$val" ] && { log_err "❌ --ech-cdn 参数不能为空！"; exit 1; }
                 export MIGRATE_CLI_MODE=1 MIGRATE_ECH_CDN="$val"
+                shift
+                ;;
+            --vision)
+                [ "$has_eq" -eq 0 ] || { log_err "请用 --vision-port 指定端口"; exit 1; }
+                export MIGRATE_VISION_PORT="${MIGRATE_VISION_PORT:-9443}"
+                shift
+                ;;
+            --vision-port)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                if ! [[ "$val" =~ ^[1-9][0-9]{0,4}$ ]] || (( val > 65535 )); then
+                    log_err "Vision 端口无效，请输入 1 到 65535 的整数"
+                    exit 1
+                fi
+                export MIGRATE_VISION_PORT="$val"
                 shift
                 ;;
             --hy2)
@@ -3882,7 +3898,7 @@ merge_preserved_xray_state() {
     fi
 
     local has_vision=0
-    if [ "$mode" = native ] && jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$old_cfg" >/dev/null; then
+    if [ "$mode" = native ] && [ -z "${MIGRATE_VISION_PORT:-}" ] && jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$old_cfg" >/dev/null; then
         has_vision=1
     fi
     local has_hy2=0 has_ech=0 has_custom_route=0 has_custom_log=0 has_custom_xhttp=0 needs_schema_upgrade=0
@@ -4007,8 +4023,20 @@ merge_preserved_xray_state() {
         fi
     fi
 
+    if [ "$has_vision" = 1 ] && [ "$migrate_user_state" = true ]; then
+        if ! jq -es '
+            (first(.[0].inbounds[] | select(.tag=="vision-in")) | .port) as $port
+            | .[1] | any(.inbounds[]; .tag=="xhttp-cdn-443-in" or .tag=="xhttp-direct-in")
+            and (any(.inbounds[]; .port==$port and .tag!="xhttp-h3-in" and .tag!="hysteria2-in") | not)
+            and (any(.outbounds[]?; .tag=="socks-warp" and .settings.port==$port) | not)
+        ' "$old_cfg" "$new_cfg" >/dev/null; then
+            log_err "无法保留 Vision，缺少直连入站或 TCP 端口冲突。请先调整端口。"
+            return 1
+        fi
+    fi
     local merged_tmp="${new_cfg}.merged.json"
     if jq -s \
+        --argjson keep_vision "$has_vision" \
         --arg mode "$mode" \
         --argjson h3p "${h3_port:-0}" \
         --arg ncert "$new_cert" \
@@ -4100,7 +4128,7 @@ merge_preserved_xray_state() {
         | if $migrate_user and ($mode == "native") then
             (first($old.inbounds[]? | select(.tag == "vision-in")) // null) as $vis
             | (first(.inbounds[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in")) // null) as $src
-            | if $vis and $src and ($vis.port != $src.port) then
+            | if ($keep_vision == 1) and $vis and $src then
                 .inbounds += [($vis | .listen = $src.listen
                     | .settings.clients[0].id = $src.settings.clients[0].id
                     | .streamSettings.tlsSettings.certificates = $src.streamSettings.tlsSettings.certificates
@@ -4133,6 +4161,10 @@ merge_preserved_xray_state() {
         [ "${#items_desc[@]}" -gt 0 ] && [ "$migrate_user_state" = "true" ] && log_ok "✅ 已自动迁移并保留: ${items_desc[*]}"
     else
         rm -f "$merged_tmp"
+        if [ "$has_vision" = 1 ] && [ "$migrate_user_state" = true ]; then
+            log_err "Vision 配置合并或验证失败，已取消覆盖"
+            return 1
+        fi
         [ "${#items_desc[@]}" -gt 0 ] && log_warn "⚠️ 旧高级配置与当前新参数不兼容，已自动回退使用标准基础配置（原连接不受影响）。"
     fi
 }
@@ -4301,18 +4333,74 @@ adapt_xray_config_to_host_stack() {
     return 0
 }
 
+# Serialize installer writes with xm. Only touch the old service if activation was attempted.
+install_config_begin() {
+    local lock="${XRAY_CONFIG}.lock"
+    mkdir -p "$(dirname "$XRAY_CONFIG")" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec {XRAY_INSTALL_FD}>"$lock" || return 1
+        flock -n "$XRAY_INSTALL_FD" || { echo "配置正在更新，请稍后重试" >&2; return 1; }
+        XRAY_INSTALL_LOCK=flock
+    else
+        mkdir "$lock.d" 2>/dev/null || { echo "配置正在更新，请稍后重试" >&2; return 1; }
+        XRAY_INSTALL_LOCK=directory
+    fi
+    XRAY_INSTALL_BACKUP=""
+    XRAY_INSTALL_ACTIVATING=0
+}
+
+install_config_finish() {
+    local result="$1" backup="${XRAY_INSTALL_BACKUP:-}"
+    [ -n "${XRAY_INSTALL_LOCK:-}" ] || return 0
+    if [ -n "$backup" ] && [ -f "$backup" ]; then
+        if [ "$result" = ok ]; then
+            rm -f "$backup"
+        elif mv -f "$backup" "$XRAY_CONFIG"; then
+            log_warn "启动前检查或服务启动失败，已还原原配置"
+            if [ "${XRAY_INSTALL_ACTIVATING:-0}" = 1 ] && [ "${XRAY_INSTALL_WAS_RUNNING:-0}" = 1 ]; then
+                if is_systemd; then
+                    systemctl restart xray || log_err "原配置已恢复，请检查服务状态"
+                elif command -v rc-service >/dev/null 2>&1 && [ -x /etc/init.d/xray ]; then
+                    rc-service xray restart || log_err "原配置已恢复，请检查服务状态"
+                elif ! pgrep -x xray >/dev/null; then
+                    XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -config "$XRAY_CONFIG" </dev/null >>/var/log/xray.log 2>&1 &
+                fi
+            fi
+        else
+            log_err "请手动恢复配置备份 $backup"
+        fi
+    fi
+    if [ "$XRAY_INSTALL_LOCK" = flock ]; then
+        flock -u "$XRAY_INSTALL_FD" || true
+        exec {XRAY_INSTALL_FD}>&-
+    else
+        rmdir "$XRAY_CONFIG.lock.d" 2>/dev/null || true
+    fi
+    XRAY_INSTALL_LOCK=""
+}
+
 atomic_write_xray_config() {
-    local tmp_cfg="$1"
-    local target_cfg="$2"
+    local tmp_cfg="$1" target_cfg="$2" next old
     if ! XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg"; then
         log_err "❌ Xray 配置语法校验失败，已保留原配置不受影响！"
-        rm -f "$tmp_cfg"
         return 1
     fi
-    mkdir -p "$(dirname "$target_cfg")"
-    chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$target_cfg"
+    mkdir -p "$(dirname "$target_cfg")" || return 1
+    if [ -n "${XRAY_INSTALL_LOCK:-}" ] && [ -f "$target_cfg" ]; then
+        old=$(mktemp "$target_cfg.previous.XXXXXX") || return 1
+        cp -p "$target_cfg" "$old" || { rm -f "$old"; return 1; }
+        XRAY_INSTALL_BACKUP="$old"
+        XRAY_INSTALL_WAS_RUNNING=0
+        if is_systemd; then
+            systemctl is-active --quiet xray && XRAY_INSTALL_WAS_RUNNING=1
+        elif pgrep -x xray >/dev/null 2>&1; then
+            XRAY_INSTALL_WAS_RUNNING=1
+        fi
+    fi
+    next=$(mktemp "$target_cfg.new.XXXXXX") || return 1
+    install -m 600 "$tmp_cfg" "$next" && mv -f "$next" "$target_cfg" || { rm -f "$next"; return 1; }
 }
+
 
 install_ctl_script() {
     local script_name="$1"

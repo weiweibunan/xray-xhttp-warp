@@ -35,6 +35,7 @@ vision_build_share_uri() {
 }
 
 _vision_render() {
+    local source_cfg="${2:-$CONFIG}"
     jq --argjson port "$1" '
         .inbounds |= map(select(.tag != "vision-in"))
         | if $port == 0 then .
@@ -42,6 +43,9 @@ _vision_render() {
             (first(.inbounds[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in")
                 and .protocol == "vless" and .streamSettings.security == "tls"))
                 // error("需要原生 XHTTP 直连 TLS 节点，纯隧道模式不支持 Vision")) as $src
+            | if any(.inbounds[]; .port == $port and .tag != "xhttp-h3-in" and .tag != "hysteria2-in")
+                 or any(.outbounds[]?; .tag == "socks-warp" and .settings.port == $port)
+              then error("Vision TCP 端口冲突，请使用其他端口") else . end
             | $src.streamSettings.tlsSettings as $tls
             | if (($src.settings.clients[0].id // "") == "" or
                   ($tls.certificates[0].certificateFile // "") == "" or
@@ -54,10 +58,12 @@ _vision_render() {
                     minVersion:"1.3", certificates:$tls.certificates, rejectUnknownSni:($tls.rejectUnknownSni // false)
                 }}, sniffing:($src.sniffing // {enabled:false})
             }]
-          end' "$CONFIG"
+          end' "$source_cfg"
 }
 
-_vision_apply() (
+_vision_apply() { xm_config_locked _vision_apply_locked "$@"; }
+
+_vision_apply_locked() (
     local action="$1" port="${2:-0}" old dir cert running=0
     old=$(vision_port) || return 1
     if [ "$action" = disable ]; then
@@ -88,13 +94,7 @@ _vision_apply() (
         return 1
     }
     _core_was_xray_running && running=1
-    cp -p "$CONFIG" "$dir/previous" && mv -f "$dir/config.json" "$CONFIG" || return 1
-    if [ "$running" = 1 ] && ! restart_xray_only; then
-        mv -f "$dir/previous" "$CONFIG" || { trap - EXIT; echo "请手动恢复 $dir/previous" >&2; return 1; }
-        echo "重启失败，已恢复原配置" >&2
-        restart_xray_only || echo "请执行 xm status 检查服务" >&2
-        return 1
-    fi
+    xm_commit_config "$dir/config.json" || return 1
     if [ -n "$old" ] && [ "$old" != "$port" ]; then
         close_firewall_port_xm tcp "$old" || echo "请检查旧端口 $old 的防火墙规则" >&2
     fi

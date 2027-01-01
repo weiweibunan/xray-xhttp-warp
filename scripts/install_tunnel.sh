@@ -36,6 +36,7 @@ done
 
 require_root
 [ "$#" -gt 0 ] && parse_install_cli_args "$@"
+[ -z "${MIGRATE_VISION_PORT:-}" ] || { log_err "纯隧道模式不支持 Vision"; exit 1; }
 detect_arch
 
 WARP_CACHE_FILE="${WARP_CACHE_FILE:-/etc/xray/warp-tunnel.json}"
@@ -451,7 +452,8 @@ fi
 
 TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
-trap 'rm -rf "${TMP_CFG_DIR:-}"; cleanup_cf_bench_handoff_probe 2>/dev/null || true' EXIT
+trap 'install_config_finish failed || true; rm -rf "${TMP_CFG_DIR:-}"; cleanup_cf_bench_handoff_probe 2>/dev/null || true' EXIT
+install_config_begin || exit 1
 
 DNS_SERVERS_JSON=$(build_xray_dns_servers_json)
 XRAY_LOGLEVEL="${MIGRATE_LOGLEVEL:-${SAVED_LOGLEVEL:-error}}"
@@ -689,8 +691,12 @@ if is_systemd; then
 
     systemctl daemon-reload
     systemctl enable xray
+    XRAY_INSTALL_ACTIVATING=1
     systemctl restart xray
 
+    sleep 1
+    systemctl is-active --quiet xray || { log_err "Xray 启动失败"; exit 1; }
+    install_config_finish ok
     # Xray 本地源站 127.0.0.1:${LOCAL_PORT} 就绪后再执行 H2/H3 协议优选，并通过 handoff 探针实现零空窗切换
     resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
 
@@ -728,6 +734,7 @@ else
     printf '%s\n' "$$" > /etc/xray/.cf_maint.lock 2>/dev/null || true
 
     # 先仅重启 Xray 本地监听，保持旧 cloudflared（若有）在线直至测速第 2 轮 Make-Before-Break 接管
+    XRAY_INSTALL_ACTIVATING=1
     pkill -x xray 2>/dev/null || true
     for _i in $(seq 1 25); do
         ps -eo stat=,comm= 2>/dev/null | awk '$1 !~ /^Z/ && $2 == "xray" {f=1} END{exit !f}' || break
@@ -751,6 +758,9 @@ else
         _it_rotate_log_0600 /var/log/xray.log
         XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup /usr/local/bin/xray run -config /etc/xray/config.json </dev/null >>/var/log/xray.log 2>&1 &
     fi
+    sleep 1
+    pgrep -x xray >/dev/null || { log_err "Xray 启动失败"; exit 1; }
+    install_config_finish ok
 
     resolve_install_cf_tunnel_protocol "${CF_PROTO_CHOICE:-auto_bench}" "$CF_TOKEN" "$CF_DOMAIN"
 

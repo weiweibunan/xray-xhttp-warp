@@ -1939,6 +1939,49 @@ show_log() {
     fi
 }
 
+# Serialize the entire read/modify/write cycle. A nested writer shares the outer lock.
+xm_config_locked() (
+    if [ "${_xm_locked_config:-}" = "$CONFIG" ]; then
+        "$@"
+        return $?
+    fi
+    local _xm_locked_config="$CONFIG" lock="${CONFIG}.lock" fd
+    if command -v flock >/dev/null 2>&1; then
+        exec {fd}>"$lock" || return 1
+        flock -n "$fd" || { echo "配置正在更新，请稍后重试" >&2; return 1; }
+        # Do not let a restarted daemon inherit the lock.
+        (exec {fd}>&-; "$@")
+    else
+        mkdir "$lock.d" 2>/dev/null || { echo "配置正在更新，请稍后重试 ($lock.d)" >&2; return 1; }
+        trap 'rmdir "$lock.d" 2>/dev/null || true' EXIT
+        "$@"
+    fi
+)
+
+# Publish on the same filesystem, and retain the previous file through the restart.
+# Callers perform their own validation before invoking this helper.
+xm_commit_config() (
+    local candidate="$1" dir active=0
+    [ -s "$candidate" ] && [ -s "$CONFIG" ] || return 1
+    dir=$(mktemp -d "$(dirname "$CONFIG")/.xm-change.XXXXXX") || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    _core_was_xray_running && active=1
+    cp -p "$CONFIG" "$dir/previous" &&
+        install -m 600 "$candidate" "$dir/new" &&
+        mv -f "$dir/new" "$CONFIG" || { echo "配置写入失败" >&2; return 1; }
+    if [ "$active" = 1 ] && ! restart_xray_only; then
+        if ! mv -f "$dir/previous" "$CONFIG"; then
+            trap - EXIT
+            echo "回滚失败，备份保存在 $dir/previous" >&2
+            return 1
+        fi
+        echo "重启失败，已恢复原配置" >&2
+        restart_xray_only || echo "原服务未恢复，请执行 xm status 检查" >&2
+        return 1
+    fi
+)
+
+
 _core_was_xray_running() {
     if is_systemd; then
         systemctl is-active --quiet xray 2>/dev/null
@@ -1948,7 +1991,9 @@ _core_was_xray_running() {
     _core_is_xray_running_non_systemd
 }
 
-set_loglevel() {
+set_loglevel() { xm_config_locked set_loglevel_locked "$@"; }
+
+set_loglevel_locked() {
     case "${1:-}" in
         help|-h|--help)
             echo "用法: xm loglevel [error|warning|info|debug|none]"
@@ -1984,12 +2029,8 @@ set_loglevel() {
         sed -E "s/\"loglevel\"[[:space:]]*:[[:space:]]*\"[^\"]+\"/\"loglevel\": \"${target}\"/" "$CONFIG" > "$tmp_cfg"
     fi
     if [ ! -x "$XRAY_BIN" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; then
-        chmod 600 "$tmp_cfg"
-        mv -f "$tmp_cfg" "$CONFIG"
+        xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
         rm -rf "$tmp_dir"
-        if _core_was_xray_running; then
-            restart_xray_only
-        fi
         echo -e "${GREEN}✅ 日志级别已切换为: ${target}${PLAIN}"
     else
         rm -rf "$tmp_dir"
@@ -2018,7 +2059,9 @@ normalize_uuid_input() {
     return 1
 }
 
-reset_uuid() {
+reset_uuid() { xm_config_locked reset_uuid_locked "$@"; }
+
+reset_uuid_locked() {
     case "${1:-}" in
         help|-h|--help)
             echo "用法: xm uuid [自定义UUID]"
@@ -2114,12 +2157,8 @@ reset_uuid() {
             echo -e "${RED}❌ 新配置校验失败，已回滚！${PLAIN}"
             return 1
         fi
-        chmod 600 "$tmp_cfg"
-        mv -f "$tmp_cfg" "$CONFIG"
+        xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
         rm -rf "$tmp_dir"
-        if _core_was_xray_running; then
-            restart_xray_only
-        fi
         echo -e "${GREEN}✅ UUID 更换成功！新节点信息如下：${PLAIN}"
         show_info
     else

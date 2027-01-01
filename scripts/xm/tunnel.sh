@@ -1739,7 +1739,7 @@ _cf_sync_xhttp_tunnel_inbound() {
 
     if ! cmp -s "$tmp_cfg" "$CONFIG"; then
         chmod 600 "$tmp_cfg"
-        mv -f "$tmp_cfg" "$CONFIG"
+        mv -f "$tmp_cfg" "$CONFIG" || { rm -rf "$tmp_dir"; return 1; }
         _CF_XRAY_CFG_CHANGED=1
     fi
     rm -rf "$tmp_dir"
@@ -2228,7 +2228,9 @@ show_cf_tunnel_status() {
     echo -e "${BLUE}====================================================================${PLAIN}"
 }
 
-configure_cf_tunnel_flow() {
+configure_cf_tunnel_flow() { xm_config_locked configure_cf_tunnel_flow_locked "$@"; }
+
+configure_cf_tunnel_flow_locked() {
     local sub_cmd="${1:-enable}"
     [ $# -gt 0 ] && shift
     load_tunnel_meta
@@ -2470,7 +2472,9 @@ tunnel_print_help() {
 EOF
 }
 
-_cf_disable_optional_tunnel() {
+_cf_disable_optional_tunnel() { xm_config_locked _cf_disable_optional_tunnel_locked "$@"; }
+
+_cf_disable_optional_tunnel_locked() {
     local auto_yes=0 _a
     for _a in "$@"; do
         case "$_a" in
@@ -2514,8 +2518,7 @@ _cf_disable_optional_tunnel() {
         rm -rf "$tmp_dir"
         return 1
     fi
-    chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
 
     if is_systemd; then
@@ -2535,7 +2538,6 @@ _cf_disable_optional_tunnel() {
 
     rm -f "$TUNNEL_CONF" "$TUNNEL_ENV" "$CF_MAINT_LOCK" /var/log/cloudflared.log
     load_tunnel_meta
-    restart_xray_only || return 1
     echo -e "${GREEN}✅ 已关闭并移除 Cloudflare Tunnel 附加隧道，恢复纯标准原生 VPS 模式！${PLAIN}"
     show_info
 }

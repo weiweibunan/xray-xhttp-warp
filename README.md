@@ -149,7 +149,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm loglevel <级别>` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
 | `xm uuid [UUID]` | 更换或自定义 36 位 UUID 并自动同步入站路径 |
 | `xm tunnel` / `xm 8` | Cloudflare Tunnel 全功能管理：`enable\|disable`、`status`（实时 HA 连接数/边缘机房/QUIC RTT）、`proto [auto\|http2\|quic\|default]`（ABBA 双轮测速择优）、`cdn`（自定义/实测优选地址）、`ip-version [auto\|4\|6]`、`restart`、`log`、`update-core` |
-| `xm vision` / `xm 26` | 管理 VLESS + TCP (RAW) + TLS 1.3 + Vision 直连节点。用 `xm vision enable 9443` 启用或改端口，`status` 查看配置，`link` 导出链接，`disable` 关闭。沿用原生直连节点的证书、UUID 与分流，独立监听 TCP，默认 9443。请在云安全组放行该端口。变更会重启正在运行的 Xray。链接加入 `xm info` 和 `xm sub`，不经过 HTTP CDN，纯隧道模式不支持。 |
+| `xm vision` / `xm 26` | 安装时可指定 `--vision` 或 `--vision-port 9443`。管理 VLESS + TCP (RAW) + TLS 1.3 + Vision 直连节点。用 `xm vision enable 9443` 启用或改端口，`status` 查看配置，`link` 导出链接，`disable` 关闭。沿用原生直连节点的证书、UUID 与分流，独立监听 TCP，默认 9443。请在云安全组放行该端口。变更会重启正在运行的 Xray。链接加入 `xm info` 和 `xm sub`，不经过 HTTP CDN，纯隧道模式不支持。 |
 | `xm hy2` / `xm 20` | Hysteria2 QUIC 节点管理：`enable\|disable`、`cc` (`standard\|conservative\|aggressive\|reno\|brutal UP/DOWN`)、`hop <on\|off\|20000-20999\|heal>`（实时核验内核 NAT 规则防假绿灯，联动持久化 `nftables` 放行）、**`xm hy2 test [--fix]`**（构建匹配沙箱配置执行本地真 QUIC 握手与跳跃自检） |
 | `xm ech` / `xm 21` | TLS ECH (加密 SNI) 独立三开关（`direct` / `hy2` / `cdn`）、密钥轮换 `rotate` 与 **`xm ech test [--build-only <文件>]`** RFC 9849 HPKE (`echForceQuery: "full"`) 正向 RTT + 同外层 SNI 错公钥密码学拦截 + DoH Type65 自检 |
 | `xm cert` / `xm 14` | SSL 与 6 天短期裸 IP 证书管理：`status` 查看、`issue` 申请/更换（动态同步全入站 `rejectUnknownSni`）、`renew` 强制续期及 6 小时 `xray-cert-renew.timer`/Cron 无人值守续期 |
@@ -158,11 +158,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm route` / `xm 19` | **Xray 分流规则、命中模拟器与一键场景预设**：<br>• `add` / `combo` / `del [--yes]` / `move` / `strategy` / `stack`：管理 `v6v4` / `v6` / `v4` / `direct` / `block` 规则与多源协议栈自适应校准<br>• **`xm route test <域名\|IP\|URL> [--port P] [--net tcp\|udp] [--proto 协议] [--in 入站tag]`**：按真实优先级逐条模拟域名、精确 IPv4/IPv6 CIDR、端口、协议与 `domainStrategy` 二次解析命中序号 `[Rule #N] -> outboundTag`<br>• **`xm route preset [list\|ai\|streaming\|anti-bt\|cn-direct\|global-warp\|default] [--yes]`**：一键应用 AI 全家桶、流媒体解锁、屏蔽 BT 防封机、大陆直连、全局 WARP 隐藏源站 IP 或恢复出厂默认 |
 | `xm update-core` / `xm update-cloudflared` | `.dgst` / SHA256 严格摘要校验升级 Xray 6 架构内核与 `cloudflared`（同目录防 `/tmp noexec` 预检，启动异常自动原子回退旧内核并恢复在线） |
 | `xm update-geo` / `xm geo-cron` | `.sha256sum` 校验原子更新 `geosite.dat` / `geoip.dat`（校验或重载失败自动回退旧库，日志超限自动裁剪）及定时自动更新管理 |
-| `xm update-script` / `xm 16` | 在线热更新 `xm` 主入口与模块化组件 |
+| `xm update-script` / `xm 16` | 默认从同一份 GitHub 源码包更新主入口和模块，按目标版本的模块清单校验。用新版更新器成功更新一次后，可用 `xm update-script --rollback` 离线切回上一套脚本。仅回退管理脚本，不更改节点配置和内核。 |
 | `xm reinstall [-y]` / `xm 17` | 保持全部现有参数与证书无损重建配置结构 |
-| `xm migrate [选项]` / `xm 23` | 导出完整明文跨机迁移/重装命令 |
+| `xm migrate [选项]` / `xm 23` | 导出明文跨机迁移/重装命令。已启用的 Vision 会带上 `--vision --vision-port <端口>`，目标机遇到 TCP 端口冲突时会中止。 |
 | `xm test` / `xm 11` | 校验 `/etc/xray/config.json` 语法正确性 |
-| `xm uninstall` / `xm 24` | 彻底卸载服务、持久化防火墙规则与组件（默认保留证书防限频，安全保留外部非托管 `cloudflared`） |
+| `xm uninstall` / `xm 24` | 卸载 Xray 和本项目管理的隧道组件。默认保留 WARP、证书和 acme.sh，包括 `--yes` 模式。`--purge-cert` 仅删除项目的证书文件，`--purge-warp` 会清理系统 WARP 客户端与注册信息，其他服务也可能受到影响。 |
 
 ### 2. 集成双引擎 WARP 子命令 (`xm warp` / `xm 15` / 兼容 `warp`)
 

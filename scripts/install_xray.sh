@@ -188,6 +188,17 @@ fi
 PORT_XC="${OPT_PORT_XC:-${MIGRATE_PORT_XC:-${SAVED_PORT_XC:-443}}}"
 resolve_free_port tcp "$PORT_XC" "TCP" "如 2053/2083/2096" || exit 1
 PORT_XC="$RESOLVED_PORT"
+VISION_PORT="${MIGRATE_VISION_PORT:-}"
+if [ -z "$VISION_PORT" ] && [ -f "$XRAY_CONFIG" ]; then
+    VISION_PORT=$(jq -r '.inbounds[]? | select(.tag=="vision-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null || true)
+fi
+if [ -n "$VISION_PORT" ]; then
+    if ! [[ "$VISION_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( VISION_PORT > 65535 )) ||
+       [ "$VISION_PORT" = "$PORT_XC" ] || check_port_conflict tcp "$VISION_PORT" >/dev/null; then
+        log_err "Vision 端口无效或冲突 ($VISION_PORT/tcp)，请用 --vision-port 指定其他端口"
+        exit 1
+    fi
+fi
 
 _REQ_HY2_PORT="${OPT_HY2_PORT:-${MIGRATE_HY2_PORT:-${SAVED_HY2_PORT:-}}}"
 if [ -n "${OPT_PORT_H3:-}" ]; then
@@ -688,7 +699,8 @@ fi
 log_ok ">>> [XRAY 4/5] 生成并校验 /etc/xray/config.json 配置文件..."
 TMP_CFG_DIR=$(mktemp -d)
 TMP_CFG="${TMP_CFG_DIR}/config.json"
-trap 'rm -rf "${TMP_CFG_DIR:-}"; cleanup_cf_bench_handoff_probe 2>/dev/null || true' EXIT
+trap 'install_config_finish failed || true; rm -rf "${TMP_CFG_DIR:-}"; cleanup_cf_bench_handoff_probe 2>/dev/null || true' EXIT
+install_config_begin || exit 1
 
 DNS_SERVERS_JSON=$(build_xray_dns_servers_json)
 LISTEN_ADDR=$(get_xray_listen_addr)
@@ -1090,6 +1102,17 @@ if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
 else
     merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "native" "$PORT_H3" "$CERT" "$KEY"
 fi
+if [ -n "${MIGRATE_VISION_PORT:-}" ] || { [ "${MIGRATE_CLI_MODE:-0}" = 1 ] && [ -n "$VISION_PORT" ]; }; then
+    vision_module="$SCRIPT_DIR/xm/vision.sh"
+    if [ ! -f "$vision_module" ]; then
+        vision_module="$TMP_CFG_DIR/vision.sh"
+        fetch_to_file "$vision_module" "$REPO_URL/scripts/xm/vision.sh" || exit 1
+    fi
+    # shellcheck disable=SC1090
+    . "$vision_module"
+    _vision_render "$VISION_PORT" "$TMP_CFG" > "$TMP_CFG_DIR/vision.json" || exit 1
+    mv -f "$TMP_CFG_DIR/vision.json" "$TMP_CFG"
+fi
 adapt_xray_config_to_host_stack "$TMP_CFG"
 atomic_write_xray_config "$TMP_CFG" "$XRAY_CONFIG"
 if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
@@ -1210,6 +1233,7 @@ if is_systemd; then
 
     systemctl daemon-reload
     systemctl enable xray
+    XRAY_INSTALL_ACTIVATING=1
     systemctl restart xray
     sleep 1
     if ! systemctl is-active --quiet xray; then
@@ -1217,6 +1241,7 @@ if is_systemd; then
         journalctl -u xray -n 15 --no-pager || true
         exit 1
     fi
+    install_config_finish ok
 
     if [ "$OPT_CF_TUNNEL" = "true" ]; then
         # Xray 本地源站 127.0.0.1:${LOCAL_PORT} 就绪后再执行双模式协议测速优选并无缝交接至生产 cloudflared 服务
@@ -1267,6 +1292,7 @@ else
         command -v rc-update >/dev/null 2>&1 && rc-update add xray default >/dev/null 2>&1 || true
     fi
 
+    XRAY_INSTALL_ACTIVATING=1
     _XRAY_STARTED_BY_OPENRC=0
     if [ "$_HAS_OPENRC_BIN" -eq 1 ] && command -v rc-service >/dev/null 2>&1; then
         if rc-service xray restart >/dev/null 2>&1; then
@@ -1283,8 +1309,10 @@ else
         sleep 0.1
         _ix_rotate_log_0600 /var/log/xray.log
         XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" nohup "$XRAY_BIN" run -config "$XRAY_CONFIG" </dev/null >>/var/log/xray.log 2>&1 &
-        sleep 1
     fi
+    sleep 1
+    pgrep -x xray >/dev/null || { log_err "Xray 启动失败"; exit 1; }
+    install_config_finish ok
 
     if [ "$OPT_CF_TUNNEL" = "true" ]; then
         CF_METRICS_PORT=$(pick_free_cf_metrics_port_common "${CF_METRICS_PORT:-43121}")

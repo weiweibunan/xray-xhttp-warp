@@ -482,16 +482,19 @@ cleanup_autostart_hooks() {
 }
 
 uninstall_xray() {
-    local auto_yes=0 purge_cert=0 keep_warp=0 _arg confirm=""
+    local auto_yes=0 purge_cert=0 keep_warp=1 _arg confirm=""
     for _arg in "$@"; do
         case "$_arg" in
             help|-h|--help)
-                echo "用法: xm uninstall [--yes|-y] [--purge-cert] [--keep-warp]"
+                echo "用法: xm uninstall [--yes|-y] [--purge-cert] [--purge-warp | --keep-warp]"
+                echo "默认保留 WARP 和证书。--purge-cert 只删除项目证书文件，--purge-warp 会删除系统 WARP 客户端和注册信息。"
                 return 0
                 ;;
             --yes|-y) auto_yes=1 ;;
             --purge-cert) purge_cert=1 ;;
             --keep-warp) keep_warp=1 ;;
+            --purge-warp) keep_warp=0 ;;
+            *) echo "未知卸载参数 $_arg" >&2; return 1 ;;
         esac
     done
 
@@ -601,8 +604,10 @@ uninstall_xray() {
     else
         echo -e "${CYAN}ℹ️ 检测到非 xm 托管的外部 cloudflared 服务，已安全保留。${PLAIN}"
     fi
-    [ -L /usr/local/bin/warp ] && rm -f /usr/local/bin/warp
-    [ -L /usr/bin/warp ] && rm -f /usr/bin/warp
+    local warp_link
+    for warp_link in /usr/local/bin/warp /usr/bin/warp; do
+        if [ "$(readlink "$warp_link" 2>/dev/null)" = /usr/local/bin/xm ]; then rm -f "$warp_link"; fi
+    done
 
     if [ "$keep_warp" -ne 1 ]; then
         local has_warp=0
@@ -615,8 +620,8 @@ uninstall_xray() {
             local purge_warp=1
             if [ "$auto_yes" -ne 1 ]; then
                 local rm_warp=""
-                read_tty -r -p "检测到 Cloudflare 官方 WARP 客户端 (warp-svc)，是否一并卸载清理？[Y/n]: " rm_warp || rm_warp="n"
-                [[ "$rm_warp" == "n" || "$rm_warp" == "N" ]] && purge_warp=0
+                read_tty -r -p "检测到 Cloudflare 官方 WARP 客户端 (warp-svc)，是否删除系统 WARP 及其注册信息？[y/N]: " rm_warp || rm_warp="n"
+                [[ "$rm_warp" == "y" || "$rm_warp" == "Y" ]] || purge_warp=0
             fi
             if [ "$purge_warp" -eq 1 ]; then
                 if command -v warp-cli >/dev/null 2>&1; then
@@ -631,7 +636,6 @@ uninstall_xray() {
                 if command -v apt-get >/dev/null 2>&1; then
                     command -v apt-mark >/dev/null 2>&1 && apt-mark unhold cloudflare-warp >/dev/null 2>&1 || true
                     DEBIAN_FRONTEND=noninteractive apt-get purge -y cloudflare-warp 2>/dev/null || true
-                    DEBIAN_FRONTEND=noninteractive apt-get autoremove -y 2>/dev/null || true
                 fi
                 rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
                       /etc/apt/sources.list.d/cloudflare-client.list \
@@ -643,117 +647,165 @@ uninstall_xray() {
         fi
     fi
 
-    local _sudo_acme_u=""
-    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ -d "/home/${SUDO_USER}/.acme.sh" ]; then
-        _sudo_acme_u="/home/${SUDO_USER}/.acme.sh"
+    # Only remove this project's renewal job. Shared acme.sh accounts stay intact.
+    if command -v crontab >/dev/null 2>&1; then
+        local existing_jobs filtered_jobs
+        if existing_jobs=$(crontab -l 2>/dev/null) && [[ "$existing_jobs" == *"# xray-cert-renew"* ]]; then
+            filtered_jobs=$(printf '%s\n' "$existing_jobs" | grep -vF '# xray-cert-renew' || true)
+            printf '%s\n' "$filtered_jobs" | crontab - || echo "证书定时任务清理失败" >&2
+        fi
     fi
-    if [ -d /etc/xray/cert ] || [ -x /root/.acme.sh/acme.sh ] || [ -d /root/.acme.sh ] || [ -n "$_sudo_acme_u" ]; then
-        if [ "$auto_yes" -ne 1 ]; then
-            local rm_cert=""
-            read_tty -r -p "检测到 SSL 证书 (/etc/xray/cert) 或 acme.sh，是否一并卸载清理？[y/N] (默认回车保留，防重装限频): " rm_cert || rm_cert="n"
-            [[ "$rm_cert" == "y" || "$rm_cert" == "Y" ]] && purge_cert=1
-        fi
-        if [ "$purge_cert" -eq 1 ]; then
-            rm -rf /etc/xray/cert
-            rmdir /etc/xray 2>/dev/null || true
-            [ -x /root/.acme.sh/acme.sh ] && /root/.acme.sh/acme.sh --uninstall --home /root/.acme.sh >/dev/null 2>&1 || true
-            rm -rf /root/.acme.sh
-            if [ -n "$_sudo_acme_u" ]; then
-                [ -x "${_sudo_acme_u}/acme.sh" ] && "${_sudo_acme_u}/acme.sh" --uninstall --home "$_sudo_acme_u" >/dev/null 2>&1 || true
-                rm -rf "$_sudo_acme_u"
-            fi
-            if command -v crontab >/dev/null 2>&1; then
-                local _c_ex _c_fl
-                _c_ex=$(crontab -l 2>/dev/null || true)
-                if printf '%s\n' "$_c_ex" | grep -qF "# xray-cert-renew"; then
-                    _c_fl=$(printf '%s\n' "$_c_ex" | grep -vF "# xray-cert-renew" || true)
-                    if [ -n "$_c_fl" ]; then
-                        printf '%s\n' "$_c_fl" | crontab - 2>/dev/null || true
-                    else
-                        crontab -r 2>/dev/null || true
-                    fi
-                fi
-            fi
-            echo -e "${YELLOW}🗑️ 已一并卸载清理 SSL 证书与 acme.sh。${PLAIN}"
-        elif [ "$auto_yes" -ne 1 ]; then
-            echo -e "${CYAN}ℹ️ 已保留 SSL 证书 (/etc/xray/cert) 与 acme.sh 续期配置（下次安装可直接复用）。${PLAIN}"
-        fi
+    if [ "$purge_cert" = 1 ]; then
+        rm -f /etc/xray/cert/cert.crt /etc/xray/cert/private.key /etc/xray/cert/hy2_self.crt /etc/xray/cert/hy2_self.key
+        rmdir /etc/xray/cert /etc/xray 2>/dev/null || true
+        echo "已清理项目证书，保留共享 acme.sh"
     fi
 
     echo -e "${GREEN}✅ 服务及管理组件已彻底清理卸载干净！${PLAIN}"
     [ "$auto_yes" -eq 1 ] || exit 0
 }
 
+# Read the target entry point as data. Never source a downloaded script to discover modules.
+_xm_target_modules() {
+    local list
+    list=$(sed -nE 's/^XM_MODULES=\(([a-zA-Z0-9_ -]+)\)$/\1/p' "$1")
+    [[ " $list " == *" core "* && " $list " == *" system "* && "$list" != *$'\n'* ]] || return 1
+    printf '%s\n' "$list"
+}
+
+_xm_check_release() {
+    local root="$1" list name file
+    local -a modules
+    list=$(_xm_target_modules "$root/scripts/xm_ctl.sh") || return 1
+    read -r -a modules <<< "$list"
+    for name in xm_ctl common install_cert "${modules[@]/#/xm/}"; do
+        file="$root/scripts/$name.sh"
+        [ -s "$file" ] && bash -n "$file" || { echo "模块缺失或语法错误 $name" >&2; return 1; }
+    done
+}
+
+# One archive keeps the entry point, modules, installer and templates on the same revision.
+_xm_stage_release() {
+    local root="$1" repo="${2%/}" list name
+    local -a modules
+    mkdir -p "$root/scripts/xm" || return 1
+    if [ "$repo" = "https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main" ]; then
+        curl -fsSL --connect-timeout 15 --retry 3 \
+            "https://codeload.github.com/weiweibunan/xray-xhttp-warp/tar.gz/refs/heads/main" \
+            -o "$root/release.tgz" || return 1
+        tar -xzf "$root/release.tgz" --strip-components=1 -C "$root" || return 1
+    else
+        # Retain support for custom raw mirrors, including immutable commit URLs.
+        curl -fsSL --connect-timeout 15 --retry 3 "$repo/scripts/xm_ctl.sh" -o "$root/scripts/xm_ctl.sh" || return 1
+        list=$(_xm_target_modules "$root/scripts/xm_ctl.sh") || return 1
+        read -r -a modules <<< "$list"
+        for name in common install_cert "${modules[@]/#/xm/}"; do
+            curl -fsSL --connect-timeout 15 --retry 3 "$repo/scripts/$name.sh" -o "$root/scripts/$name.sh" || return 1
+        done
+        if [ "${3:-}" = reinstall ]; then
+            for name in install scripts/install_xray scripts/install_tunnel scripts/install_warp; do
+                curl -fsSL --connect-timeout 15 --retry 3 "$repo/$name.sh" -o "$root/$name.sh" || return 1
+            done
+        fi
+    fi
+    _xm_check_release "$root"
+}
+
+# Stage on each target filesystem; publish the entry point last. Preserve a local rollback copy.
+_xm_publish_release() (
+    local root="$1" target="$2" cli="$3" stage next file mode list
+    local -a modules changed=()
+    _xm_check_release "$root" || return 1
+    list=$(_xm_target_modules "$root/scripts/xm_ctl.sh") || return 1
+    read -r -a modules <<< "$list"
+    mkdir -p "$target" "$(dirname "$cli")" || return 1
+    stage=$(mktemp -d "$target/.update.XXXXXX") || return 1
+    next=$(mktemp "$cli.XXXXXX") || { rmdir "$stage"; return 1; }
+    local done_update=0
+    _xm_finish_publish() {
+        local f failed=0
+        if [ "$done_update" = 0 ]; then
+            for f in "${changed[@]}"; do
+                if [ -f "$stage/old/$f" ]; then
+                    mv -f "$stage/old/$f" "$target/$f" || failed=1
+                else
+                    rm -f "$target/$f" || failed=1
+                fi
+            done
+        fi
+        rm -f "$next"
+        if [ "$failed" = 0 ]; then rm -rf -- "$stage"; else echo "请检查备份 $stage/old" >&2; fi
+    }
+    trap '_xm_finish_publish' EXIT
+    mkdir "$stage/old" || return 1
+    install -m 755 "$root/scripts/xm_ctl.sh" "$next" || return 1
+    for file in "${modules[@]}" common install_cert; do
+        mode=644
+        if [ "$file" = common ] || [ "$file" = install_cert ]; then
+            [ "$file" != install_cert ] || mode=755
+            install -m "$mode" "$root/scripts/$file.sh" "$stage/$file.sh" || return 1
+        else
+            install -m 644 "$root/scripts/xm/$file.sh" "$stage/$file.sh" || return 1
+        fi
+    done
+    for file in "$target"/*.sh; do
+        [ ! -f "$file" ] || cp -p "$file" "$stage/old/" || return 1
+    done
+    if [ -f "$cli" ]; then cp -p "$cli" "$stage/old/xm" || return 1; fi
+    for file in "$stage"/*.sh; do
+        file=${file##*/}
+        changed+=("$file")
+        mv -f "$stage/$file" "$target/$file" || return 1
+    done
+    mv -f "$next" "$cli" || return 1
+    done_update=1
+    if [ -f "$stage/old/xm" ]; then
+        rm -rf -- "$target/.previous"
+        mv "$stage/old" "$target/.previous" || echo "更新已完成，但旧版本备份保存失败" >&2
+    fi
+)
+
+_xm_update_files() (
+    local repo="$1" target="$2" cli="$3" action="$4" tmp file
+    tmp=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    if [ "$action" = --rollback ]; then
+        mkdir -p "$tmp/scripts/xm" || return 1
+        cp "$target/.previous/xm" "$tmp/scripts/xm_ctl.sh" || return 1
+        for file in "$target/.previous/"*.sh; do
+            case "${file##*/}" in
+                common.sh|install_cert.sh) cp "$file" "$tmp/scripts/" || return 1 ;;
+                *) cp "$file" "$tmp/scripts/xm/" || return 1 ;;
+            esac
+        done
+    else
+        _xm_stage_release "$tmp" "$repo" || return 1
+    fi
+    _xm_publish_release "$tmp" "$target" "$cli"
+)
+
 update_xm_script() {
-    local from_menu="${1:-0}"
-    [ $# -gt 0 ] && shift
-    local _uarg
-    for _uarg in "$@"; do
-        case "$_uarg" in
-            help|-h|--help)
-                echo "用法: xm update-script"
-                return 0
-                ;;
-        esac
-    done
-    local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
-    local target_mod_dir="${XM_LIB_DIR:-/usr/local/lib/xm}"
-    local tmp_dir _cb _m
-    tmp_dir=$(mktemp -d /tmp/xm-update.XXXXXX)
-    mkdir -p "${tmp_dir}/xm"
-    [[ "$repo_url" == http://* || "$repo_url" == https://* ]] && _cb="?_ts=$(date +%s)" || _cb=""
-
-    echo -e "${CYAN}>>> 正在从 GitHub 拉取最新版 xm 主入口与模块化组件 (${repo_url})...${PLAIN}"
-    if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/xm_ctl.sh${_cb}" -o "${tmp_dir}/xm_ctl.sh"; then
-        rm -rf "$tmp_dir"
-        echo -e "${RED}❌ 下载最新版 xm_ctl.sh 失败，请检查网络连接！${PLAIN}"
+    local from_menu="${1:-0}" repo="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
+    local target="${XM_LIB_DIR:-/usr/local/lib/xm}"
+    [ $# -eq 0 ] || shift
+    case "${1:-}" in
+        help|-h|--help) echo "用法: xm update-script [--rollback]"; return 0 ;;
+        ""|--rollback) ;;
+        *) echo "不支持的更新选项" >&2; return 1 ;;
+    esac
+    mkdir -p "$target" || return 1
+    if ! CONFIG="$target/.update" xm_config_locked _xm_update_files "$repo" "$target" /usr/local/bin/xm "${1:-}"; then
+        echo "xm 更新或回退失败，请检查下载、模块及备份" >&2
         return 1
     fi
-    if ! bash -n "${tmp_dir}/xm_ctl.sh" 2>/dev/null || ! grep -q "Xray 统一综合管理控制台" "${tmp_dir}/xm_ctl.sh"; then
-        rm -rf "$tmp_dir"
-        echo -e "${RED}❌ 下载的 xm_ctl.sh 校验无效，已放弃覆盖！${PLAIN}"
-        return 1
-    fi
-
-    local mod_list=("${XM_MODULES[@]}")
-    [ "${#mod_list[@]}" -eq 0 ] && mod_list=(core tunnel hy2 ech geo_core route warp system ssh vision)
-    for _m in "${mod_list[@]}"; do
-        if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/xm/${_m}.sh${_cb}" -o "${tmp_dir}/xm/${_m}.sh"; then
-            rm -rf "$tmp_dir"
-            echo -e "${RED}❌ 下载模块 scripts/xm/${_m}.sh 失败，已安全中止更新（现有脚本不受影响）！${PLAIN}"
-            return 1
-        fi
-        if ! bash -n "${tmp_dir}/xm/${_m}.sh" 2>/dev/null; then
-            rm -rf "$tmp_dir"
-            echo -e "${RED}❌ 模块 scripts/xm/${_m}.sh 语法校验失败，已安全中止更新！${PLAIN}"
-            return 1
-        fi
-    done
-
-    mkdir -p "$target_mod_dir" /usr/local/bin
-    for _m in "${mod_list[@]}"; do
-        install -m 644 "${tmp_dir}/xm/${_m}.sh" "${target_mod_dir}/${_m}.sh"
-    done
-    local _aux _aux_mode
-    for _aux in common.sh install_cert.sh; do
-        [ "$_aux" = "install_cert.sh" ] && _aux_mode="755" || _aux_mode="644"
-        if curl -fsSL --connect-timeout 15 --retry 2 "${repo_url}/scripts/${_aux}${_cb}" -o "${tmp_dir}/${_aux}" 2>/dev/null && \
-           [ -s "${tmp_dir}/${_aux}" ] && bash -n "${tmp_dir}/${_aux}" 2>/dev/null; then
-            install -m "$_aux_mode" "${tmp_dir}/${_aux}" "${target_mod_dir}/${_aux}"
-        fi
-    done
-    install -m 755 "${tmp_dir}/xm_ctl.sh" /usr/local/bin/xm
-    rm -rf "$tmp_dir"
     ln -sf /usr/local/bin/xm /usr/bin/xm 2>/dev/null || true
     ln -sf /usr/local/bin/xm /usr/local/bin/warp 2>/dev/null || true
     ln -sf /usr/local/bin/xm /usr/bin/warp 2>/dev/null || true
-
-    echo -e "${GREEN}✅ xm 管理脚本及 ${#mod_list[@]} 个子模块已更新到最新版！（节点与运行配置保持不变）${PLAIN}"
-    if [ "$from_menu" = "1" ]; then
-        sleep 1
-        exec /usr/local/bin/xm
-    fi
+    echo "xm 脚本及模块已切换，节点配置保持不变"
+    if [ "$from_menu" = 1 ]; then exec /usr/local/bin/xm; fi
+    return 0
 }
+
 
 reinstall_keep_params() {
     local from_menu="0"
@@ -841,9 +893,7 @@ reinstall_keep_params() {
     fi
 
     local repo_url="${REPO_URL:-https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/main}"
-    local stage_dir rc=0 s _m
-    local mod_list=("${XM_MODULES[@]}")
-    [ "${#mod_list[@]}" -eq 0 ] && mod_list=(core tunnel hy2 ech geo_core route warp system ssh vision)
+    local stage_dir rc=0 s
     stage_dir=$(mktemp -d /tmp/xm-reinstall.XXXXXX)
     mkdir -p "${stage_dir}/scripts/xm"
 
@@ -855,33 +905,15 @@ reinstall_keep_params() {
         fi
     else
         echo -e "${CYAN}>>> 正在从 GitHub 拉取最新安装组件 (${repo_url})...${PLAIN}"
-        local req_scripts=("common.sh" "xm_ctl.sh")
-        if [ "$TUNNEL_MODE" = "1" ]; then
-            req_scripts+=("install_tunnel.sh")
-        else
-            req_scripts+=("install_warp.sh" "install_xray.sh" "install_cert.sh")
-        fi
-        local _cb=""
-        [[ "$repo_url" == http://* || "$repo_url" == https://* ]] && _cb="?_ts=$(date +%s)"
-        if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/install.sh${_cb}" -o "${stage_dir}/install.sh"; then
+        if ! _xm_stage_release "$stage_dir" "$repo_url" reinstall; then
             rm -rf "$stage_dir"
-            echo -e "${RED}❌ 下载 install.sh 失败，已中止重装（当前运行服务不受影响）！${PLAIN}"
+            echo "目标版本不完整，已中止重装" >&2
             return 1
         fi
-        for s in "${req_scripts[@]}"; do
-            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/${s}${_cb}" -o "${stage_dir}/scripts/${s}"; then
-                rm -rf "$stage_dir"
-                echo -e "${RED}❌ 下载 scripts/${s} 失败，已中止重装（当前运行服务不受影响）！${PLAIN}"
-                return 1
-            fi
-        done
-        for _m in "${mod_list[@]}"; do
-            if ! curl -fsSL --connect-timeout 15 --retry 3 "${repo_url}/scripts/xm/${_m}.sh${_cb}" -o "${stage_dir}/scripts/xm/${_m}.sh"; then
-                rm -rf "$stage_dir"
-                echo -e "${RED}❌ 下载 scripts/xm/${_m}.sh 失败，已中止重装（当前运行服务不受影响）！${PLAIN}"
-                return 1
-            fi
-        done
+    fi
+    if ! _xm_check_release "$stage_dir"; then
+        rm -rf "$stage_dir"
+        return 1
     fi
 
     for s in "${stage_dir}/install.sh" "${stage_dir}"/scripts/*.sh "${stage_dir}"/scripts/xm/*.sh; do
@@ -1005,6 +1037,7 @@ export_migrate_command() {
     fi
 
     local -a cmd_groups=()
+    local vision_tcp=""
     local has_hy2=0 hy2_port="" hy2_auth="" hy2_obfs="" hy2_cc="" hy2_bbr_prof="" hy2_b_up="" hy2_b_down="" hy2_brutal_pair="" hy2_cc_badge="BBR:standard" hy2_hop_range="" hy2_ech_keys="" dir_ech_keys=""
     local has_opt_cf=0 has_custom_route=0 route_b64="" route_ds="AsIs" route_cnt=0
 
@@ -1164,6 +1197,11 @@ export_migrate_command() {
         cmd_groups+=("--uuid $(xm_shell_quote "$uuid")")
         cmd_groups+=("--port-xc ${port_xc} --path-xc $(xm_shell_quote "$path_xc")")
         cmd_groups+=("--port-h3 ${port_h3} --path-h3 $(xm_shell_quote "$path_h3")")
+        vision_tcp=$(jq -r '.inbounds[]? | select(.tag=="vision-in") | .port' "$CONFIG" | tr -d '\r')
+        if [ -n "$vision_tcp" ]; then
+            [[ "$vision_tcp" =~ ^[1-9][0-9]{0,4}$ ]] && (( vision_tcp <= 65535 )) || return 1
+            cmd_groups+=("--vision --vision-port ${vision_tcp}")
+        fi
 
         if [ -n "$dir_ech_keys" ] && [ "$DIRECT_ECH_DISABLED" != "1" ]; then
             cmd_groups+=("--ech-keys $(xm_shell_quote "$dir_ech_keys")")
@@ -1290,6 +1328,7 @@ export_migrate_command() {
         [ -n "$masked_lic" ] && echo -e "  WARP+ 许可证 : ${GREEN}已包含 (${masked_lic})${PLAIN}"
     else
         echo -e "  证书策略     : $([ "$reissue_cert" -eq 1 ] && echo "${YELLOW}重新申请证书 (--reissue-cert: 弹出证书菜单，签完自动完成后续安装)${PLAIN}" || echo "${GREEN}优先复用现有证书 (--keep-cert)${PLAIN}")"
+        [ -z "$vision_tcp" ] || echo "  Vision TCP    : $vision_tcp"
         echo -e "  XHTTP 端口   : ${CYAN}TCP/CDN=${port_xc}, H3/UDP=${port_h3}${PLAIN}"
         echo -e "  TLS ECH 密钥 : $([ -n "$dir_ech_keys" ] && [ "$DIRECT_ECH_DISABLED" != "1" ] && echo "${GREEN}已原样保留直连密钥对${PLAIN}" || echo "${YELLOW}直连已关闭${PLAIN}") | 优选: $([ "$CF_ECH_ENABLED" = "1" ] && echo "${GREEN}开启${PLAIN}" || echo "${YELLOW}关闭${PLAIN}")"
         if [ "$has_hy2" -eq 1 ]; then
@@ -1537,7 +1576,9 @@ cert_show_status() {
     echo -e "${BLUE}==================================================${PLAIN}"
 }
 
-cert_apply_to_config() {
+cert_apply_to_config() { xm_config_locked cert_apply_to_config_locked "$@"; }
+
+cert_apply_to_config_locked() {
     local etc_dir only_warp_mode=0 _x_unit_chk="${XM_SYSTEMD_UNIT_DIR:-${XM_SYSTEMD_DIR:-/etc/systemd/system}}/xray.service"
     etc_dir=$(_xm_etc_dir)
     if [ ! -f "$CONFIG" ] && command -v warp-cli >/dev/null 2>&1 && \
@@ -1585,11 +1626,9 @@ cert_apply_to_config() {
             )
         ' "$CONFIG" > "$tmp_cfg" 2>/dev/null && \
            { [ ! -x "${XRAY_BIN:-}" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; }; then
-            chmod 600 "$tmp_cfg" 2>/dev/null || true
-            mv -f "$tmp_cfg" "$CONFIG"
+            xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
             rm -rf "$tmp_dir"
             if [ "$no_reload" != "1" ]; then
-                declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only
                 declare -F show_info >/dev/null 2>&1 && show_info
             fi
             return 0
@@ -1615,7 +1654,7 @@ _cert_run_subcommand() {
                 return 1
             fi
             _system_ensure_cert_renew_timer "" "$acme_bin" >/dev/null 2>&1 || true
-            "$acme_bin" --cron --home "$(dirname "$acme_bin")" --force || "$acme_bin" --cron --force
+            "$acme_bin" --cron --home "$(dirname "$acme_bin")" --force || "$acme_bin" --cron --force || return 1
             if { is_systemd && systemctl is-active --quiet xray 2>/dev/null; } || { declare -F is_proc_alive >/dev/null 2>&1 && is_proc_alive xray; }; then
                 declare -F restart_xray_only >/dev/null 2>&1 && restart_xray_only
             fi
@@ -1642,7 +1681,7 @@ _cert_run_subcommand() {
             fi
             bash "$cert_runner" "$sub" || rc=$?
             [ -n "$tmp_dir" ] && rm -rf "$tmp_dir"
-            [ "$rc" -eq 0 ] && cert_apply_to_config
+            if [ "$rc" -eq 0 ]; then cert_apply_to_config || return 1; fi
             return "$rc"
             ;;
         *)
@@ -2048,7 +2087,9 @@ _doctor_check_ech_parity() {
     return 0
 }
 
-_doctor_fix_ech_parity() {
+_doctor_fix_ech_parity() { xm_config_locked _doctor_fix_ech_parity_locked "$@"; }
+
+_doctor_fix_ech_parity_locked() {
     [ "${TUNNEL_MODE:-0}" = "1" ] && return 0
     [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 1
 
@@ -2120,8 +2161,7 @@ _doctor_fix_ech_parity() {
         )
     ' "$CONFIG" > "$tmp_cfg" 2>/dev/null && \
        { [ ! -x "${XRAY_BIN:-}" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; }; then
-        chmod 600 "$tmp_cfg" 2>/dev/null || true
-        mv -f "$tmp_cfg" "$CONFIG"
+        xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
         rm -rf "$tmp_dir"
         return 0
     fi
@@ -2718,7 +2758,7 @@ manage_doctor() {
                 if [ "$do_fix" -eq 1 ]; then
                     if cert_apply_to_config "$cert4" "$key4" 1 >/dev/null 2>&1 && sni_msg4=$(_doctor_check_sni_sync "$cert4"); then
                         sni_desync4=0
-                        need_reload4=1
+                        need_reload4=0
                         fx4="true"
                     fi
                 fi
@@ -2730,7 +2770,7 @@ manage_doctor() {
                 if [ "$do_fix" -eq 1 ]; then
                     if _doctor_fix_ech_parity >/dev/null 2>&1 && ech_msg4=$(_doctor_check_ech_parity); then
                         ech_desync4=0
-                        need_reload4=1
+                        need_reload4=0
                         fx4="true"
                     fi
                 fi

@@ -233,7 +233,9 @@ ech_is_hy2_enabled() {
     [ -n "$(ech_get_inbound_keys "hysteria2-in")" ]
 }
 
-ech_apply_inbound_keys() {
+ech_apply_inbound_keys() { xm_config_locked ech_apply_inbound_keys_locked "$@"; }
+
+ech_apply_inbound_keys_locked() {
     local mode="$1" action="$2" outer_sni="${3:-$ECH_DEFAULT_OUTER_SNI}"
     [ -f "$CONFIG" ] || { echo -e "${RED}❌ 未找到配置文件 $CONFIG！${PLAIN}"; return 1; }
     command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 当前系统缺少 jq，无法更新 ECH 配置！${PLAIN}"; return 1; }
@@ -317,8 +319,7 @@ ech_apply_inbound_keys() {
         return 1
     fi
 
-    chmod 600 "$tmp_cfg"
-    mv -f "$tmp_cfg" "$CONFIG"
+    xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
     rm -rf "$tmp_dir"
     load_ech_meta
     if [ "$mode" = "direct" ]; then
@@ -326,8 +327,7 @@ ech_apply_inbound_keys() {
     elif [ "$mode" = "hy2" ]; then
         [ "$action" = "on" ] && HY2_ECH_DISABLED="0" || HY2_ECH_DISABLED="1"
     fi
-    save_ech_meta
-    restart_xray_only
+    save_ech_meta || return 1
 
     if [ "$action" = "on" ]; then
         echo -e "${GREEN}✅ 已开启 ${mode_label} TLS ECH（外层公开 SNI: ${_ECH_GEN_SNI}，非 ECH 连接仍向下兼容）！${PLAIN}"
