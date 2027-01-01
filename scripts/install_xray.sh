@@ -188,17 +188,31 @@ fi
 PORT_XC="${OPT_PORT_XC:-${MIGRATE_PORT_XC:-${SAVED_PORT_XC:-443}}}"
 resolve_free_port tcp "$PORT_XC" "TCP" "如 2053/2083/2096" || exit 1
 PORT_XC="$RESOLVED_PORT"
-VISION_PORT="${MIGRATE_VISION_PORT:-}"
-if [ -z "$VISION_PORT" ] && [ -f "$XRAY_CONFIG" ]; then
-    VISION_PORT=$(jq -r '.inbounds[]? | select(.tag=="vision-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null || true)
-fi
-if [ -n "$VISION_PORT" ]; then
+# An existing config without Vision may reflect an explicit "xm vision disable".
+resolve_vision_install_port() {
+    VISION_PORT="${MIGRATE_VISION_PORT:-}"
+    [ "${SKIP_VISION:-0}" != 1 ] || { VISION_PORT=""; return 0; }
+    if [ -z "$VISION_PORT" ]; then
+        if [ -s "$XRAY_CONFIG" ]; then
+            VISION_PORT=$(jq -r '.inbounds[]? | select(.tag=="vision-in") | .port // empty' "$XRAY_CONFIG" 2>/dev/null | tr -d '\r' || true)
+        elif [ "${REINSTALL_MODE:-0}" != 1 ]; then
+            if [ "$PORT_XC" = 9443 ] || [ "${SOCKS_PORT:-}" = 9443 ] || check_port_conflict tcp 9443 >/dev/null; then
+                log_warn "9443/tcp 已占用，跳过默认 Vision。安装后可用 xm vision enable <其他端口> 启用。"
+            else
+                VISION_PORT=9443
+                log_info "新装默认启用 Vision (9443/tcp)，请在云安全组放行该端口"
+            fi
+            return 0
+        fi
+    fi
+    [ -n "$VISION_PORT" ] || return 0
     if ! [[ "$VISION_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( VISION_PORT > 65535 )) ||
        [ "$VISION_PORT" = "$PORT_XC" ] || check_port_conflict tcp "$VISION_PORT" >/dev/null; then
         log_err "Vision 端口无效或冲突 ($VISION_PORT/tcp)，请用 --vision-port 指定其他端口"
-        exit 1
+        return 1
     fi
-fi
+}
+resolve_vision_install_port || exit 1
 
 _REQ_HY2_PORT="${OPT_HY2_PORT:-${MIGRATE_HY2_PORT:-${SAVED_HY2_PORT:-}}}"
 if [ -n "${OPT_PORT_H3:-}" ]; then
@@ -1102,7 +1116,7 @@ if [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then
 else
     merge_preserved_xray_state "$XRAY_CONFIG" "$TMP_CFG" "native" "$PORT_H3" "$CERT" "$KEY"
 fi
-if [ -n "${MIGRATE_VISION_PORT:-}" ] || { [ "${MIGRATE_CLI_MODE:-0}" = 1 ] && [ -n "$VISION_PORT" ]; }; then
+if [ -n "$VISION_PORT" ] && { [ ! -s "$XRAY_CONFIG" ] || [ -n "${MIGRATE_VISION_PORT:-}" ] || [ "${MIGRATE_CLI_MODE:-0}" = 1 ]; }; then
     vision_module="$SCRIPT_DIR/xm/vision.sh"
     if [ ! -f "$vision_module" ]; then
         vision_module="$TMP_CFG_DIR/vision.sh"

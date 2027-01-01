@@ -3062,7 +3062,8 @@ print_install_cli_help() {
   --ech-direct <on|off>       开启或关闭直连 XHTTP 节点 ECH
   --ech-cdn <配置串|off>      指定优选 CDN 订阅客户端 ECH 参数或设为 off 关闭
   --hy2 / --no-hy2            启用或不启用 Hysteria2 UDP 节点 (默认锁定 BBR standard 防断流)
-  --vision                    启用直连 VLESS RAW + TLS + Vision，默认 9443/tcp
+  --vision                    启用直连 VLESS RAW + TLS + Vision，原生新装默认开启 9443/tcp
+  --no-vision                 不安装 Vision，迁移时保留关闭状态
   --vision-port <端口>        指定 Vision TCP 端口并启用节点
   --hy2-port <端口>           指定 Hysteria2 UDP 监听端口 (如 18443)
   --hy2-auth <密码>           指定 Hysteria2 认证密码
@@ -3212,9 +3213,14 @@ parse_install_cli_args() {
                 export MIGRATE_CLI_MODE=1 MIGRATE_ECH_CDN="$val"
                 shift
                 ;;
+            --no-vision)
+                [ "$has_eq" -eq 0 ] || { log_err "--no-vision 不接受参数"; exit 1; }
+                export SKIP_VISION=1 MIGRATE_VISION_PORT=""
+                shift
+                ;;
             --vision)
                 [ "$has_eq" -eq 0 ] || { log_err "请用 --vision-port 指定端口"; exit 1; }
-                export MIGRATE_VISION_PORT="${MIGRATE_VISION_PORT:-9443}"
+                export SKIP_VISION=0 MIGRATE_VISION_PORT="${MIGRATE_VISION_PORT:-9443}"
                 shift
                 ;;
             --vision-port)
@@ -3223,7 +3229,7 @@ parse_install_cli_args() {
                     log_err "Vision 端口无效，请输入 1 到 65535 的整数"
                     exit 1
                 fi
-                export MIGRATE_VISION_PORT="$val"
+                export SKIP_VISION=0 MIGRATE_VISION_PORT="$val"
                 shift
                 ;;
             --hy2)
@@ -3898,7 +3904,7 @@ merge_preserved_xray_state() {
     fi
 
     local has_vision=0
-    if [ "$mode" = native ] && [ -z "${MIGRATE_VISION_PORT:-}" ] && jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$old_cfg" >/dev/null; then
+    if [ "$mode" = native ] && [ "${SKIP_VISION:-0}" != 1 ] && [ -z "${MIGRATE_VISION_PORT:-}" ] && jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$old_cfg" >/dev/null; then
         has_vision=1
     fi
     local has_hy2=0 has_ech=0 has_custom_route=0 has_custom_log=0 has_custom_xhttp=0 needs_schema_upgrade=0

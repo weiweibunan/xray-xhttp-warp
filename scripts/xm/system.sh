@@ -1185,6 +1185,8 @@ export_migrate_command() {
         if [ -n "$vision_tcp" ]; then
             [[ "$vision_tcp" =~ ^[1-9][0-9]{0,4}$ ]] && (( vision_tcp <= 65535 )) || return 1
             cmd_groups+=("--vision --vision-port ${vision_tcp}")
+        else
+            cmd_groups+=("--no-vision")
         fi
 
         if [ -n "$dir_ech_keys" ] && [ "$DIRECT_ECH_DISABLED" != "1" ]; then

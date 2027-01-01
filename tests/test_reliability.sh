@@ -50,7 +50,46 @@ echo "[OK] Config rollback, stopped service and concurrent writers"
 
 eval "$(awk '/^parse_install_cli_args\(\) \{/{p=1} p{print} p && /^}$/{exit}' scripts/common.sh)"
 eval "$(awk '/^merge_preserved_xray_state\(\) \{/{p=1} p{print} p && /^}$/{exit}' scripts/common.sh)"
-unset MIGRATE_VISION_PORT
+unset MIGRATE_VISION_PORT SKIP_VISION
+(
+    eval "$(sed -n '/^resolve_vision_install_port() {/,/^}/p' scripts/install_xray.sh)"
+    XRAY_CONFIG="$tmp/not-installed"
+    PORT_XC=443
+    SOCKS_PORT=40000
+    REINSTALL_MODE=0
+    check_port_conflict() { [ "$2" = "${busy:-}" ]; }
+    resolve_vision_install_port
+    [ "$VISION_PORT" = 9443 ]
+    TMP_CFG_DIR="$tmp"
+    TMP_CFG="$tmp/new.json"
+    SCRIPT_DIR=scripts
+    jq '(.inbounds[] | select(.streamSettings.security=="tls").streamSettings.tlsSettings.echServerKeys)="test-key"' "$tmp/base" > "$TMP_CFG"
+    eval "$(sed -n '/^if .*VISION_PORT.*XRAY_CONFIG.*then$/,/^fi$/p' scripts/install_xray.sh)"
+    jq -e '.inbounds[-1] | .tag=="vision-in" and .port==9443 and .streamSettings.tlsSettings.echServerKeys=="test-key"' "$TMP_CFG" >/dev/null
+    busy=9443
+    resolve_vision_install_port
+    [ -z "$VISION_PORT" ]
+    parse_install_cli_args --vision
+    if resolve_vision_install_port 2>/dev/null; then exit 1; fi
+    parse_install_cli_args --no-vision
+    busy=""
+    resolve_vision_install_port
+    [ -z "$VISION_PORT" ]
+    parse_install_cli_args --vision-port 19443
+    resolve_vision_install_port
+    [ "$VISION_PORT" = 19443 ]
+    unset MIGRATE_VISION_PORT
+    XRAY_CONFIG="$tmp/base"
+    resolve_vision_install_port
+    [ -z "$VISION_PORT" ]
+    XRAY_CONFIG="$TMP_CFG"
+    resolve_vision_install_port
+    [ "$VISION_PORT" = 9443 ]
+    CONFIG="$tmp/base"
+    export_migrate_command --raw --oneline --no-warp-license > "$tmp/export-off"
+    grep -q -- '--no-vision' "$tmp/export-off"
+    echo "[OK] Fresh Vision defaults, ECH inheritance, conflicts, opt-out and migration"
+)
 _vision_render 19443 "$tmp/base" > "$CONFIG"
 export_migrate_command --raw --oneline --no-warp-license > "$tmp/export"
 grep -q -- '--vision --vision-port 19443' "$tmp/export"
