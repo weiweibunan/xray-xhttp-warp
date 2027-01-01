@@ -3,7 +3,7 @@
 
 # ==============================================================================
 # TLS ECH (Encrypted Client Hello) 独立开关与管理模块
-#   1) direct : 直连 XHTTP 节点服务端 (xhttp-cdn-443-in / xhttp-direct-in + xhttp-h3-in) echServerKeys
+#   1) direct : 直连 XHTTP / Vision 节点服务端 (xhttp-cdn-443-in / xhttp-direct-in + xhttp-h3-in) echServerKeys
 #   2) hy2    : Hysteria2 节点服务端 (hysteria2-in) 独立 echServerKeys
 #   3) cdn    : 优选节点客户端 ECH 订阅参数 (/etc/xray/ech.conf，不改动服务端)
 # ==============================================================================
@@ -80,13 +80,13 @@ ech_extract_public_name() {
 ech_get_inbound_keys() {
     local tag="$1"
     [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 0
-    jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.echServerKeys // empty' "$CONFIG" 2>/dev/null | head -n1 || true
+    jq -r --arg t "$tag" '(.inbounds // [])[] | select(.tag == $t) | .streamSettings.tlsSettings.echServerKeys // empty' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 || true
 }
 
 _ech_resolve_direct_tcp_tag() {
     [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo "xhttp-cdn-443-in"; return 0; }
     local found=""
-    found=$(jq -r '(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .tag' "$CONFIG" 2>/dev/null | head -n1 || true)
+    found=$(jq -r '(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .tag' "$CONFIG" 2>/dev/null | tr -d '\r' | head -n1 || true)
     echo "${found:-xhttp-cdn-443-in}"
 }
 
@@ -252,8 +252,8 @@ ech_apply_inbound_keys_locked() {
                 echo -e "${RED}❌ 未检测到直连 XHTTP 入站 (xhttp-cdn-443-in / xhttp-h3-in)！${PLAIN}"
                 return 1
             fi
-            tags_json='["xhttp-cdn-443-in", "xhttp-direct-in", "xhttp-h3-in"]'
-            mode_label="直连 XHTTP (TCP + H3)"
+            tags_json='["xhttp-cdn-443-in", "xhttp-direct-in", "xhttp-h3-in", "vision-in"]'
+            mode_label="直连 XHTTP + Vision"
             ;;
         hy2)
             if ! jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
@@ -485,6 +485,18 @@ ech_show_status() {
         echo -e "     ECHConfigList       : ${CYAN}${part_c}${PLAIN}"
     else
         echo -e "  1. 直连 XHTTP (TCP+H3) : ${YELLOW}未开启${PLAIN} (开启命令: ${CYAN}xm ech direct on${PLAIN})"
+    fi
+
+    local vis_k
+    if jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$CONFIG" >/dev/null 2>&1; then
+        vis_k=$(ech_get_inbound_keys vision-in)
+        if [ "$vis_k" != "$tcp_k" ]; then
+            echo -e "     Vision              : ${YELLOW}未同步，请执行 xm doctor --fix${PLAIN}"
+        elif [ -n "$vis_k" ]; then
+            echo -e "     Vision              : ${GREEN}已同步直连 ECH${PLAIN}"
+        else
+            echo "     Vision              : 未开启 ECH"
+        fi
     fi
 
     if [ "$has_hy2" -eq 0 ]; then
@@ -804,14 +816,18 @@ ech_build_test_client_config() {
     [ -z "$loop_addr" ] && loop_addr=$(_ech_detect_loopback_addr)
     _ECH_TEST_LOOP_ADDR="$loop_addr"
 
-    local tcp_tag tcp_k h3_k hy2_k uuid
+    local tcp_tag tcp_k h3_k hy2_k uuid vision_k
     tcp_tag=$(_ech_resolve_direct_tcp_tag)
     tcp_k=$(ech_get_inbound_keys "$tcp_tag")
     h3_k=$(ech_get_inbound_keys "xhttp-h3-in")
     hy2_k=$(ech_get_inbound_keys "hysteria2-in")
     uuid=$(_ech_get_inbound_field_safe "" "uuid")
 
-    if [ -z "$tcp_k" ] && [ -z "$h3_k" ] && [ -z "$hy2_k" ]; then
+    vision_k=$(ech_get_inbound_keys vision-in)
+    if [ "${4:-}" = vision ]; then
+        tcp_k=""; h3_k=""; hy2_k=""
+    fi
+    if [ -z "$tcp_k$h3_k$hy2_k$vision_k" ]; then
         return 1
     fi
 
@@ -864,6 +880,47 @@ ech_build_test_client_config() {
             rules_json=$(jq -cn --argjson arr "$rules_json" '$arr + [{type:"field", inboundTag:["in-tcp-bad"], outboundTag:"out-tcp-bad"}]')
             _ECH_TEST_SPECS+=("expect_fail:${p_bad}:直连 XHTTP TCP 错误 HPKE 密钥拦截 (outer=${tcp_outer}, echForceQuery=full)")
         fi
+    fi
+
+    if [ -n "$vision_k" ]; then
+        local v_cert v_port v_id v_cfg v_outer v_wrong v_case v_p v_ech v_expect v_label
+        IFS=$'\t' read -r v_port v_id v_cert < <(jq -r '
+            .inbounds[] | select(.tag == "vision-in") |
+            [.port, .settings.clients[0].id, .streamSettings.tlsSettings.certificates[0].certificateFile] | @tsv
+        ' "$CONFIG" | tr -d '\r') || return 1
+        _ech_normalize_test_sni_and_pin "$v_cert" "$(_ech_extract_sni_safe "$v_cert")"
+        v_cfg=$(ech_derive_config_list "$vision_k") || return 1
+        [ -n "$v_cfg" ] || return 1
+        v_outer=$(ech_extract_public_name "$v_cfg" 2>/dev/null || echo "$ECH_DEFAULT_OUTER_SNI")
+        v_wrong="$override_wrong_ech"
+        if [ -z "$v_wrong" ] || [ "$v_wrong" = "$v_cfg" ]; then
+            v_wrong=$(ech_generate_wrong_config_list "$v_cfg" "$v_outer") || return 1
+        fi
+        [ -n "$v_wrong" ] && [ "$v_wrong" != "$v_cfg" ] || return 1
+        for v_case in ech noech bad; do
+            v_expect=expect_ok
+            case "$v_case" in
+                ech) v_ech="$v_cfg"; v_label="ECH (outer=$v_outer)" ;;
+                noech) v_ech=""; v_label="无 ECH 向下兼容" ;;
+                bad) v_ech="$v_wrong"; v_label="错误 ECH 密钥"; v_expect=expect_fail ;;
+            esac
+            v_p=$(ech_pick_free_local_port "$used_ports") || return 1
+            used_ports+=" $v_p"
+            [ "$_ECH_TEST_FIRST_PORT" -eq 0 ] && _ECH_TEST_FIRST_PORT="$v_p"
+            inbounds_json=$(jq -cn --argjson arr "$inbounds_json" --arg l "$loop_addr" --argjson p "$v_p" --arg c "$v_case" '
+                $arr + [{tag:("in-vision-"+$c), listen:$l, port:$p, protocol:"socks"}]') || return 1
+            outbounds_json=$(jq -cn --argjson arr "$outbounds_json" --arg addr "$loop_addr" --argjson port "$v_port" \
+                --arg id "$v_id" --arg sni "$_TEST_SNI" --arg pin "$_TEST_PIN" --arg ech "$v_ech" --arg c "$v_case" '
+                $arr + [{tag:("out-vision-"+$c), protocol:"vless",
+                    settings:{address:$addr, port:$port, id:$id, encryption:"none", flow:"xtls-rprx-vision"},
+                    streamSettings:{network:"raw", security:"tls", tlsSettings:(
+                        {serverName:$sni, fingerprint:"chrome", minVersion:"1.3"}
+                        + (if $ech != "" then {echConfigList:$ech} else {} end)
+                        + (if $pin != "" then {pinnedPeerCertSha256:$pin} else {} end))}}]') || return 1
+            rules_json=$(jq -cn --argjson arr "$rules_json" --arg c "$v_case" '
+                $arr + [{type:"field", inboundTag:[("in-vision-"+$c)], outboundTag:("out-vision-"+$c)}]') || return 1
+            _ECH_TEST_SPECS+=("${v_expect}:${v_p}:Vision (${v_port}/tcp) ${v_label}")
+        done
     fi
 
     if [ -n "$h3_k" ] && [ -n "$uuid" ]; then
@@ -968,13 +1025,14 @@ ech_build_test_client_config() {
 }
 
 ech_test() {
-    local build_only="" wrong_override=""
+    local build_only="" wrong_override="" scope=""
     while [ $# -gt 0 ]; do
         case "$1" in
             help|-h|--help)
                 ech_print_help
                 return 0
                 ;;
+            --vision-only) scope=vision; shift ;;
             --build-only)
                 [ $# -ge 2 ] || { echo -e "${RED}❌ --build-only 缺少输出文件路径！${PLAIN}"; return 1; }
                 build_only="$2"
@@ -994,20 +1052,25 @@ ech_test() {
 
     [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 缺少 $CONFIG 或 jq！${PLAIN}"; return 1; }
     if [ -n "$build_only" ]; then
-        ech_build_test_client_config "$build_only" "$wrong_override"
+        ech_build_test_client_config "$build_only" "$wrong_override" "" "$scope"
         return $?
     fi
 
     declare -F load_tunnel_meta >/dev/null 2>&1 && load_tunnel_meta || : "${TUNNEL_MODE:=0}"
     declare -F load_ech_meta >/dev/null 2>&1 && load_ech_meta || { : "${CF_ECH_ENABLED:=0}"; : "${CF_ECH_CONFIG:=$ECH_DEFAULT_CF_CONFIG}"; }
 
-    local tcp_tag tcp_k h3_k hy2_k any_enabled=0 overall_rc=0
+    local tcp_tag tcp_k h3_k hy2_k vision_k any_enabled=0 overall_rc=0
     tcp_tag=$(_ech_resolve_direct_tcp_tag)
     tcp_k=$(ech_get_inbound_keys "$tcp_tag")
     h3_k=$(ech_get_inbound_keys "xhttp-h3-in")
     hy2_k=$(ech_get_inbound_keys "hysteria2-in")
 
-    if [ -n "$tcp_k" ] || [ -n "$h3_k" ] || [ -n "$hy2_k" ] || [ "${CF_ECH_ENABLED:-0}" = "1" ]; then
+    vision_k=$(ech_get_inbound_keys vision-in)
+    if [ "$scope" = vision ] && [ -z "$vision_k" ]; then
+        echo "Vision ECH 未启用"
+        return 1
+    fi
+    if [ -n "$tcp_k$h3_k$hy2_k$vision_k" ] || [ "${CF_ECH_ENABLED:-0}" = "1" ]; then
         any_enabled=1
     fi
     if [ "$any_enabled" -eq 0 ]; then
@@ -1015,7 +1078,7 @@ ech_test() {
         return 0
     fi
 
-    if [ -n "$tcp_k" ] || [ -n "$h3_k" ] || [ -n "$hy2_k" ]; then
+    if [ -n "$tcp_k$h3_k$hy2_k$vision_k" ]; then
         if [ ! -x "$XRAY_BIN" ] && ! command -v "$XRAY_BIN" >/dev/null 2>&1; then
             echo -e "${RED}❌ 未找到可执行 Xray 内核 ($XRAY_BIN)！${PLAIN}"
             return 1
@@ -1040,7 +1103,7 @@ ech_test() {
             tmp_cfg="${tmp_dir}/client.json"
             tmp_log="${tmp_dir}/client.log"
 
-            if ! ech_build_test_client_config "$tmp_cfg" "$wrong_override"; then
+            if ! ech_build_test_client_config "$tmp_cfg" "$wrong_override" "" "$scope"; then
                 echo -e "${RED}❌ 沙箱 ECH 测试配置生成失败！${PLAIN}"
                 exit 1
             fi
@@ -1093,11 +1156,11 @@ ech_test() {
                 port="${rest%%:*}"
                 label="${rest#*:}"
                 if [ "$expect" = "expect_ok" ]; then
-                    res=$(curl -sS -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$probe_url" 2>/dev/null || true)
+                    res=$(curl -sS --noproxy "" -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$probe_url" 2>/dev/null || true)
                     code="${res%% *}"
                     t_sec="${res#* }"
                     if [ "$code" != "200" ] && [ "$code" != "204" ] && [ -z "${ECH_TEST_URL:-}" ]; then
-                        res=$(curl -sS -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$fallback_url" 2>/dev/null || true)
+                        res=$(curl -sS --noproxy "" -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 6 --max-time 10 "$fallback_url" 2>/dev/null || true)
                         code="${res%% *}"
                         t_sec="${res#* }"
                         if [ "$code" = "200" ] || [ "$code" = "204" ]; then
@@ -1115,7 +1178,7 @@ ech_test() {
                         fail=1
                     fi
                 else
-                    res=$(curl -sS -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 4 --max-time 6 "$active_probe_url" 2>/dev/null || true)
+                    res=$(curl -sS --noproxy "" -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 4 --max-time 6 "$active_probe_url" 2>/dev/null || true)
                     code="${res%% *}"
                     t_sec="${res#* }"
                     [ -z "$code" ] && code="000"
@@ -1136,7 +1199,7 @@ ech_test() {
         ) || overall_rc=1
     fi
 
-    if [ "${CF_ECH_ENABLED:-0}" = "1" ]; then
+    if [ "$scope" != vision ] && [ "${CF_ECH_ENABLED:-0}" = "1" ]; then
         echo -e "${CYAN}>>> 正在检测优选节点客户端 ECH 订阅参数 (${CF_ECH_CONFIG})...${PLAIN}"
         if [[ "$CF_ECH_CONFIG" == *"://"* ]]; then
             local q_dom="cloudflare-ech.com" doh_url="$CF_ECH_CONFIG"
@@ -1183,8 +1246,9 @@ ech_print_help() {
     echo "        TLS ECH (加密 SNI) 开关与管理 (xm ech)    "
     echo "=================================================="
     echo "xm ech                        打开 TLS ECH 交互管理菜单"
+    echo "xm ech test --vision-only     仅验证 Vision 的 ECH、普通 TLS 兼容及错误密钥拒绝"
     echo "xm ech status                 查看直连 / Hy2 / 优选三开关状态与配置"
-    echo "xm ech direct on|off [--sni]  开关直连 XHTTP (TCP+H3) 服务端 ECH"
+    echo "xm ech direct on|off [--sni]  开关直连 XHTTP + Vision 服务端 ECH"
     echo "xm ech hy2 on|off [--sni]     单独开关 Hysteria2 服务端 ECH"
     echo "xm ech cdn on|off [参数]      开关优选节点客户端 ECH 订阅参数"
     echo "xm ech cdn set                交互选择优选节点 ECH DoH 源"
@@ -1253,9 +1317,9 @@ ech_menu() {
         fi
 
         if ech_is_direct_enabled; then
-            echo -e "  ${GREEN}1.${PLAIN} 关闭 直连 XHTTP 节点 ECH (TCP + H3) ${GREEN}[当前: 开]${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} 关闭 直连 ECH (XHTTP + Vision) ${GREEN}[当前: 开]${PLAIN}"
         else
-            echo -e "  ${GREEN}1.${PLAIN} 开启 直连 XHTTP 节点 ECH (TCP + H3) ${YELLOW}[当前: 关]${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} 开启 直连 ECH (XHTTP + Vision) ${YELLOW}[当前: 关]${PLAIN}"
         fi
         if ech_is_hy2_enabled; then
             echo -e "  ${GREEN}2.${PLAIN} 关闭 Hysteria2 节点独立 ECH ${GREEN}[当前: 开]${PLAIN}"

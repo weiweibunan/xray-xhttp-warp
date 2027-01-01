@@ -3058,7 +3058,7 @@ print_install_cli_help() {
   --path-xc <路径>            指定 XHTTP TCP/CDN 路径 (如 /<UUID>-xc)
   --port-h3 <端口>            指定 XHTTP H3/UDP 监听端口 (默认 8443)
   --path-h3 <路径>            指定 XHTTP H3/UDP 路径 (如 /<UUID>-xu)
-  --ech-keys <密钥串>         指定直连 XHTTP 节点服务端 ECH 密钥对 (echServerKeys)
+  --ech-keys <密钥串>         指定直连 XHTTP / Vision 服务端 ECH 密钥对 (echServerKeys)
   --ech-direct <on|off>       开启或关闭直连 XHTTP 节点 ECH
   --ech-cdn <配置串|off>      指定优选 CDN 订阅客户端 ECH 参数或设为 off 关闭
   --hy2 / --no-hy2            启用或不启用 Hysteria2 UDP 节点 (默认锁定 BBR standard 防断流)
@@ -4132,7 +4132,10 @@ merge_preserved_xray_state() {
                 .inbounds += [($vis | .listen = $src.listen
                     | .settings.clients[0].id = $src.settings.clients[0].id
                     | .streamSettings.tlsSettings.certificates = $src.streamSettings.tlsSettings.certificates
-                    | .streamSettings.tlsSettings.rejectUnknownSni = ($src.streamSettings.tlsSettings.rejectUnknownSni // false))]
+                    | .streamSettings.tlsSettings.rejectUnknownSni = ($src.streamSettings.tlsSettings.rejectUnknownSni // false)
+                    | if ($src.streamSettings.tlsSettings.echServerKeys // "") != "" then
+                        .streamSettings.tlsSettings.echServerKeys = $src.streamSettings.tlsSettings.echServerKeys
+                      else del(.streamSettings.tlsSettings.echServerKeys) end)]
               else . end
           else . end
         | if $migrate_user and ($old.routing? != null) then

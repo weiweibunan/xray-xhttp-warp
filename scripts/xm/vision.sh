@@ -10,10 +10,10 @@ vision_port() {
 }
 
 vision_build_share_uri() {
-    local ip="${1:-}" id port cert sni addr
-    IFS=$'\t' read -r id port cert < <(jq -r '
+    local ip="${1:-}" no_ech="${2:-0}" id port cert sni addr keys cfg ech_qs=""
+    IFS=$'\t' read -r id port cert keys < <(jq -r '
         .inbounds[] | select(.tag == "vision-in")
-        | [.settings.clients[0].id, .port, .streamSettings.tlsSettings.certificates[0].certificateFile]
+        | [.settings.clients[0].id, .port, .streamSettings.tlsSettings.certificates[0].certificateFile, (.streamSettings.tlsSettings.echServerKeys // "")]
         | @tsv' "$CONFIG" | tr -d '\r') || return 1
     sni=$(extract_sni_from_cert "$cert") || return 1
     [[ "$sni" == \*.* ]] && sni="www.${sni#*.}"
@@ -30,8 +30,13 @@ vision_build_share_uri() {
     else
         return 1
     fi
-    printf 'vless://%s@%s:%s?encryption=none&security=tls&type=tcp&flow=xtls-rprx-vision&fp=chrome&sni=%s#VLESS-TLS-Vision\n' \
-        "$id" "$addr" "$port" "$(_core_uri_encode "$sni")"
+    if [ "$no_ech" != 1 ] && [ -n "$keys" ] && ! is_bare_ip_literal "$sni"; then
+        cfg=$(ech_derive_config_list "$keys") || return 1
+        [ -n "$cfg" ] || return 1
+        ech_qs="&ech=$(_core_uri_encode "$cfg")"
+    fi
+    printf 'vless://%s@%s:%s?encryption=none&security=tls&type=tcp&flow=xtls-rprx-vision&fp=chrome&sni=%s%s#VLESS-TLS-Vision\n' \
+        "$id" "$addr" "$port" "$(_core_uri_encode "$sni")" "$ech_qs"
 }
 
 _vision_render() {
@@ -54,9 +59,9 @@ _vision_render() {
             | .inbounds += [{
                 tag:"vision-in", protocol:"vless", listen:$src.listen, port:$port,
                 settings:{clients:[{id:$src.settings.clients[0].id, flow:"xtls-rprx-vision"}], decryption:"none"},
-                streamSettings:{network:"raw", security:"tls", tlsSettings:{
+                streamSettings:{network:"raw", security:"tls", tlsSettings:({
                     minVersion:"1.3", certificates:$tls.certificates, rejectUnknownSni:($tls.rejectUnknownSni // false)
-                }}, sniffing:($src.sniffing // {enabled:false})
+                } + (if ($tls.echServerKeys // "") != "" then {echServerKeys:$tls.echServerKeys} else {} end))}, sniffing:($src.sniffing // {enabled:false})
             }]
           end' "$source_cfg"
 }
@@ -79,7 +84,9 @@ _vision_apply_locked() (
         fi
     fi
     dir=$(mktemp -d "${CONFIG%/*}/.vision.XXXXXX") || return 1
-    trap 'rm -rf -- "$dir"' EXIT
+    local cleanup
+    printf -v cleanup 'rm -rf -- %q' "$dir"
+    trap "$cleanup" EXIT
     umask 077
     _vision_render "$port" > "$dir/config.json" || return 1
     if [ "$port" != 0 ]; then

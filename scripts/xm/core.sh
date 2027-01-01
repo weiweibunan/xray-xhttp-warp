@@ -1088,7 +1088,7 @@ collect_share_uris() {
         fi
     fi
     if declare -F vision_build_share_uri >/dev/null; then
-        vision_build_share_uri "$ip" 2>/dev/null || true
+        vision_build_share_uri "$ip" "$no_ech" 2>/dev/null || true
     fi
     local hy2_uri=""
     if declare -F hy2_build_share_uri >/dev/null 2>&1; then

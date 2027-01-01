@@ -6,7 +6,7 @@ source scripts/xm/vision.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 CONFIG="$tmp/config.json"
-sed "s/YOUR_UUID_HERE/00000000-0000-4000-8000-000000000001/g" config/config.json.template > "$tmp/base"
+sed "s/YOUR_UUID_HERE/00000000-0000-4000-8000-000000000001/g" config/config.json.template | jq 'del(.inbounds[].streamSettings.tlsSettings.echServerKeys)' > "$tmp/base"
 cp "$tmp/base" "$CONFIG"
 XRAY_BIN=true
 TUNNEL_CONF="$tmp/tunnel.conf"
@@ -45,6 +45,44 @@ sed 's/000000000001/000000000002/g' "$tmp/base" > "$tmp/fresh"
 merge_preserved_xray_state "$CONFIG" "$tmp/fresh" native 443
 jq -e '.inbounds[-1] | .tag == "vision-in" and .port == 9443 and
     .settings.clients[0].id == "00000000-0000-4000-8000-000000000002"' "$tmp/fresh" >/dev/null
+(
+    source scripts/xm/ech.sh
+    source scripts/xm/system.sh
+    save_ech_meta() { printf 'DIRECT_ECH_DISABLED=%s\n' "$DIRECT_ECH_DISABLED" > "$ECH_CONF"; }
+    ech_generate_pair() { _ECH_GEN_SNI="$1"; _ECH_GEN_KEYS="secret-$1"; _ECH_GEN_CFG="public-$1+/="; }
+    ech_derive_config_list() { echo "public-${1#secret-}+/="; }
+    ech_extract_public_name() { echo outer.example; }
+    ech_apply_inbound_keys direct on first.example >/dev/null
+    first=$(manage_vision link)
+    [[ "$first" == *'&ech=public-first.example%2B%2F%3D#'* && "$first" != *secret* ]]
+    collect_share_uris 0 > "$tmp/with"
+    grep -Fx "$first" "$tmp/with" >/dev/null
+    collect_share_uris 1 > "$tmp/without"
+    grep -Fx "$uri" "$tmp/without" >/dev/null
+    (extract_sni_from_cert() { echo 192.0.2.1; }; [[ "$(manage_vision link)" != *'&ech='* ]])
+    ech_apply_inbound_keys direct on second.example >/dev/null
+    [[ "$(manage_vision link)" == *'&ech=public-second.example%2B%2F%3D#'* ]]
+    jq 'del(.inbounds[-1].streamSettings.tlsSettings.echServerKeys)' "$CONFIG" > "$tmp/legacy"
+    cp "$tmp/legacy" "$CONFIG"
+    if _doctor_check_ech_parity >/dev/null; then exit 1; fi
+    _doctor_fix_ech_parity
+    _doctor_check_ech_parity
+    [ "$(ech_get_inbound_keys vision-in)" = secret-second.example ]
+    _vision_render 9446 > "$tmp/render"
+    jq -e '.inbounds[-1].streamSettings.tlsSettings.echServerKeys == "secret-second.example"' "$tmp/render" >/dev/null
+    cp "$tmp/base" "$tmp/reinstall"
+    merge_preserved_xray_state "$tmp/legacy" "$tmp/reinstall" native 443
+    jq -e '.inbounds[-1].streamSettings.tlsSettings.echServerKeys == "secret-second.example"' "$tmp/reinstall" >/dev/null
+    _ech_extract_sni_safe() { echo example.com; }
+    ech_build_test_client_config "$tmp/test.json" wrong 127.0.0.1 vision
+    jq -e '(.outbounds|length)==3 and all(.outbounds[]; .settings.flow=="xtls-rprx-vision" and .streamSettings.network=="raw" and .settings.port==9443)
+        and [.outbounds[].streamSettings.tlsSettings.echConfigList] == ["public-second.example+/=",null,"wrong"]
+        and (.routing.rules|length)==3' "$tmp/test.json" >/dev/null
+    ech_apply_inbound_keys direct off >/dev/null
+    [ "$(manage_vision link)" = "$uri" ]
+    _doctor_check_ech_parity
+    echo "[OK] Vision ECH rotation, subscription, repair, reinstall and probes"
+)
 cp "$CONFIG" "$tmp/good"
 if manage_vision enable 9444 >/dev/null 2>&1; then exit 1; fi
 cmp "$CONFIG" "$tmp/good"

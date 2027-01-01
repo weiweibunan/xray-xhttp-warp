@@ -1747,7 +1747,7 @@ doctor_print_help() {
 
 选项:
   --fix          自动修复可自愈的异常项（拉起服务、同步 rejectUnknownSni/ECH/续期定时器、补刷 NAT/缓冲、修正权限等）并复检
-  --deep         执行端到端深度网络探针（实测 WARP 真实出口连通性，配合 --fix 自动调用 xm warp heal 切换优选 Endpoint / 自愈恢复）
+  --deep         执行端到端深度网络探针（验证已启用的 Vision ECH 握手并实测 WARP 真实出口连通性，配合 --fix 自动调用 xm warp heal 切换优选 Endpoint / 自愈恢复）
   --interactive  交互式体检（检测到可修复提示项时，直接询问是否立即一键自动修复）
   --json         输出标准 JSON 结构报告（含 status、summary 与 checks 数组，便于自动化监控采集）
   -h, --help     显示本帮助信息
@@ -2022,7 +2022,7 @@ _doctor_check_ech_parity() {
             ([(.inbounds // [])[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") and ((.streamSettings.security // "") == "tls"))] | length),
             ([(.inbounds // [])[] | select(.tag == "xhttp-h3-in" and ((.streamSettings.security // "") == "tls"))] | length),
             ([(.inbounds // [])[] | select(.tag == "hysteria2-in" and ((.streamSettings.security // "") == "tls"))] | length),
-            ([(.inbounds // [])[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in") and ((.streamSettings.security // "") == "tls")) | (.streamSettings.tlsSettings.echServerKeys // "")] | unique | length),
+            ([(.inbounds // [])[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in" or .tag == "vision-in") and ((.streamSettings.security // "") == "tls")) | (.streamSettings.tlsSettings.echServerKeys // "")] | unique | length),
             (([(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
             (([(.inbounds // [])[] | select(.tag == "xhttp-h3-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
             (([(.inbounds // [])[] | select(.tag == "hysteria2-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-")
@@ -2037,16 +2037,12 @@ _doctor_check_ech_parity() {
 
     local -a probs=()
     if [ "$d_flag" = "1" ]; then
-        if [ -n "$tcp_ek" ] || [ -n "$h3_ek" ]; then
+        if [ -n "$tcp_ek" ] || [ -n "$h3_ek" ] || [ "$distinct_dir_cnt" -gt 1 ]; then
             probs+=("直连 ECH 已关闭但入站残留 echServerKeys")
         fi
     else
         if [ "$distinct_dir_cnt" -gt 1 ]; then
-            if [ -z "$tcp_ek" ] || [ -z "$h3_ek" ]; then
-                probs+=("直连 TCP 与 xhttp-h3-in 入站 echServerKeys 缺失失步")
-            else
-                probs+=("直连 TCP 与 xhttp-h3-in 入站 echServerKeys 密钥不一致")
-            fi
+            probs+=("直连 XHTTP / Vision 入站 echServerKeys 缺失或不一致")
         elif [ "$((has_tcp + has_h3))" -gt 0 ] && [ -z "$tcp_ek" ] && [ -z "$h3_ek" ] && [ "$d_flag" = "0" ]; then
             probs+=("ech.conf 已启用直连 ECH 但直连入站缺失 echServerKeys")
         fi
@@ -2115,7 +2111,7 @@ _doctor_fix_ech_parity_locked() {
         dir_target="${tcp_ek:-${h3_ek:-$seed_ek}}"
         [ -n "$dir_target" ] || dir_target="__KEEP__"
     else
-        dir_target="__KEEP__"
+        dir_target="__DEL__"
     fi
 
     if [ "$h_flag" = "1" ]; then
@@ -2129,7 +2125,7 @@ _doctor_fix_ech_parity_locked() {
     tmp_cfg="${tmp_dir}/config.json"
     if jq --arg dt "$dir_target" --arg ht "$hy2_target" '
         .inbounds |= map(
-            if (.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in") and ((.streamSettings.security // "") == "tls") then
+            if (.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in" or .tag == "vision-in") and ((.streamSettings.security // "") == "tls") then
                 if $dt == "__DEL__" then
                     .streamSettings.tlsSettings |= del(.echServerKeys)
                 elif $dt != "__KEEP__" then
@@ -2818,6 +2814,15 @@ manage_doctor() {
                     _tls_hints+=("执行 xm doctor --fix 自动同步 echServerKeys")
                 fi
 
+                if [ "$deep_mode" -eq 1 ] && [ "$sni_state4" = true ] && [ "$ech_desync4" -eq 0 ] &&
+                    [ -n "$(ech_get_inbound_keys vision-in)" ]; then
+                    if (ech_test --vision-only) >/dev/null 2>&1; then
+                        renew_note4+=", Vision ECH 握手通过"
+                    else
+                        _tls_warns+=("Vision ECH 端到端探测失败")
+                        _tls_hints+=("执行 xm ech test --vision-only 查看握手和出口详情")
+                    fi
+                fi
                 if [ "${#_tls_warns[@]}" -gt 0 ]; then
                     st4="warn"
                     local _tw="" _th=""

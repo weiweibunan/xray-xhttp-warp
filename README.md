@@ -149,7 +149,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm restart` / `xm reload` / `xm 6` | 安全校验配置并重启服务（`xm reload` 仅无损重载 Xray，不中断 Cloudflare Tunnel） |
 | `xm log [xray\|tunnel]` / `xm 8` | 实时查看 Xray 或 Cloudflare 隧道日志（`Ctrl+C` 安全返回） |
 | `xm loglevel <级别>` / `xm 9` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
-| `xm vision` / `xm 10` | 安装时可指定 `--vision` 或 `--vision-port 9443`。管理 VLESS + TCP (RAW) + TLS 1.3 + Vision 直连节点。用 `xm vision enable 9443` 启用或改端口，`status` 查看配置，`link` 导出链接，`disable` 关闭。沿用原生直连节点的证书、UUID 与分流，独立监听 TCP，默认 9443。请在云安全组放行该端口。变更会重启正在运行的 Xray。链接加入 `xm info` 和 `xm sub`，不经过 HTTP CDN，纯隧道模式不支持。 |
+| `xm ech test --vision-only` | 检查 Vision 的 ECH 握手、普通 TLS 兼容和错误密钥拒绝。域名证书下，`xm doctor --deep` 也会探测已启用的 Vision ECH。旧节点升级后用 `xm doctor --fix` 同步已有直连密钥。直连开关及轮换同时作用于 XHTTP 和 Vision，轮换后需重新导入链接或刷新订阅。裸 IP 证书和 `xm sub --no-ech` 不附带 ECH。 |
+| `xm vision` / `xm 10` | 安装时可指定 `--vision` 或 `--vision-port 9443`。管理 VLESS + TCP (RAW) + TLS 1.3 + Vision 直连节点。用 `xm vision enable 9443` 启用或改端口，`status` 查看配置，`link` 导出链接，`disable` 关闭。沿用原生直连节点的证书、UUID、ECH 与分流，独立监听 TCP，默认 9443。请在云安全组放行该端口。变更会重启正在运行的 Xray。链接加入 `xm info` 和 `xm sub`，不经过 HTTP CDN，纯隧道模式不支持。 |
 | `xm hy2` / `xm 11` | Hysteria2 QUIC 节点管理：`enable\|disable`、`cc` (`standard\|conservative\|aggressive\|reno\|brutal UP/DOWN`)、`hop <on\|off\|20000-20999\|heal>`（实时核验内核 NAT 规则防假绿灯，联动持久化 `nftables` 放行）、**`xm hy2 test [--fix]`**（构建匹配沙箱配置执行本地真 QUIC 握手与跳跃自检） |
 | `xm tunnel` / `xm 12` | Cloudflare Tunnel 全功能管理：`enable\|disable`、`status`（实时 HA 连接数/边缘机房/QUIC RTT）、`proto [auto\|http2\|quic\|default]`（ABBA 双轮测速择优）、`cdn`（自定义/实测优选地址）、`ip-version [auto\|4\|6]`、`restart`、`log`、`update-core` |
 | `xm ech` / `xm 13` | TLS ECH (加密 SNI) 独立三开关（`direct` / `hy2` / `cdn`）、密钥轮换 `rotate` 与 **`xm ech test [--build-only <文件>]`** RFC 9849 HPKE (`echForceQuery: "full"`) 正向 RTT + 同外层 SNI 错公钥密码学拦截 + DoH Type65 自检 |

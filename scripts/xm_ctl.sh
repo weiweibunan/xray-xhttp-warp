@@ -653,14 +653,7 @@ xm_render_dashboard_header() {
         anom=$((anom + 1))
     fi
 
-    if [[ "${_xm_cols:-}" =~ ^[1-4][0-9]$ ]]; then
-        echo -e " ${xray_b}${tun_b}"
-        echo -e " ${warp_b# | }"
-    else
-        echo -e " ${xray_b}${tun_b}${warp_b}"
-    fi
-    local details="${cert_b}${bbr_b}${hy2_warn_b}"
-    echo -e " ${details# | }"
+    echo -e " ${xray_b}${tun_b}${warp_b}${cert_b}${bbr_b}${hy2_warn_b}"
     if [ "$anom" -gt 0 ]; then
         echo -e " ${YELLOW}⚠ 检测到 ${anom} 项异常，选择 21 查看详情，或执行 xm doctor。${PLAIN}"
     fi
