@@ -260,7 +260,7 @@ ech_apply_inbound_keys_locked() {
                 if [ "$action" != "on" ]; then
                     load_ech_meta
                     HY2_ECH_DISABLED="1"
-                    save_ech_meta
+                    save_ech_meta || return 1
                     echo -e "${GREEN}✅ 当前尚未开启 Hysteria2 节点，已预设关闭 Hysteria2 TLS ECH（后续开启 Hy2 时将保持关闭）。${PLAIN}"
                     return 0
                 fi
@@ -369,7 +369,9 @@ ech_validate_client_cfg() {
     return 1
 }
 
-ech_set_cdn() {
+ech_set_cdn() { xm_config_locked _ech_set_cdn_locked "$@"; }
+
+_ech_set_cdn_locked() {
     local action="${1:-}" custom="${2:-}"
     load_ech_meta
 
@@ -384,14 +386,14 @@ ech_set_cdn() {
                 CF_ECH_CONFIG="$norm_cfg"
             fi
             CF_ECH_ENABLED="1"
-            save_ech_meta
+            save_ech_meta || return 1
             echo -e "${GREEN}✅ 已开启优选节点客户端 ECH 订阅参数（不改动服务端 config.json）：${PLAIN}"
             echo -e "  当前参数: ${CYAN}${CF_ECH_CONFIG}${PLAIN}"
             echo -e "  提示    : 执行 ${CYAN}xm info${PLAIN} 获取带 &ech= 参数的最新优选节点链接。"
             ;;
         off|disable)
             CF_ECH_ENABLED="0"
-            save_ech_meta
+            save_ech_meta || return 1
             echo -e "${GREEN}✅ 已关闭优选节点客户端 ECH 订阅参数（xm info 将不再附带 &ech=）。${PLAIN}"
             ;;
         set|""|config)
@@ -426,7 +428,7 @@ ech_set_cdn() {
             esac
             CF_ECH_CONFIG="$chosen"
             CF_ECH_ENABLED="1"
-            save_ech_meta
+            save_ech_meta || return 1
             echo -e "${GREEN}✅ 已保存并开启优选节点 ECH 参数: ${CYAN}${CF_ECH_CONFIG}${PLAIN}"
             ;;
         *)
@@ -440,12 +442,17 @@ ech_show_status() {
     load_tunnel_meta
     load_ech_meta
 
-    local tcp_tag tcp_k h3_k hy2_k has_hy2=0
+    local tcp_tag tcp_k h3_k hy2_k has_hy2=0 cert_file="" ip_only=0
     local tcp_c="" h3_c="" hy2_c="" tcp_outer="" h3_outer="" hy2_outer=""
     tcp_tag=$(_ech_resolve_direct_tcp_tag)
     tcp_k=$(ech_get_inbound_keys "$tcp_tag")
     h3_k=$(ech_get_inbound_keys "xhttp-h3-in")
     hy2_k=$(ech_get_inbound_keys "hysteria2-in")
+    cert_file=$(_ech_get_inbound_field_safe "$tcp_tag" cert 2>/dev/null || true)
+    if [ -f "$cert_file" ] && declare -F _system_cert_has_dns_san >/dev/null &&
+        openssl x509 -in "$cert_file" -noout >/dev/null 2>&1 && ! _system_cert_has_dns_san "$cert_file"; then
+        ip_only=1
+    fi
     if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
         has_hy2=1
     fi
@@ -470,6 +477,8 @@ ech_show_status() {
 
     if [ "$TUNNEL_MODE" = "1" ]; then
         echo -e "  1. 直连 XHTTP (TCP/H3) : ${CYAN}不适用 (当前为 CF 隧道穿透模式)${PLAIN}"
+    elif [ "$ip_only" = 1 ]; then
+        echo "  1. 直连 XHTTP (TCP+H3) : ECH 不适用（无域名证书）"
     elif [ -n "$tcp_c" ] && [ -n "$h3_c" ]; then
         if [ "$tcp_k" = "$h3_k" ]; then
             echo -e "  1. 直连 XHTTP (TCP+H3) : ${GREEN}已开启${PLAIN} (外层 SNI: ${CYAN}${tcp_outer:-未知}${PLAIN})"
@@ -490,7 +499,9 @@ ech_show_status() {
     local vis_k
     if jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$CONFIG" >/dev/null 2>&1; then
         vis_k=$(ech_get_inbound_keys vision-in)
-        if [ "$vis_k" != "$tcp_k" ]; then
+        if [ "$ip_only" = 1 ]; then
+            echo "     Vision              : ECH 不适用（无域名证书）"
+        elif [ "$vis_k" != "$tcp_k" ]; then
             echo -e "     Vision              : ${YELLOW}未同步，请执行 xm doctor --fix${PLAIN}"
         elif [ -n "$vis_k" ]; then
             echo -e "     Vision              : ${GREEN}已同步直连 ECH${PLAIN}"
@@ -501,6 +512,8 @@ ech_show_status() {
 
     if [ "$has_hy2" -eq 0 ]; then
         echo -e "  2. Hysteria2 独立开关  : ${CYAN}未开启 Hy2 节点${PLAIN} (先执行 ${CYAN}xm hy2 enable${PLAIN})"
+    elif [ "$ip_only" = 1 ]; then
+        echo "  2. Hysteria2 独立开关  : ECH 不适用（无域名证书）"
     elif [ -n "$hy2_c" ]; then
         echo -e "  2. Hysteria2 独立开关  : ${GREEN}已开启${PLAIN} (外层 SNI: ${CYAN}${hy2_outer:-未知}${PLAIN})"
         echo -e "     Hy2 ECHConfigList   : ${CYAN}${hy2_c}${PLAIN}"
@@ -1017,11 +1030,27 @@ ech_build_test_client_config() {
     (
         umask 077
         jq -cn --argjson inbs "$inbounds_json" --argjson outs "$outbounds_json" --argjson rules "$rules_json" '
-            {log:{loglevel:"warning"}, inbounds:$inbs, outbounds:$outs, routing:{domainStrategy:"AsIs", rules:$rules}}
+            {log:{loglevel:"info"}, inbounds:$inbs, outbounds:$outs, routing:{domainStrategy:"AsIs", rules:$rules}}
         ' > "$out_cfg"
     )
     chmod 600 "$out_cfg" 2>/dev/null || true
     return 0
+}
+
+# A response of any HTTP status means the TLS connection got through.
+# Inspect only log lines from this probe; generic timeouts are inconclusive.
+_ech_check_rejection() {
+    local code="$1" log="$2" offset="$3" label="$4"
+    if [[ "$code" =~ ^[1-5][0-9][0-9]$ ]]; then
+        echo -e "  ${RED}异常${PLAIN} [$label] 错误密钥仍收到 HTTP $code"
+        return 1
+    fi
+    if [ "$code" = 000 ] && tail -c "+$((offset + 1))" "$log" | grep -Ei 'tls: (server rejected ECH|unrecognized name|encrypted client hello rejected)|ECH (was )?rejected|ECH_REJECTED' >/dev/null; then
+        echo -e "  ${GREEN}通过${PLAIN} [$label] 检测到 TLS 拒绝握手"
+        return 0
+    fi
+    echo -e "  ${YELLOW}无法确认${PLAIN} [$label] 缺少 TLS 拒绝记录，请检查网络及沙箱日志"
+    return 2
 }
 
 ech_test() {
@@ -1178,17 +1207,11 @@ ech_test() {
                         fail=1
                     fi
                 else
+                    local log_offset
+                    log_offset=$(wc -c < "$tmp_log") || { fail=1; continue; }
                     res=$(curl -sS --noproxy "" -x "socks5h://${proxy_host}:${port}" -o /dev/null -w '%{http_code} %{time_total}' --connect-timeout 4 --max-time 6 "$active_probe_url" 2>/dev/null || true)
                     code="${res%% *}"
-                    t_sec="${res#* }"
-                    [ -z "$code" ] && code="000"
-                    rtt_ms=$(LC_ALL=C awk -v t="${t_sec:-0}" 'BEGIN { printf "%.0f", (t + 0) * 1000 }' 2>/dev/null || echo "?")
-                    if [ "$code" != "200" ] && [ "$code" != "204" ]; then
-                        echo -e "  ${GREEN}✅ 通过${PLAIN} [${label}] (已按预期拒绝错密钥握手: HTTP ${code}, ${rtt_ms}ms)"
-                    else
-                        echo -e "  ${RED}❌ 异常${PLAIN} [${label}] (错 HPKE 密钥竟仍连通: HTTP ${code})"
-                        fail=1
-                    fi
+                    _ech_check_rejection "${code:-000}" "$tmp_log" "$log_offset" "$label" || fail=1
                 fi
             done
             if [ "$fail" -ne 0 ] && [ -s "$tmp_log" ]; then
@@ -1374,10 +1397,7 @@ ech_menu() {
                 case "$rc" in
                     1) ech_apply_inbound_keys direct on "$sni_in" || true ;;
                     2) ech_apply_inbound_keys hy2 on "$sni_in" || true ;;
-                    3)
-                        [ "$TUNNEL_MODE" != "1" ] && ech_apply_inbound_keys direct on "$sni_in" || true
-                        jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1 && ech_apply_inbound_keys hy2 on "$sni_in" || true
-                        ;;
+                    3) manage_ech rotate all --sni "$sni_in" || echo "部分 ECH 操作失败，请查看上方结果" ;;
                 esac
                 ;;
             6) ech_test || true ;;
@@ -1393,6 +1413,45 @@ ech_menu() {
             *) echo -e "${RED}无效选项，请重新输入！${PLAIN}" ;;
         esac
     done
+}
+
+# Apply each requested group under one config lock. Persist its preference only
+# after its own change succeeds. Later successes must not mask earlier errors.
+_ech_batch() {
+    local op="$1" sni="${2:-$ECH_DEFAULT_OUTER_SNI}" action="$1" rc=0 has_hy2
+    [ "$op" != rotate ] || action=on
+    has_hy2=$(jq -r 'any(.inbounds[]?; .tag=="hysteria2-in")' "$CONFIG" | tr -d '\r')
+    if [[ "$has_hy2" != true && "$has_hy2" != false ]]; then
+        echo "无法读取 Xray 入站配置" >&2
+        return 1
+    fi
+    if [ "$TUNNEL_MODE" = 1 ]; then
+        echo "直连 ECH 跳过（纯隧道模式）"
+    elif ech_apply_inbound_keys direct "$action" "$sni"; then
+        echo "直连 ECH 成功"
+    else
+        echo "直连 ECH 失败" >&2
+        rc=1
+    fi
+    if [ "$has_hy2" = true ]; then
+        if ech_apply_inbound_keys hy2 "$action" "$sni"; then
+            echo "Hy2 ECH 成功"
+        else
+            echo "Hy2 ECH 失败" >&2
+            rc=1
+        fi
+    else
+        echo "Hy2 ECH 跳过（未安装节点）"
+        if [ "$op" != rotate ]; then
+            load_ech_meta
+            [ "$action" = on ] && HY2_ECH_DISABLED=0 || HY2_ECH_DISABLED=1
+            save_ech_meta || { echo "Hy2 ECH 偏好保存失败" >&2; rc=1; }
+        fi
+    fi
+    if [ "$op" != rotate ]; then
+        ech_set_cdn "$action" || { echo "优选 ECH 失败" >&2; rc=1; }
+    fi
+    return "$rc"
 }
 
 manage_ech() {
@@ -1468,12 +1527,7 @@ manage_ech() {
             case "$target" in
                 direct) ech_apply_inbound_keys direct on "$_ECH_OPT_SNI" ;;
                 hy2) ech_apply_inbound_keys hy2 on "$_ECH_OPT_SNI" ;;
-                all)
-                    [ "$TUNNEL_MODE" != "1" ] && ech_apply_inbound_keys direct on "$_ECH_OPT_SNI" || true
-                    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
-                        ech_apply_inbound_keys hy2 on "$_ECH_OPT_SNI" || true
-                    fi
-                    ;;
+                all) xm_config_locked _ech_batch rotate "$_ECH_OPT_SNI" ;;
                 *)
                     echo "用法: xm ech rotate [direct|hy2|all] [--sni 外层域名]"
                     return 1
@@ -1487,24 +1541,10 @@ manage_ech() {
             case "$act" in
                 on|enable)
                     ech_parse_sni_opt "$@" || return 1
-                    load_ech_meta
-                    [ "$TUNNEL_MODE" != "1" ] && DIRECT_ECH_DISABLED="0"
-                    HY2_ECH_DISABLED="0"
-                    save_ech_meta
-                    [ "$TUNNEL_MODE" != "1" ] && [ -f "$CONFIG" ] && ech_apply_inbound_keys direct on "$_ECH_OPT_SNI" || true
-                    if [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 && jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
-                        ech_apply_inbound_keys hy2 on "$_ECH_OPT_SNI" || true
-                    fi
-                    ech_set_cdn on
+                    xm_config_locked _ech_batch on "$_ECH_OPT_SNI"
                     ;;
                 off|disable)
-                    load_ech_meta
-                    [ "$TUNNEL_MODE" != "1" ] && DIRECT_ECH_DISABLED="1"
-                    HY2_ECH_DISABLED="1"
-                    save_ech_meta
-                    [ "$TUNNEL_MODE" != "1" ] && ech_is_direct_enabled && ech_apply_inbound_keys direct off || true
-                    ech_is_hy2_enabled && ech_apply_inbound_keys hy2 off || true
-                    ech_set_cdn off
+                    xm_config_locked _ech_batch off
                     ;;
                 *)
                     echo "用法: xm ech all <on|off> [--sni 外层域名]"

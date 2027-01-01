@@ -21,6 +21,12 @@ trap 'rm -rf "$MOCK_BIN"' EXIT
 
 cat > "$MOCK_BIN/ss" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$1" == -u* ]]; then
+    [[ "$1" == *l* || "$1" == *a* ]] || exit 0
+    echo 'UNCONN 0 0 0.0.0.0:443 0.0.0.0:* users:(("other",pid=123,fd=5))'
+    echo 'UNCONN 0 0 [::]:8443 [::]:* users:(("xray",pid=456,fd=5))'
+    exit 0
+fi
 cat <<'OUT'
 State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
 LISTEN 0      4096   127.0.0.1:8080     0.0.0.0:*         users:(("xray",pid=1234,fd=7))
@@ -53,6 +59,8 @@ run_case() {
 
 # Regression for e012b5d: xray-owned xhttp-tunnel-in on 127.0.0.1:8080 must NOT conflict
 run_case "xray-owned 127.0.0.1:8080 not a conflict" 1 tcp 8080
+run_case "UDP listener on 443 conflicts" 0 udp 443
+run_case "xray UDP listener is ignored" 1 udp 8443
 # Real foreign conflict: nginx on 0.0.0.0:9090 MUST conflict
 run_case "nginx-owned 0.0.0.0:9090 IS a conflict" 0 tcp 9090
 # Unoccupied port MUST NOT conflict

@@ -2227,7 +2227,7 @@ check_port_conflict() {
     proc_net="${XM_PROC_NET_DIR:-${XM_PROC_ROOT:+${XM_PROC_ROOT%/}/net}}"
     [ -n "$proc_net" ] || proc_net="/proc/net"
     if command -v ss >/dev/null 2>&1; then
-        [ "$proto" = "udp" ] && flag="-unp" || flag="-tlnp"
+        [ "$proto" = "udp" ] && flag="-ulnp" || flag="-tlnp"
         if tool_out=$(LC_ALL=C ss "$flag" 2>/dev/null); then
             have_tool=1
             line=$(printf '%s\n' "$tool_out" | awk -v tp="$port" '
@@ -4355,12 +4355,28 @@ install_config_begin() {
         XRAY_INSTALL_LOCK=directory
     fi
     XRAY_INSTALL_BACKUP=""
+    XRAY_INSTALL_ECH_BACKUP=""
+    XRAY_INSTALL_PUBLISHED=0
     XRAY_INSTALL_ACTIVATING=0
 }
 
 install_config_finish() {
     local result="$1" backup="${XRAY_INSTALL_BACKUP:-}"
     [ -n "${XRAY_INSTALL_LOCK:-}" ] || return 0
+    local ech_backup="${XRAY_INSTALL_ECH_BACKUP:-}"
+    if [ "$result" = ok ] || [ "${XRAY_INSTALL_PUBLISHED:-0}" != 1 ]; then
+        [ -z "$ech_backup" ] || rm -f -- "$ech_backup"
+    else
+        # Restore both files before reactivating the previous service.
+        if [ -n "$ech_backup" ]; then
+            mv -f -- "$ech_backup" "$ECH_CONF" || log_err "请手动恢复 ECH 配置备份 $ech_backup"
+        else
+            rm -f -- "$ECH_CONF" || log_err "未能移除本次新建的 ECH 配置"
+        fi
+        if [ -z "$backup" ]; then
+            rm -f -- "$XRAY_CONFIG" || log_err "未能移除本次新建的 Xray 配置"
+        fi
+    fi
     if [ -n "$backup" ] && [ -f "$backup" ]; then
         if [ "$result" = ok ]; then
             rm -f "$backup"
@@ -4395,6 +4411,11 @@ atomic_write_xray_config() {
         return 1
     fi
     mkdir -p "$(dirname "$target_cfg")" || return 1
+    if [ -n "${XRAY_INSTALL_LOCK:-}" ] && [ -f "$ECH_CONF" ]; then
+        old=$(mktemp "$ECH_CONF.previous.XXXXXX") || return 1
+        cp -p "$ECH_CONF" "$old" || { rm -f "$old"; return 1; }
+        XRAY_INSTALL_ECH_BACKUP="$old"
+    fi
     if [ -n "${XRAY_INSTALL_LOCK:-}" ] && [ -f "$target_cfg" ]; then
         old=$(mktemp "$target_cfg.previous.XXXXXX") || return 1
         cp -p "$target_cfg" "$old" || { rm -f "$old"; return 1; }
@@ -4408,6 +4429,7 @@ atomic_write_xray_config() {
     fi
     next=$(mktemp "$target_cfg.new.XXXXXX") || return 1
     install -m 600 "$tmp_cfg" "$next" && mv -f "$next" "$target_cfg" || { rm -f "$next"; return 1; }
+    XRAY_INSTALL_PUBLISHED=1
 }
 
 

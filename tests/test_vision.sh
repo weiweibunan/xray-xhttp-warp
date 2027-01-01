@@ -65,9 +65,59 @@ jq -e '.inbounds[-1] | .tag == "vision-in" and .port == 9443 and
     jq 'del(.inbounds[-1].streamSettings.tlsSettings.echServerKeys)' "$CONFIG" > "$tmp/legacy"
     cp "$tmp/legacy" "$CONFIG"
     if _doctor_check_ech_parity >/dev/null; then exit 1; fi
+    jq '(.inbounds[] | select(.tag=="xhttp-h3-in").streamSettings.tlsSettings.echServerKeys)="independent-h3"
+        | .inbounds += [{tag:"hysteria2-in",streamSettings:{security:"tls",tlsSettings:{echServerKeys:"independent-hy2"}}}]' "$CONFIG" > "$tmp/split"
+    cp "$tmp/split" "$CONFIG"
     _doctor_fix_ech_parity
+    [ "$(ech_get_inbound_keys xhttp-h3-in)" = independent-h3 ]
+    [ "$(ech_get_inbound_keys hysteria2-in)" = independent-hy2 ]
     _doctor_check_ech_parity
     [ "$(ech_get_inbound_keys vision-in)" = secret-second.example ]
+    (
+        _system_cert_has_dns_san() { [ "$1" = domain ]; }
+        CONFIG="$tmp/ip"
+        jq 'del(.inbounds[].streamSettings.tlsSettings.echServerKeys)' "$tmp/split" > "$CONFIG"
+        cp "$CONFIG" "$tmp/unchanged"
+        echo HY2_ECH_DISABLED=0 >> "$ECH_CONF"
+        _doctor_check_ech_parity ip
+        _doctor_fix_ech_parity ip
+        cmp "$CONFIG" "$tmp/unchanged"
+        if _doctor_check_ech_parity domain >/dev/null; then exit 1; fi
+        count=0
+        ech_generate_pair() { count=$((count+1)); _ECH_GEN_KEYS="fresh-$count"; }
+        _doctor_fix_ech_parity domain
+        _doctor_check_ech_parity domain
+        [ -n "$(ech_get_inbound_keys vision-in)" ]
+        [ "$(ech_get_inbound_keys vision-in)" != "$(ech_get_inbound_keys hysteria2-in)" ]
+    )
+    (
+        ech_apply_inbound_keys() { echo "$1 $2" >> "$tmp/calls"; [ "$1" != direct ]; }
+        ech_set_cdn() { echo cdn >> "$tmp/calls"; }
+        for args in 'rotate all' 'all on' 'all off'; do
+            read -r verb op <<< "$args"
+            if manage_ech "$verb" "$op" > "$tmp/output" 2>&1; then exit 1; fi
+            grep -q '直连 ECH 失败' "$tmp/output"
+            grep -q 'Hy2 ECH 成功' "$tmp/output"
+        done
+        [ "$(grep -c ^cdn "$tmp/calls")" = 2 ]
+        ech_apply_inbound_keys() { return 0; }
+        manage_ech rotate all >/dev/null
+        ech_set_cdn() { return 1; }
+        if manage_ech all off >/dev/null 2>&1; then exit 1; fi
+    )
+    echo 'tls: unrecognized name' > "$tmp/log"
+    _ech_check_rejection 000 "$tmp/log" 0 mock >/dev/null
+    for code in 200 204 301 403 500; do
+        if _ech_check_rejection "$code" "$tmp/log" 0 mock >/dev/null; then exit 1; fi
+    done
+    offset=$(wc -c < "$tmp/log")
+    echo "i/o timeout" >> "$tmp/log"
+    rc=0
+    _ech_check_rejection 000 "$tmp/log" "$offset" mock >/dev/null || rc=$?
+    [ "$rc" = 2 ]
+    cp "$tmp/legacy" "$CONFIG"
+    _doctor_fix_ech_parity
+    echo "[OK] Independent ECH keys, IP certificates, batch errors and TLS rejection evidence"
     _vision_render 9446 > "$tmp/render"
     jq -e '.inbounds[-1].streamSettings.tlsSettings.echServerKeys == "secret-second.example"' "$tmp/render" >/dev/null
     cp "$tmp/base" "$tmp/reinstall"

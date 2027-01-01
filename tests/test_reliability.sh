@@ -121,17 +121,29 @@ echo "[OK] Vision export/import, invalid ports and reinstall conflicts"
     is_systemd() { return 0; }
     systemctl() { echo "$*" >> "$tmp/services"; }
     cp "$CONFIG" "$tmp/pre-install"
+    echo old > "$ECH_CONF"
     install_config_begin
     if xm_config_locked true 2>/dev/null; then exit 1; fi
     atomic_write_xray_config "$tmp/base" "$XRAY_CONFIG"
+    echo changed > "$ECH_CONF"
     XRAY_INSTALL_ACTIVATING=1
     install_config_finish failed 2>/dev/null
     cmp "$CONFIG" "$tmp/pre-install"
+    grep -qx old "$ECH_CONF"
     grep -q '^restart xray$' "$tmp/services"
     install_config_begin
     atomic_write_xray_config "$tmp/base" "$XRAY_CONFIG"
+    echo committed > "$ECH_CONF"
     install_config_finish ok
+    grep -qx committed "$ECH_CONF"
+    if compgen -G "$ECH_CONF.previous.*" >/dev/null; then exit 1; fi
     cmp "$CONFIG" "$tmp/base"
+    XRAY_CONFIG="$tmp/fresh.json"; ECH_CONF="$tmp/fresh.conf"
+    install_config_begin
+    atomic_write_xray_config "$tmp/base" "$XRAY_CONFIG"
+    echo new > "$ECH_CONF"
+    install_config_finish failed
+    [ ! -e "$XRAY_CONFIG" ] && [ ! -e "$ECH_CONF" ] || exit 1
     xm_config_locked true
 )
 echo "[OK] Installer lock and failed activation recovery"

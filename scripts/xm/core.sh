@@ -440,15 +440,16 @@ load_ech_meta() {
 save_ech_meta() {
     mkdir -p "$(dirname "$ECH_CONF")"
     local tmp_ech
-    tmp_ech=$(mktemp "$(dirname "$ECH_CONF")/.ech.XXXXXX.conf")
+    tmp_ech=$(mktemp "$(dirname "$ECH_CONF")/.ech.XXXXXX.conf") || return 1
     {
         printf 'CF_ECH_ENABLED="%s"\n' "${CF_ECH_ENABLED:-1}"
         printf 'CF_ECH_CONFIG="%s"\n' "${CF_ECH_CONFIG:-$ECH_DEFAULT_CF_CONFIG}"
         printf 'DIRECT_ECH_DISABLED="%s"\n' "${DIRECT_ECH_DISABLED:-0}"
         printf 'HY2_ECH_DISABLED="%s"\n' "${HY2_ECH_DISABLED:-0}"
-    } > "$tmp_ech"
-    chmod 600 "$tmp_ech"
-    mv -f "$tmp_ech" "$ECH_CONF"
+    } > "$tmp_ech" && chmod 600 "$tmp_ech" && mv -f "$tmp_ech" "$ECH_CONF" || {
+        rm -f -- "$tmp_ech"
+        return 1
+    }
 }
 
 load_ech_meta

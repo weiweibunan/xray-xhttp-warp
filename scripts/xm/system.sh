@@ -2008,147 +2008,98 @@ _doctor_check_sni_sync() {
     return 0
 }
 
-_doctor_check_ech_parity() {
-    [ "${TUNNEL_MODE:-0}" = "1" ] && return 0
-    [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 0
+_doctor_check_ech_parity() { _doctor_ech_parity check "$@"; }
+_doctor_fix_ech_parity() { xm_config_locked _doctor_ech_parity fix "$@"; }
 
-    local d_flag="" h_flag=""
-    if [ -n "${ECH_CONF:-}" ] && [ -f "$ECH_CONF" ]; then
-        d_flag=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
-        h_flag=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
-    fi
-
-    local has_tcp=0 has_h3=0 has_hy2=0 tcp_ek="" h3_ek="" hy2_ek="" distinct_dir_cnt=0 _ech_meta=""
-    _ech_meta=$(jq -r '
-        [
-            ([(.inbounds // [])[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") and ((.streamSettings.security // "") == "tls"))] | length),
-            ([(.inbounds // [])[] | select(.tag == "xhttp-h3-in" and ((.streamSettings.security // "") == "tls"))] | length),
-            ([(.inbounds // [])[] | select(.tag == "hysteria2-in" and ((.streamSettings.security // "") == "tls"))] | length),
-            ([(.inbounds // [])[] | select((.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in" or .tag == "vision-in") and ((.streamSettings.security // "") == "tls")) | (.streamSettings.tlsSettings.echServerKeys // "")] | unique | length),
-            (([(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
-            (([(.inbounds // [])[] | select(.tag == "xhttp-h3-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
-            (([(.inbounds // [])[] | select(.tag == "hysteria2-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-")
-        ] | @tsv
-    ' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
-    if [ -n "$_ech_meta" ]; then
-        IFS=$'\t' read -r has_tcp has_h3 has_hy2 distinct_dir_cnt tcp_ek h3_ek hy2_ek <<< "$_ech_meta" || true
-        [ "$tcp_ek" = "-" ] && tcp_ek=""
-        [ "$h3_ek" = "-" ] && h3_ek=""
-        [ "$hy2_ek" = "-" ] && hy2_ek=""
-    fi
-
-    local -a probs=()
-    if [ "$d_flag" = "1" ]; then
-        if [ -n "$tcp_ek" ] || [ -n "$h3_ek" ] || [ "$distinct_dir_cnt" -gt 1 ]; then
-            probs+=("直连 ECH 已关闭但入站残留 echServerKeys")
-        fi
-    else
-        if [ "$distinct_dir_cnt" -gt 1 ]; then
-            probs+=("直连 XHTTP / Vision 入站 echServerKeys 缺失或不一致")
-        elif [ "$((has_tcp + has_h3))" -gt 0 ] && [ -z "$tcp_ek" ] && [ -z "$h3_ek" ] && [ "$d_flag" = "0" ]; then
-            probs+=("ech.conf 已启用直连 ECH 但直连入站缺失 echServerKeys")
-        fi
-    fi
-
-    if [ "$has_hy2" -gt 0 ]; then
-        if [ "$h_flag" = "1" ] && [ -n "$hy2_ek" ]; then
-            probs+=("Hy2 ECH 已关闭但 hysteria2-in 残留 echServerKeys")
-        elif [ "$h_flag" = "0" ] && [ -z "$hy2_ek" ]; then
-            probs+=("ech.conf 已启用 Hy2 ECH 但 hysteria2-in 缺失 echServerKeys")
-        fi
-    fi
-
-    if [ "${#probs[@]}" -gt 0 ]; then
-        local joined="" p
-        for p in "${probs[@]}"; do
-            joined+="${joined:+; }${p}"
-        done
-        printf '%s' "$joined"
-        return 1
-    fi
-    return 0
-}
-
-_doctor_fix_ech_parity() { xm_config_locked _doctor_fix_ech_parity_locked "$@"; }
-
-_doctor_fix_ech_parity_locked() {
-    [ "${TUNNEL_MODE:-0}" = "1" ] && return 0
+# Use the same decision for diagnosis and repair. A dash means no TLS inbound,
+# an underscore means an inbound without keys (neither is a base64 key).
+_doctor_ech_parity() {
+    local action="$1" cert="${2:-}"
+    [ "${TUNNEL_MODE:-0}" = 1 ] && return 0
     [ -f "$CONFIG" ] && command -v jq >/dev/null 2>&1 || return 1
-
-    local d_flag="" h_flag=""
-    if [ -n "${ECH_CONF:-}" ] && [ -f "$ECH_CONF" ]; then
-        d_flag=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
-        h_flag=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \t\r\n" || true)
-    fi
-
-    local tcp_ek="" h3_ek="" hy2_ek="" seed_ek="" dir_target="" hy2_target="__KEEP__" _ech_fmeta=""
-    _ech_fmeta=$(jq -r '
-        [
-            (([(.inbounds // [])[] | select(.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
-            (([(.inbounds // [])[] | select(.tag == "xhttp-h3-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-"),
-            (([(.inbounds // [])[] | select(.tag == "hysteria2-in") | .streamSettings.tlsSettings.echServerKeys // empty | select(length > 0)][0]) // "-")
-        ] | @tsv
-    ' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
-    if [ -n "$_ech_fmeta" ]; then
-        IFS=$'\t' read -r tcp_ek h3_ek hy2_ek <<< "$_ech_fmeta" || true
-        [ "$tcp_ek" = "-" ] && tcp_ek=""
-        [ "$h3_ek" = "-" ] && h3_ek=""
-        [ "$hy2_ek" = "-" ] && hy2_ek=""
-    fi
-    seed_ek="${tcp_ek:-${h3_ek:-$hy2_ek}}"
-
-    if [ -z "$seed_ek" ] && { [ "$d_flag" = "0" ] || [ "$h_flag" = "0" ]; }; then
-        if declare -F ech_generate_pair >/dev/null 2>&1 && ech_generate_pair "${ECH_DEFAULT_OUTER_SNI:-cloudflare-ech.com}" >/dev/null 2>&1; then
-            seed_ek="${_ECH_GEN_KEYS:-}"
-        elif [ -x "$XRAY_BIN" ]; then
-            local raw_gen=""
-            raw_gen=$("$XRAY_BIN" tls ech --serverName "${ECH_DEFAULT_OUTER_SNI:-cloudflare-ech.com}" 2>/dev/null || true)
-            seed_ek=$(printf '%s\n' "$raw_gen" | awk -F': *' 'tolower($1) ~ /server key/ {print $2; exit}' | tr -d ' \t\r\n')
-        fi
-    fi
-
-    if [ "$d_flag" = "1" ]; then
-        dir_target="__DEL__"
-    elif [ -n "${tcp_ek:-$h3_ek}" ] || [ "$d_flag" = "0" ]; then
-        dir_target="${tcp_ek:-${h3_ek:-$seed_ek}}"
-        [ -n "$dir_target" ] || dir_target="__KEEP__"
-    else
-        dir_target="__DEL__"
-    fi
-
-    if [ "$h_flag" = "1" ]; then
-        hy2_target="__DEL__"
-    elif [ "$h_flag" = "0" ] && [ -z "$hy2_ek" ]; then
-        hy2_target="${seed_ek:-__KEEP__}"
-    fi
-
-    local tmp_dir tmp_cfg
-    tmp_dir=$(mktemp -d)
-    tmp_cfg="${tmp_dir}/config.json"
-    if jq --arg dt "$dir_target" --arg ht "$hy2_target" '
-        .inbounds |= map(
-            if (.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or .tag == "xhttp-h3-in" or .tag == "vision-in") and ((.streamSettings.security // "") == "tls") then
-                if $dt == "__DEL__" then
-                    .streamSettings.tlsSettings |= del(.echServerKeys)
-                elif $dt != "__KEEP__" then
-                    .streamSettings.tlsSettings.echServerKeys = $dt
-                else . end
-            elif .tag == "hysteria2-in" and ((.streamSettings.security // "") == "tls") then
-                if $ht == "__DEL__" then
-                    .streamSettings.tlsSettings |= del(.echServerKeys)
-                elif $ht != "__KEEP__" then
-                    .streamSettings.tlsSettings.echServerKeys = $ht
-                else . end
-            else . end
-        )
-    ' "$CONFIG" > "$tmp_cfg" 2>/dev/null && \
-       { [ ! -x "${XRAY_BIN:-}" ] || XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1; }; then
-        xm_commit_config "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
-        rm -rf "$tmp_dir"
+    if [ -n "$cert" ] && ! _system_cert_has_dns_san "$cert"; then
         return 0
     fi
+    local d_flag="" h_flag="" meta tcp vis h3 hy2 direct="" independent=""
+    if [ -f "${ECH_CONF:-}" ]; then
+        d_flag=$(grep '^DIRECT_ECH_DISABLED=' "$ECH_CONF" | head -n1 | cut -d= -f2 | tr -d "\"' \t\r\n" || true)
+        h_flag=$(grep '^HY2_ECH_DISABLED=' "$ECH_CONF" | head -n1 | cut -d= -f2 | tr -d "\"' \t\r\n" || true)
+    fi
+    meta=$(jq -r '
+        def key($tags):
+            first(.inbounds[]? | select(.streamSettings.security == "tls")
+                | select(.tag as $t | $tags | index($t))
+                | .streamSettings.tlsSettings.echServerKeys // ""
+                | if . == "" then "_" else . end) // "-";
+        [key(["xhttp-cdn-443-in","xhttp-direct-in"]),key(["vision-in"]),
+         key(["xhttp-h3-in"]),key(["hysteria2-in"])] | @tsv
+    ' "$CONFIG" | tr -d '\r') || return 1
+    IFS=$'\t' read -r tcp vis h3 hy2 <<< "$meta"
+    [ -n "$hy2" ] || return 1
+
+    local -a probs=()
+    local k
+    for k in "$tcp" "$vis" "$h3"; do
+        if [[ "$k" != - && "$k" != _ ]]; then direct="$k"; break; fi
+    done
+    if [ "$d_flag" = 1 ]; then
+        if [ -n "$direct" ]; then
+            probs+=("直连 ECH 已关闭但入站残留密钥")
+            direct=delete
+        fi
+    elif [ -n "$direct" ] || [ "$d_flag" = 0 ]; then
+        if [[ "$tcp" == _ || "$vis" == _ || "$h3" == _ ]]; then
+            probs+=("直连入站缺失 ECH 密钥")
+            if [ -z "$direct" ] && [ "$action" = fix ]; then
+                ech_generate_pair "$ECH_DEFAULT_OUTER_SNI" >/dev/null || return 1
+                direct="${_ECH_GEN_KEYS:-}"
+                [ -n "$direct" ] || return 1
+            fi
+        fi
+        if [[ "$vis" != - && "$vis" != _ && "$tcp" != - && "$tcp" != _ && "$vis" != "$tcp" ]]; then
+            probs+=("Vision 与 TCP 的 ECH 密钥不同步")
+        fi
+    fi
+    if [[ "$h_flag" == 1 && "$hy2" != - && "$hy2" != _ ]]; then
+        probs+=("Hy2 ECH 已关闭但入站残留密钥")
+        independent=delete
+    elif [[ "$h_flag" == 0 && "$hy2" == _ ]]; then
+        probs+=("Hy2 缺失 ECH 密钥")
+        if [ "$action" = fix ]; then
+            ech_generate_pair "$ECH_DEFAULT_OUTER_SNI" >/dev/null || return 1
+            independent="${_ECH_GEN_KEYS:-}"
+            [ -n "$independent" ] || return 1
+        fi
+    fi
+    [ "${#probs[@]}" -gt 0 ] || return 0
+    if [ "$action" = check ]; then
+        printf '%s' "${probs[*]}"
+        return 1
+    fi
+
+    local tmp_dir tmp_cfg rc=1
+    tmp_dir=$(mktemp -d) || return 1
+    tmp_cfg="$tmp_dir/config.json"
+    if jq --arg dt "$direct" --arg ht "$independent" '
+        def applykey($key):
+            if $key == "delete" then del(.streamSettings.tlsSettings.echServerKeys)
+            elif $key != "" then .streamSettings.tlsSettings.echServerKeys = $key
+            else . end;
+        .inbounds |= map(
+            if .streamSettings.security != "tls" then .
+            elif .tag == "hysteria2-in" then applykey($ht)
+            elif .tag == "xhttp-h3-in" and $dt != "delete" and
+                 (.streamSettings.tlsSettings.echServerKeys // "") != "" then .
+            elif (.tag == "xhttp-cdn-443-in" or .tag == "xhttp-direct-in" or
+                  .tag == "xhttp-h3-in" or .tag == "vision-in") then applykey($dt)
+            else . end)
+    ' "$CONFIG" > "$tmp_cfg" &&
+       XRAY_LOCATION_ASSET="$XRAY_ASSET_DIR" "$XRAY_BIN" run -test -c "$tmp_cfg" >/dev/null 2>&1 &&
+       xm_commit_config "$tmp_cfg"; then
+        rc=0
+    fi
     rm -rf "$tmp_dir"
-    return 1
+    return "$rc"
 }
 
 _doctor_snapshot_tcp_listeners() {
@@ -2747,10 +2698,10 @@ manage_doctor() {
             fi
 
             local ech_desync4=0 ech_msg4=""
-            if ! ech_msg4=$(_doctor_check_ech_parity); then
+            if ! ech_msg4=$(_doctor_check_ech_parity "$cert4"); then
                 ech_desync4=1
                 if [ "$do_fix" -eq 1 ]; then
-                    if _doctor_fix_ech_parity >/dev/null 2>&1 && ech_msg4=$(_doctor_check_ech_parity); then
+                    if _doctor_fix_ech_parity "$cert4" >/dev/null 2>&1 && ech_msg4=$(_doctor_check_ech_parity "$cert4"); then
                         ech_desync4=0
                         need_reload4=0
                         fx4="true"
@@ -2783,6 +2734,7 @@ manage_doctor() {
                 if [ "$is_acme_ca4" -eq 1 ] && [ -z "$renew_note4" ]; then
                     renew_note4="，acme.sh 托管证书"
                 fi
+                [ "$sni_state4" = true ] || renew_note4+="，ECH 不适用"
 
                 if [ "$need_renew4" -eq 1 ]; then
                     if [ "$is_short4" -eq 1 ]; then
