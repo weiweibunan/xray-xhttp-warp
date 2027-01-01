@@ -1365,6 +1365,8 @@ _route_warn_if_warp_unreachable() {
         if [[ ! "$wg_sk" =~ ^[A-Za-z0-9+/]{43}=$ ]] || [ -z "$wg_ep" ]; then
             echo -e "${YELLOW}⚠️ 警告: 当前内置 WireGuard WARP 密钥或 Endpoint (${wg_ep:-未设置}) 无效，请执行 'xm warp register' 重新初始化！${PLAIN}"
         fi
+    elif jq -e '.outbounds[]?|select(.tag=="warp-out" and .protocol=="masque")' "$CONFIG" >/dev/null; then
+        echo "WARP 出口使用 Xray MASQUE"
     elif { [ "$hv4" -eq 0 ] || [ "$hv6" -eq 0 ]; }; then
         echo -e "${YELLOW}⚠️ 提示: 当前为单协议栈主机且未启用 WARP 出站，反协议栈目标将无法兜底转发（可执行 'xm warp mode wg' 一键启用内置 WARP）。${PLAIN}"
     fi

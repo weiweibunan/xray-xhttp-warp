@@ -18,6 +18,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | 没有公网入站端口的容器或 NAT VPS | **2 · Cloudflare Tunnel** | 准备隧道 Token 和域名，[设置本地回源](docs/setup.md#隧道模式) |
 | 已安装，想保留参数重装 | **3 · 保留参数重装** | 仅更新管理脚本时直接运行 `xm update-script` |
 
+安装后可用 `xm warp mode` 在 WireGuard、原生 MASQUE 和官方客户端之间切换。[MASQUE 设置与出口测试](docs/commands.md#warp-常用操作)
+
 原生模式也可以加装 Tunnel。全套安装会配置 WARP 和系统网络参数。需要指定端口或跳过 Vision 时，见[安装参数](docs/setup.md#安装参数)。
 
 ## 获取节点
@@ -67,7 +69,7 @@ flowchart TD
         OutDirect["freedom (直连)"]
         OutBlock["freedom firewall (拦截 geoip:private)"]
         OutWarpV6V4["freedom (ForceIPv6v4 IPv6 优先，回退 IPv4)"]
-        WarpEngine["内置用户态 WireGuard (自适应协议栈 domainStrategy) 或 socks-warp"]
+        WarpEngine["内置 WireGuard / MASQUE 或官方客户端 SOCKS5"]
     end
 
     TargetDirect["常规国际网站 (原生 VPS 速度)"]
@@ -106,7 +108,7 @@ flowchart TD
     Inbound --> Router{"Xray 路由分流 (AsIs)"}
     Router -->|私网/回环 IP| OutBlock["freedom firewall (拦截 geoip:private)"]
     Router -->|常规流量| OutDirect["freedom (容器直连出站)"] --> TargetDirect["国际互联网络"]
-    Router -->|geosite:openai / geosite:google-deepmind| OutWarp["内置 WireGuard (IPv6 优先，回退 IPv4)"] --> TargetAI["Cloudflare WARP IPv6 优先出口 (OpenAI / Gemini)"]
+    Router -->|geosite:openai / geosite:google-deepmind| OutWarp["内置 WireGuard / MASQUE（IPv6 优先，回退 IPv4）"] --> TargetAI["Cloudflare WARP IPv6 优先出口 (OpenAI / Gemini)"]
 ```
 
 </details>

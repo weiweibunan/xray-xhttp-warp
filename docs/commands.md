@@ -79,11 +79,19 @@ xm ech test --vision-only
 | 查看引擎状态与账户信息 | `xm warp status`、`xm warp info` |
 | 模拟目标域名的分流结果 | `xm route test example.com` |
 | 检测出口 | `xm warp test`，加 `--ai` 检测指定在线服务 |
-| 切换引擎 | `xm warp mode wg` 或 `xm warp mode client` |
+| 切换引擎 | `xm warp mode wg`、`xm warp mode masque` 或 `xm warp mode client` |
+| 单独测试 MASQUE | `xm warp masque test h2` 或 `xm warp masque test h3`，不改当前配置 |
+| 指定 MASQUE 传输 | `xm warp mode masque h2` 或 `xm warp mode masque h3` |
 | 检测 WireGuard 接入点 | `xm warp endpoint auto`，确认应用时加 `--apply` |
 | 尝试恢复出口连接 | `xm warp heal` |
 | 管理定时自愈 | `xm warp watchdog status` 查看，把 `status` 换成 `on` 或 `off` 启停 |
 | 查看其他操作 | `xm warp --help`，包含许可证、注册、端口、日志和更新 |
+
+**首次使用原生 MASQUE**　先安装支持 MASQUE 的 Xray、jq、curl 和 OpenSSL，并确认已有 WARP 出站。运行 `xm warp mode` 选 3 注册，或将已有 usque 配置复制到 `/etc/xray/warp-masque.json` 并设为 600。也可阅读并同意 [Cloudflare 条款](https://www.cloudflare.com/application/terms/) 后运行 `xm warp masque register --accept-tos`。注册使用非官方接口，复用本地设备，不更换已有 WireGuard 密钥。
+
+`xm warp mode masque` 先测 H2（TCP 443），失败再测 H3（UDP 443）。指定协议时仅测该协议。临时 Xray 通过本地 SOCKS 请求 Cloudflare trace，只有返回 `warp=on` 或 `warp=plus` 才会切换。切换不会停止已安装的官方客户端。
+
+MASQUE 下 `xm warp test` 检查当前出站，`xm warp heal` 失败时验证另一种传输，均不做 AI 解锁测试。重装或导出迁移命令前先切回 wg 或 client。默认卸载删除本机 MASQUE 凭据，`--keep-warp` 可保留。
 
 ## 系统与维护
 

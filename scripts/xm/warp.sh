@@ -1,5 +1,5 @@
 #!/bin/bash
-# xm 模块: Cloudflare WARP 双引擎管理 (Xray 内置用户态 WireGuard + 官方 warp-cli SOCKS5)
+# xm 模块: Cloudflare WARP 三引擎管理 (Xray 内置用户态 WireGuard / MASQUE + 官方 warp-cli SOCKS5)
 
 : "${RED:=\033[31m}"
 : "${GREEN:=\033[32m}"
@@ -92,13 +92,16 @@ EOF
 warp_print_help() {
     cat << 'EOF'
 ====================================================================
-      Cloudflare WARP 双引擎分流管理中心 (xm warp / xm 14 / warp)
+      Cloudflare WARP 三引擎分流管理中心 (xm warp / xm 14 / warp)
 ====================================================================
 用法:
-  xm warp                                  打开交互式双引擎 WARP 管理中心
+  xm warp                                  打开交互式三引擎 WARP 管理中心
   xm warp status                           查看当前引擎状态、隧道地址、Endpoint 与分流规则
   xm warp info                             查看 WARP 设备注册 ID、账户类型 (Free/WARP+) 与凭据摘要
-  xm warp mode [wg|client|status] [选项]   在内置 WireGuard 与官方 warp-cli 客户端之间无损切换
+  xm warp mode [wg|client|masque|status] [选项]   切换 WARP 引擎
+  xm warp masque register --accept-tos     注册独立设备，使用前请阅读 https://www.cloudflare.com/application/terms/
+  xm warp masque test [h2|h3]              仅验证 MASQUE 出口
+  xm warp mode masque [h2|h3]              默认 H2，验证出口成功后才切换
       wg                                   切换至 Xray 内置用户态 WireGuard (免 warp-svc 省 ~100MB 内存，全发行版通用)
       client                               切换至官方 warp-cli 本地 SOCKS5 代理模式 (127.0.0.1:40000)
       --endpoint <HOST:PORT>               切换至 wg 模式时指定自定义 Endpoint
@@ -155,7 +158,19 @@ is_valid_warp_wg_key() {
     [[ "${1:-}" =~ ^[A-Za-z0-9+/]{43}=$ ]]
 }
 
+warp_is_masque() {
+    [ -s "$CONFIG" ] && grep -q '"masque"' "$CONFIG" || return 1
+    if command -v jq >/dev/null 2>&1; then
+        jq -e '.outbounds[]? | select(.tag=="warp-out" and .protocol=="masque")' "$CONFIG" >/dev/null 2>&1
+    fi
+}
+
+warp_masque_proto() {
+    jq -r '.outbounds[]?|select(.tag=="warp-out" and .protocol=="masque")|.streamSettings.tlsSettings.alpn[0]' "$CONFIG" | tr -d '\r'
+}
+
 is_using_builtin_warp_wg() {
+    warp_is_masque && return 1
     if [ -f "$CONFIG" ]; then
         if command -v jq >/dev/null 2>&1; then
             if jq -e '([.outbounds[]? | select(.protocol=="wireguard")] | length > 0) and ([.outbounds[]? | select(.tag=="socks-warp")] | length == 0)' "$CONFIG" >/dev/null 2>&1; then
@@ -189,7 +204,9 @@ warp_has_client_outbound() {
 }
 
 warp_detect_engine_mode() {
-    if is_using_builtin_warp_wg; then
+    if warp_is_masque; then
+        echo masque
+    elif is_using_builtin_warp_wg; then
         echo "wg"
     elif warp_has_client_outbound; then
         echo "client"
@@ -508,7 +525,7 @@ _warp_extract_config_wg_meta() {
                 (if ($w.settings.reserved | type) == "array" and ($w.settings.reserved | length) == 3 then ($w.settings.reserved | @json) else "" end),
                 ($w.settings.peers[0].endpoint // "")
               end
-        ' "$CONFIG" 2>/dev/null || true)
+        ' "$CONFIG" 2>/dev/null | tr -d '\r' || true)
     else
         raw=$(awk '
             function json_str(src, key,    pat, s, i, ch, out) {
@@ -617,7 +634,7 @@ warp_load_cache_json() {
                 (.access_token // .token // ""),
                 (.license_key // .license // ""),
                 (.account_type // "")
-            ' "$WARP_CACHE_FILE" 2>/dev/null || true)
+            ' "$WARP_CACHE_FILE" 2>/dev/null | tr -d '\r' || true)
         else
             raw=$(awk '
                 function json_str(src, key,    pat, s, i, ch, out) {
@@ -1769,6 +1786,11 @@ EOF
 }
 
 warp_manage_mode() {
+    if [ "${1:-}" = masque ]; then
+        shift
+        xm_config_locked _mq_apply switch "$@"
+        return $?
+    fi
     if _warp_args_want_help "$@"; then warp_print_help; return 0; fi
     local target="" opt_ep="" opt_lic="" opt_port="" keep_svc=0 auto_yes=0 force_flag=0
     while [ "$#" -gt 0 ]; do
@@ -1789,7 +1811,7 @@ warp_manage_mode() {
             --force) force_flag=1; shift ;;
             --yes|-y) auto_yes=1; shift ;;
             *)
-                echo -e "${RED}❌ 未知模式或参数: $1（用法: xm warp mode [wg|client|status]）${PLAIN}"
+                echo -e "${RED}❌ 未知模式或参数: $1（用法: xm warp mode [wg|client|masque|status]）${PLAIN}"
                 return 1 ;;
         esac
     done
@@ -1802,9 +1824,10 @@ warp_manage_mode() {
 
     if [ "$target" = "status" ]; then
         echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e "${GREEN}           Cloudflare WARP 双引擎模式状态         ${PLAIN}"
+        echo -e "${GREEN}           Cloudflare WARP 三引擎模式状态         ${PLAIN}"
         echo -e "${BLUE}==================================================${PLAIN}"
         case "$cur_eng" in
+            masque) echo "  当前激活引擎 : Xray MASQUE $(warp_masque_proto)" ;;
             wg)     echo -e "  当前激活引擎 : ${GREEN}wg — Xray 内置用户态 WireGuard (noKernelTun)${PLAIN}" ;;
             client) echo -e "  当前激活引擎 : ${CYAN}client — 官方 warp-cli 本地 SOCKS5 代理${PLAIN}" ;;
             *)      echo -e "  当前激活引擎 : ${YELLOW}未配置 WARP 出站${PLAIN}" ;;
@@ -1821,13 +1844,15 @@ warp_manage_mode() {
         echo -e "请选择要切换的 WARP 出站引擎："
         echo -e "  ${GREEN}1.${PLAIN} Xray 内置用户态 WireGuard (${GREEN}wg${PLAIN})     — 免守护进程省 ~100MB 内存，Alpine/Rocky/Debian 全通用 $([ "$cur_eng" = "wg" ] && echo "${YELLOW}👈 [当前]${PLAIN}")"
         echo -e "  ${GREEN}2.${PLAIN} 官方客户端 SOCKS5 代理 (${CYAN}client${PLAIN}) — 使用官方 warp-svc 守护进程 (支持 MASQUE 协议) $([ "$cur_eng" = "client" ] && echo "${YELLOW}👈 [当前]${PLAIN}")"
+        echo "  3. Xray MASQUE（默认 H2，可选 H3）"
         echo -e "  ${YELLOW}0.${PLAIN} 取消返回"
         local sel=""
-        read_tty -r -p "请选择 [0-2]: " sel || return 0
+        read_tty -r -p "请选择 [0-3]: " sel || return 0
         sel=$(printf '%s' "$sel" | tr -d ' \t\r\n')
         case "$sel" in
             1|wg) target="wg" ;;
             2|client) target="client" ;;
+            3|masque) _mq_menu; return $? ;;
             *) return 0 ;;
         esac
     fi
@@ -3239,9 +3264,18 @@ warp_interactive_menu() {
         cli=$(command -v warp-cli || true)
         eng=$(warp_detect_engine_mode)
         echo ""
-        if [ "$eng" = "wg" ]; then
+        if [ "$eng" = masque ]; then
+            warp_manage_mode status
+            echo "  1. 测试当前出口   2. 切换引擎或传输   0. 返回"
+            read_tty -r -p "请选择 [0-2]: " choice || return 0
+            case "$choice" in
+                1) _mq_apply current || true ;;
+                2) warp_manage_mode || true ;;
+                0|"") return 0 ;;
+            esac
+        elif [ "$eng" = "wg" ]; then
             warp_show_wg_status
-            echo -e "${CYAN}Cloudflare WARP 双引擎管理中心 [当前引擎: 内置 WireGuard]:${PLAIN}"
+            echo -e "${CYAN}Cloudflare WARP 三引擎管理中心 [当前引擎: 内置 WireGuard]:${PLAIN}"
             echo -e "  ${GREEN}1.${PLAIN} 查看内置 WireGuard 详细状态 (status)"
             echo -e "  ${GREEN}2.${PLAIN} 实测 IPv4 & IPv6 双栈出口连通性 (test)"
             echo -e "  ${GREEN}3.${PLAIN} 实测 AI 与流媒体解锁矩阵 [ChatGPT/Claude/Gemini/Netflix/YT] (test --ai)"
@@ -3250,7 +3284,7 @@ warp_interactive_menu() {
             echo -e "  ${GREEN}6.${PLAIN} 绑定 WARP+ 许可证密钥 (license)"
             echo -e "  ${GREEN}7.${PLAIN} 重新向 Cloudflare 注册刷新干净出口 IP (register)"
             echo -e "  ${GREEN}8.${PLAIN} 查看设备注册 ID 与凭据摘要 (info)"
-            echo -e "  ${GREEN}9.${PLAIN} 无损切换 WARP 出站引擎 [wg <-> warp-cli] (mode)"
+            echo -e "  ${GREEN}9.${PLAIN} 无损切换 WARP 出站引擎 [wg / MASQUE / warp-cli] (mode)"
             echo -e "  ${GREEN}10.${PLAIN} 重载 Xray WireGuard 连接 (restart)"
             echo -e "  ${GREEN}11.${PLAIN} 一键自愈断流端口 / AI 403 风控自动换 IP (heal)"
             echo -e "  ${GREEN}12.${PLAIN} 配置后台无人值守定时自愈看门狗 (watchdog) $(_warp_watchdog_menu_badge)"
@@ -3286,7 +3320,7 @@ warp_interactive_menu() {
             cur_st=$("$cli" --accept-tos status 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g' || echo '未知')
             cur_p=$(warp_detect_socks_port "" "$cli")
             echo -e "${BLUE}==================================================${PLAIN}"
-            echo -e "${GREEN}      Cloudflare WARP 双引擎管理中心 [warp-cli]   ${PLAIN}"
+            echo -e "${GREEN}      Cloudflare WARP 三引擎管理中心 [warp-cli]   ${PLAIN}"
             echo -e "  当前引擎 : ${CYAN}[warp-cli] 本地 SOCKS5 (127.0.0.1:${cur_p})${PLAIN}"
             echo -e "  连接状态 : ${CYAN}${cur_st:-未知}${PLAIN}"
             echo -e "${BLUE}==================================================${PLAIN}"
@@ -3297,7 +3331,7 @@ warp_interactive_menu() {
             echo -e "  ${GREEN}5.${PLAIN} 绑定 WARP+ 许可证密钥 (license)"
             echo -e "  ${GREEN}6.${PLAIN} 重新注册刷新干净 WARP 出口 IP (register)"
             echo -e "  ${GREEN}7.${PLAIN} 修改 SOCKS5 监听端口并同步 Xray (port)"
-            echo -e "  ${GREEN}8.${PLAIN} 无损切换至 Xray 内置用户态 WireGuard 引擎 [省 ~100MB 内存] (mode wg)"
+            echo -e "  ${GREEN}8.${PLAIN} 切换 WARP 引擎 [WireGuard / MASQUE / warp-cli] (mode)"
             echo -e "  ${GREEN}9.${PLAIN} 开关开机自动连接服务 (autostart)"
             echo -e "  ${GREEN}10.${PLAIN} 查看设备注册信息与 warp-svc 日志 (info / logs)"
             echo -e "  ${GREEN}11.${PLAIN} 无 GUI 精简升级官方 cloudflare-warp (update)"
@@ -3331,7 +3365,7 @@ warp_interactive_menu() {
                     [ -z "$np" ] || [ "$np" = "0" ] && continue
                     manage_warp port "$np" || true
                     ;;
-                8) warp_manage_mode wg || true ;;
+                8) warp_manage_mode || true ;;
                 9)
                     local as=""
                     read_tty -r -p "请选择开机自启操作 [1/on=开启, 2/off=关闭, 回车取消]: " as || continue
@@ -3363,7 +3397,7 @@ warp_interactive_menu() {
             esac
         else
             echo -e "${BLUE}==================================================${PLAIN}"
-            echo -e "${GREEN}          Cloudflare WARP 双引擎管理中心          ${PLAIN}"
+            echo -e "${GREEN}          Cloudflare WARP 三引擎管理中心          ${PLAIN}"
             if [ "$eng" = "client" ] && [ -z "$cli" ]; then
                 echo -e "  当前状态 : ${YELLOW}配置为 client (socks-warp)，但未检测到 warp-cli（推荐选 1 一键切换内置 WireGuard）${PLAIN}"
             else
@@ -3431,6 +3465,24 @@ manage_warp() {
     cli=$(command -v warp-cli || true)
     eng=$(warp_detect_engine_mode)
 
+    if [ "$sub" = masque ]; then
+        _mq_command "$@"
+        return $?
+    fi
+    if [ "$eng" = masque ]; then
+        case "$sub" in
+            mode|engine|watchdog|wd|timer) ;;
+            status|info|show) warp_manage_mode status; return $? ;;
+            heal|self-heal|fix)
+                _mq_heal "$@"
+                return $? ;;
+            test|check|unlock)
+                if [ "$#" -gt 0 ]; then echo "MASQUE 仅支持 xm warp test"; return 1; fi
+                _mq_apply current
+                return $? ;;
+            *) echo "该操作不适用于 MASQUE，请使用 xm warp mode 切换引擎"; return 1 ;;
+        esac
+    fi
     case "$sub" in
         mode|engine)
             warp_manage_mode "$@"

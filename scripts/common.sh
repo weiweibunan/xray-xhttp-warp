@@ -4463,7 +4463,7 @@ install_ctl_script() {
     fi
 }
 
-XM_MODULE_LIST=(core tunnel hy2 ech geo_core route warp system ssh vision)
+XM_MODULE_LIST=(core tunnel hy2 ech geo_core route masque warp system ssh vision)
 
 install_unified_xm_ctl() {
     local caller_dir="${1:-}"

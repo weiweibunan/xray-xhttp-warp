@@ -57,7 +57,9 @@ jobs:
       - name: Verify LF endings, schema invariants & xray run -test
         env:
           XRAY_BIN: /tmp/xray/xray
-        run: python tests/verify_configs.py
+        run: |
+          python tests/verify_configs.py
+          bash tests/test_masque.sh
 
       - name: Compare user-space WireGuard and MASQUE in an isolated container
         if: github.ref == 'refs/heads/fix/native-masque'

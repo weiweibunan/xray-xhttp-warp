@@ -23,6 +23,7 @@ handlers=(show_info show_sub reset_uuid start_xray stop_xray restart_xray status
     vision_port() { echo 9443; }
     ech_is_direct_enabled() { return 0; }
     ech_is_hy2_enabled() { return 0; }
+    warp_is_masque() { return 1; }
     is_using_builtin_warp_wg() { return 0; }
     geo_cron_status_str() { echo '已开启 (Systemd Timer: *-*-* 23:00:00)'; }
     xm_render_dashboard_header() { :; }

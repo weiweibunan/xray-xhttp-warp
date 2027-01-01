@@ -602,7 +602,9 @@ _xm_uninstall_components() {
     _etc_u=$(_xm_etc_dir)
     rm -f /etc/xray/.cf_maint.lock /etc/xray/.warp_heal* "${_etc_u}/.warp_heal"* /etc/xray/nft_ports* 2>/dev/null || true
     if [ -d /etc/xray ]; then
-        find /etc/xray -mindepth 1 -maxdepth 1 ! -name cert -exec rm -rf {} + 2>/dev/null || true
+        local -a keep_files=()
+        if [ "$keep_warp" = 1 ]; then keep_files=(! -name warp-masque.json); fi
+        find /etc/xray -mindepth 1 -maxdepth 1 ! -name cert "${keep_files[@]}" -exec rm -rf {} + 2>/dev/null || true
         rmdir /etc/xray 2>/dev/null || true
     fi
     rm -rf /usr/local/share/xray /usr/local/lib/xm
@@ -832,6 +834,10 @@ reinstall_keep_params() {
     fi
 
     load_tunnel_meta
+    if declare -F warp_is_masque >/dev/null && warp_is_masque; then
+        echo "当前使用 MASQUE，请先用 xm warp mode 切回 wg 或 client，再重装或导出迁移命令。" >&2
+        return 1
+    fi
     local mode_label uuid cur_warp_engine="client" warp_engine_label="官方 warp-cli (SOCKS5)"
     uuid=$(get_inbound_field "" "uuid")
     if [ -f "$CONFIG" ]; then
@@ -1063,6 +1069,10 @@ export_migrate_command() {
         fi
     fi
 
+    if declare -F warp_is_masque >/dev/null && warp_is_masque; then
+        echo "当前使用 MASQUE，请先用 xm warp mode 切回 wg 或 client，再重装或导出迁移命令。" >&2
+        return 1
+    fi
     local cur_loglevel="error" has_wg_warp=0 has_socks_warp=0 wg_ep="" socks_port="" warp_lic="" warp_cache_path="" cf_proto_export=""
     cur_loglevel=$(jq -r '.log.loglevel // "error"' "$CONFIG" 2>/dev/null | tr -d '\r' || echo "error")
     jq -e '(.outbounds // []) | any(.protocol=="wireguard")' "$CONFIG" >/dev/null 2>&1 && has_wg_warp=1
@@ -1744,7 +1754,7 @@ doctor_print_help() {
     4. SSL / 短期 IP 证书公私钥匹配、剩余有效期、rejectUnknownSni 防探测一致性、ECH 密钥同步与自动续期守护
     5. 持久化 nftables 防火墙放行与 Hysteria2 端口跳跃内核 NAT 转发状态
     6. Cloudflare Tunnel 边缘连接 (/ready & HA 连接数) 与残留维护锁
-    7. WARP 双引擎凭据文件 0600 权限、进程就绪度，以及 --deep 真实出口连通性探针与自动自愈
+    7. WARP 三引擎凭据文件 0600 权限、进程就绪度，以及 --deep 真实出口连通性探针与自动自愈
     8. OpenSSH StrictModes 目录与公钥权限安全审计
 
 选项:
@@ -2908,7 +2918,7 @@ manage_doctor() {
     fi
     _doc_record "cf_tunnel" "Cloudflare Tunnel 与维护锁健康度" "$st6" "$fx6" "$det6" "$hint6"
 
-    # --- [7/8] WARP 双引擎凭据权限与服务就绪度 ---
+    # --- [7/8] WARP 三引擎凭据权限与服务就绪度 ---
     local st7="ok" fx7="false" det7="" hint7=""
     local uses_wg7=0 uses_socks7=0 wfile7="${WARP_CACHE_FILE:-${etc_dir}/warp-tunnel.json}" clic7="${WARP_CLIENT_LICENSE_FILE:-${etc_dir}/.warp_client_license}"
     if [ "$only_warp_mode" -eq 1 ]; then
@@ -2918,7 +2928,7 @@ manage_doctor() {
         if grep -q '"socks-warp"' "$CONFIG" 2>/dev/null; then uses_socks7=1; fi
     fi
     local bad_wperm7=0 wmode7="" _wf7=""
-    for _wf7 in "$wfile7" "$clic7"; do
+    for _wf7 in "$wfile7" "$clic7" "${etc_dir}/warp-masque.json"; do
         [ -f "$_wf7" ] || continue
         local _m7=""
         _m7=$(_doctor_stat_octal "$_wf7")
@@ -2942,7 +2952,7 @@ manage_doctor() {
     done
     if [ "$bad_wperm7" -eq 1 ] && [ "$fx7" = "true" ]; then
         bad_wperm7=0
-        for _wf7 in "$wfile7" "$clic7"; do
+        for _wf7 in "$wfile7" "$clic7" "${etc_dir}/warp-masque.json"; do
             [ -f "$_wf7" ] || continue
             local _m7chk=""
             _m7chk=$(_doctor_stat_octal "$_wf7")
@@ -2952,7 +2962,19 @@ manage_doctor() {
         done
     fi
 
-    if [ "$uses_wg7" -eq 1 ]; then
+    if declare -F warp_is_masque >/dev/null && warp_is_masque; then
+        st7=ok
+        det7="Xray MASQUE $(warp_masque_proto) 已配置"
+        if [ "$bad_wperm7" -eq 1 ]; then
+            st7=warn
+            det7="WARP 凭据权限过宽"
+            hint7="xm doctor --fix"
+        elif [ "$deep_mode" -eq 1 ] && ! _mq_apply current >/dev/null 2>&1; then
+            st7=warn
+            det7="MASQUE 未通过 WARP 出口测试"
+            hint7="xm warp heal"
+        fi
+    elif [ "$uses_wg7" -eq 1 ]; then
         if [ "$bad_wperm7" -eq 1 ]; then
             st7="warn"
             det7="内置 WireGuard WARP 已启用，但凭据文件 ${wfile7} 权限过宽 (${wmode7}，应为 600)"
@@ -3067,7 +3089,7 @@ manage_doctor() {
             fi
         fi
     fi
-    _doc_record "warp_egress" "WARP 双引擎凭据与服务就绪度" "$st7" "$fx7" "$det7" "$hint7"
+    _doc_record "warp_egress" "WARP 三引擎凭据与服务就绪度" "$st7" "$fx7" "$det7" "$hint7"
 
     # --- [8/8] OpenSSH StrictModes 目录与公钥权限安全 ---
     local st8="ok" fx8="false" det8="" hint8=""

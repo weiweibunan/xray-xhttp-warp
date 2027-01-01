@@ -41,7 +41,7 @@ GEO_CRON_TAG="# xray-xhttp-warp-geo-update"
 GEO_CRON_CONF="/etc/xray/geo-cron.conf"
 GEO_DEFAULT_HOUR="23"
 
-XM_MODULES=(core tunnel hy2 ech geo_core route warp system ssh vision)
+XM_MODULES=(core tunnel hy2 ech geo_core route masque warp system ssh vision)
 
 _xm_resolve_self_real_dir() {
     local src="${BASH_SOURCE[0]:-$0}" dir=""
@@ -99,7 +99,7 @@ _XM_LABELS=(
     "Hysteria2           "
     "Cloudflare Tunnel   "
     "TLS ECH 加密        "
-    "WARP 双引擎管理     "
+    "WARP 三引擎管理     "
     "路由与多出口分流    "
     "GeoIP / Geosite     "
     "BBR 与网络优化      "
@@ -322,7 +322,7 @@ xm_print_help() {
   ech [子命令] (13)             管理 TLS ECH 加密 SNI 三开关与 HPKE 密码学自检 (xm ech --help)
 
   ── 网络与分流 ──
-  warp [子命令] (14)            管理双引擎 WARP 分流与自愈 (mode [wg|client]|heal [--ai]|watchdog [on|off|status])
+  warp [子命令] (14)            管理三引擎 WARP 分流与自愈 (mode [wg|client|masque]|heal [--ai]|watchdog [on|off|status])
                                 (支持: test [--ai]|endpoint [auto]|license|register|status|--help)
   route [test|preset|...] (15)  分流路由管理、规则命中模拟器与场景预设 (xm route --help)
   geo / geo-cron (16)           管理与定时自动更新 geosite/geoip 规则库
@@ -561,8 +561,10 @@ xm_render_dashboard_header() {
         fi
     fi
 
-    # 3. WARP 双引擎状态
-    if [[ "$_cfg_txt" == *'"protocol"'*'"wireguard"'* ]] && [[ "$_cfg_txt" != *'"socks-warp"'* ]]; then
+    # 3. WARP 三引擎状态
+    if warp_is_masque; then
+        warp_b=" | WARP:${GREEN}MASQUE $(warp_masque_proto)${PLAIN}"
+    elif [[ "$_cfg_txt" == *'"protocol"'*'"wireguard"'* ]] && [[ "$_cfg_txt" != *'"socks-warp"'* ]]; then
         warp_b=" | WARP:${GREEN}●WG${PLAIN}"
     elif [[ "$_cfg_txt" == *'"socks-warp"'* ]]; then
         if ! command -v warp-cli >/dev/null 2>&1; then
@@ -722,7 +724,9 @@ _xm_menu_rows() {
                     status="未启用"; color=$dim
                 fi ;;
             warp)
-                if is_using_builtin_warp_wg; then
+                if warp_is_masque; then
+                    status="MASQUE $(warp_masque_proto)"
+                elif is_using_builtin_warp_wg; then
                     status="内置 WG"
                 elif command -v warp-cli >/dev/null 2>&1; then
                     status="warp-cli"

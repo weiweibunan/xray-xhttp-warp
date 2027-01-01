@@ -86,6 +86,7 @@ Tunnel 负责接收客户端请求，WARP 负责让匹配规则的出站流量�
 | 引擎 | 如何工作 | 何时选择 |
 | --- | --- | --- |
 | `wg` | Xray 内置用户态 WireGuard | 无 systemd 的全套安装默认使用，也适合容器 |
+| `masque` | Xray 内置 MASQUE，优先 H2，支持 H3 | 已有 WARP 出站，想免守护进程使用 MASQUE，安装后切换 |
 | `client` | 官方 `warp-svc` 提供本地 SOCKS5，默认 `127.0.0.1:40000` | 已有官方客户端或需要用 `warp-cli` 管理 |
 
 切换引擎、修改路由和设置定时检测的命令见[网络与分流](commands.md#网络与分流)。
