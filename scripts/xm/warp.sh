@@ -510,6 +510,16 @@ _warp_reset_mem_state() {
     _WARP_ACCOUNT_TYPE="free"
 }
 
+# Xray also accepts unpadded base64url keys from xray x25519.
+_warp_cache_key() {
+    local key="$1"
+    if [[ "$key" =~ ^[A-Za-z0-9_+-]{43}$ ]]; then
+        key="${key//-/+}"
+        key="${key//_/\/}="
+    fi
+    printf '%s' "$key"
+}
+
 _warp_extract_config_wg_meta() {
     [ -f "$CONFIG" ] || return 1
     local raw=""
@@ -604,8 +614,8 @@ _warp_extract_config_wg_meta() {
         IFS= read -r _ep
     } <<< "$raw"
     [ "$_f" = "1" ] || return 1
-    [ -n "$_sk" ] && _WARP_PRIV_KEY="$_sk"
-    [ -n "$_pk" ] && _WARP_PUB_KEY="$_pk"
+    [ -n "$_sk" ] && _WARP_PRIV_KEY=$(_warp_cache_key "$_sk")
+    [ -n "$_pk" ] && _WARP_PUB_KEY=$(_warp_cache_key "$_pk")
     [ -n "$_v4" ] && _WARP_V4="$_v4"
     [ -n "$_v6" ] && _WARP_V6="$_v6"
     [ -n "$_res" ] && _WARP_RESERVED="$_res"

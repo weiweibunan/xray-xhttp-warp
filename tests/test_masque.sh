@@ -48,6 +48,7 @@ cmp "$CONFIG" "$d/before"
 live=h2
 manage_warp heal --quiet
 [ "$(warp_masque_proto)" = h2 ]
+[ "$(_warp_cache_key "$(printf '%041d' 0)-_")" = "$(printf '%041d' 0)+/=" ]
 _WARP_PRIV_KEY=$(openssl rand -base64 32 | tr -d '\r\n')
 _WARP_PUB_KEY=$(openssl rand -base64 32 | tr -d '\r\n')
 _WARP_V6=2606:4700:110::1
