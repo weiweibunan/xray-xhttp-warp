@@ -61,7 +61,7 @@ xm ech test --vision-only
 | 查看隧道优选地址选项 | `xm tunnel --help` |
 | 管理 ECH | `xm ech --help` 查看开关、测试和密钥轮换参数 |
 
-**单独管理 Vision ECH**　进入 `xm 13` 选 `8`。默认跟随直连 XHTTP，单独开启或关闭后不再随 XHTTP 改变。更改后请刷新订阅或重新导入 `xm vision link`。
+**单独管理 Vision ECH**　进入 `xm 13` 选 `2`。默认跟随直连 XHTTP，单独开启或关闭后不再随 XHTTP 改变。更改后请刷新订阅或重新导入 `xm vision link`。
 
 | 操作 | 命令 |
 | --- | --- |

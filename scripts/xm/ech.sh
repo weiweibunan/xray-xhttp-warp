@@ -4,9 +4,9 @@
 # ==============================================================================
 # TLS ECH (Encrypted Client Hello) 独立开关与管理模块
 #   1) direct : 直连 XHTTP / Vision 节点服务端 (xhttp-cdn-443-in / xhttp-direct-in + xhttp-h3-in) echServerKeys
-#      vision : 默认跟随直连，也可独立开关和轮换
-#   2) hy2    : Hysteria2 节点服务端 (hysteria2-in) 独立 echServerKeys
-#   3) cdn    : 优选节点客户端 ECH 订阅参数 (/etc/xray/ech.conf，不改动服务端)
+#   2) vision : 默认跟随直连，也可独立开关和轮换
+#   3) hy2    : Hysteria2 节点服务端 (hysteria2-in) 独立 echServerKeys
+#   4) cdn    : 优选节点客户端 ECH 订阅参数 (/etc/xray/ech.conf，不改动服务端)
 # ==============================================================================
 
 : "${RED:=\033[31m}"
@@ -524,39 +524,43 @@ ech_show_status() {
     if jq -e 'any(.inbounds[]?; .tag == "vision-in")' "$CONFIG" >/dev/null 2>&1; then
         vis_k=$(ech_get_inbound_keys vision-in)
         if [ "$ip_only" = 1 ]; then
-            echo "     Vision              : ECH 不适用（无域名证书）"
+            echo "  2. TCP Vision          : ECH 不适用（无域名证书）"
         elif [ "$VISION_ECH_MODE" = on ] && [ -n "$vis_k" ]; then
             local vis_cfg vis_outer
             vis_cfg=$(ech_derive_config_list "$vis_k" 2>/dev/null || true)
             vis_outer=$(ech_extract_public_name "$vis_cfg" 2>/dev/null || true)
-            echo "     TCP Vision          : 独立开启（外层 SNI ${vis_outer:-未知}）"
+            echo "  2. TCP Vision          : 独立开启（外层 SNI ${vis_outer:-未知}）"
         elif [ "$VISION_ECH_MODE" = off ] && [ -z "$vis_k" ]; then
-            echo "     TCP Vision          : 独立关闭"
+            echo "  2. TCP Vision          : 独立关闭"
         elif [ "$VISION_ECH_MODE" != follow ] || [ "$vis_k" != "$tcp_k" ]; then
-            echo -e "     Vision              : ${YELLOW}未同步，请执行 xm doctor --fix${PLAIN}"
+            echo -e "  2. TCP Vision          : ${YELLOW}未同步，请执行 xm doctor --fix${PLAIN}"
         elif [ -n "$vis_k" ]; then
-            echo -e "     Vision              : ${GREEN}已同步直连 ECH${PLAIN}"
+            echo -e "  2. TCP Vision          : ${GREEN}已开启（跟随 XHTTP）${PLAIN}"
         else
-            echo "     Vision              : 未开启 ECH"
+            echo "  2. TCP Vision          : 已关闭（跟随 XHTTP）"
         fi
+    elif [ "$TUNNEL_MODE" = 1 ]; then
+        echo "  2. TCP Vision          : 不适用（纯隧道模式）"
+    else
+        echo "  2. TCP Vision          : 未启用节点（可在 xm 10 开启）"
     fi
 
     if [ "$has_hy2" -eq 0 ]; then
-        echo -e "  2. Hysteria2 独立开关  : ${CYAN}未开启 Hy2 节点${PLAIN} (先执行 ${CYAN}xm hy2 enable${PLAIN})"
+        echo -e "  3. Hysteria2 独立开关  : ${CYAN}未开启 Hy2 节点${PLAIN} (先执行 ${CYAN}xm hy2 enable${PLAIN})"
     elif [ "$ip_only" = 1 ]; then
-        echo "  2. Hysteria2 独立开关  : ECH 不适用（无域名证书）"
+        echo "  3. Hysteria2 独立开关  : ECH 不适用（无域名证书）"
     elif [ -n "$hy2_c" ]; then
-        echo -e "  2. Hysteria2 独立开关  : ${GREEN}已开启${PLAIN} (外层 SNI: ${CYAN}${hy2_outer:-未知}${PLAIN})"
+        echo -e "  3. Hysteria2 独立开关  : ${GREEN}已开启${PLAIN} (外层 SNI: ${CYAN}${hy2_outer:-未知}${PLAIN})"
         echo -e "     Hy2 ECHConfigList   : ${CYAN}${hy2_c}${PLAIN}"
     else
-        echo -e "  2. Hysteria2 独立开关  : ${YELLOW}未开启${PLAIN} (开启命令: ${CYAN}xm ech hy2 on${PLAIN})"
+        echo -e "  3. Hysteria2 独立开关  : ${YELLOW}未开启${PLAIN} (开启命令: ${CYAN}xm ech hy2 on${PLAIN})"
     fi
 
     if [ "$CF_ECH_ENABLED" = "1" ]; then
-        echo -e "  3. 优选节点客户端订阅  : ${GREEN}已开启${PLAIN} (不改服务端，仅 xm info 自动附带 &ech=)"
+        echo -e "  4. 优选节点客户端订阅  : ${GREEN}已开启${PLAIN} (不改服务端，仅 xm info 自动附带 &ech=)"
         echo -e "     订阅参数            : ${CYAN}${CF_ECH_CONFIG}${PLAIN}"
     else
-        echo -e "  3. 优选节点客户端订阅  : ${YELLOW}未开启${PLAIN} (开启命令: ${CYAN}xm ech cdn on${PLAIN})"
+        echo -e "  4. 优选节点客户端订阅  : ${YELLOW}未开启${PLAIN} (开启命令: ${CYAN}xm ech cdn on${PLAIN})"
     fi
     echo -e "${BLUE}==================================================${PLAIN}"
 }
@@ -1400,21 +1404,22 @@ ech_menu() {
         else
             echo -e "  ${GREEN}1.${PLAIN} 开启 XHTTP ECH（含跟随的 Vision） ${YELLOW}[当前: 关]${PLAIN}"
         fi
+        echo -e "  ${GREEN}2.${PLAIN} VLESS + TCP + TLS + Vision ECH（独立开关 / 跟随 / 测试）"
         if ech_is_hy2_enabled; then
-            echo -e "  ${GREEN}2.${PLAIN} 关闭 Hysteria2 节点独立 ECH ${GREEN}[当前: 开]${PLAIN}"
+            echo -e "  ${GREEN}3.${PLAIN} 关闭 Hysteria2 节点独立 ECH ${GREEN}[当前: 开]${PLAIN}"
         else
-            echo -e "  ${GREEN}2.${PLAIN} 开启 Hysteria2 节点独立 ECH ${YELLOW}[当前: 关]${PLAIN}"
+            echo -e "  ${GREEN}3.${PLAIN} 开启 Hysteria2 节点独立 ECH ${YELLOW}[当前: 关]${PLAIN}"
         fi
         if [ "$CF_ECH_ENABLED" = "1" ]; then
-            echo -e "  ${GREEN}3.${PLAIN} 关闭 优选节点客户端 ECH 订阅参数 ${GREEN}[当前: 开]${PLAIN}"
+            echo -e "  ${GREEN}4.${PLAIN} 关闭 优选节点客户端 ECH 订阅参数 ${GREEN}[当前: 开]${PLAIN}"
         else
-            echo -e "  ${GREEN}3.${PLAIN} 开启 优选节点客户端 ECH 订阅参数 ${YELLOW}[当前: 关]${PLAIN}"
+            echo -e "  ${GREEN}4.${PLAIN} 开启 优选节点客户端 ECH 订阅参数 ${YELLOW}[当前: 关]${PLAIN}"
         fi
-        echo -e "  ${GREEN}4.${PLAIN} 更换优选节点 ECH DoH 源 / 自定义参数"
-        echo -e "  ${GREEN}5.${PLAIN} 轮换 XHTTP / Hy2 / Vision 密钥或修改外层 SNI"
-        echo -e "  ${GREEN}6.${PLAIN} 一键沙箱测试 ECH 握手与兼容性 (test)"
-        echo -e "  ${GREEN}7.${PLAIN} 快捷全开 / 全部关闭所有 ECH 开关"
-        echo -e "  ${GREEN}8.${PLAIN} VLESS + TCP + TLS + Vision ECH（独立开关 / 跟随 / 测试）"
+        echo -e "${BLUE}--------------------------------------------------${PLAIN}"
+        echo -e "  ${GREEN}5.${PLAIN} 更换优选节点 ECH DoH 源 / 自定义参数"
+        echo -e "  ${GREEN}6.${PLAIN} 轮换 ECH 密钥或修改外层 SNI"
+        echo -e "  ${GREEN}7.${PLAIN} 测试 ECH 握手与兼容性 (test)"
+        echo -e "  ${GREEN}8.${PLAIN} 全部开启 / 关闭 ECH"
         echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
         local c="" sni_in=""
         read_tty -r -p "请选择 [0-8]: " c || return 0
@@ -1428,7 +1433,8 @@ ech_menu() {
                     ech_apply_inbound_keys direct on "${sni_in:-$ECH_DEFAULT_OUTER_SNI}" || true
                 fi
                 ;;
-            2)
+            2) ech_vision_menu || true ;;
+            3)
                 if ech_is_hy2_enabled; then
                     ech_apply_inbound_keys hy2 off || true
                 else
@@ -1436,15 +1442,15 @@ ech_menu() {
                     ech_apply_inbound_keys hy2 on "${sni_in:-$ECH_DEFAULT_OUTER_SNI}" || true
                 fi
                 ;;
-            3)
+            4)
                 if [ "$CF_ECH_ENABLED" = "1" ]; then
                     ech_set_cdn off
                 else
                     ech_set_cdn set
                 fi
                 ;;
-            4) ech_set_cdn set ;;
-            5)
+            5) ech_set_cdn set ;;
+            6)
                 echo -e "  1) 轮换直连 XHTTP ECH   2) 轮换 Hysteria2 ECH   3) 批量轮换   4) 仅轮换 Vision ECH"
                 local rc=""
                 read_tty -r -p "请选择 [1-4，默认 3]: " rc || continue
@@ -1458,9 +1464,8 @@ ech_menu() {
                     3) manage_ech rotate all --sni "$sni_in" || echo "部分 ECH 操作失败，请查看上方结果" ;;
                 esac
                 ;;
-            6) ech_test || true ;;
-            8) ech_vision_menu || true ;;
-            7)
+            7) ech_test || true ;;
+            8)
                 local ac=""
                 read_tty -r -p "快捷操作: 1) 全部开启   2) 全部关闭   0) 取消: " ac || continue
                 case "$ac" in

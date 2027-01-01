@@ -132,8 +132,24 @@ jq -e '.inbounds[-1] | .tag == "vision-in" and .port == 9443 and
         open_firewall_port_xm() { :; }
         close_firewall_port_xm() { :; }
         read_tty() { read -r "${!#}"; }
-        ech_menu <<< $'8\n2\n0' > "$tmp/menu"
-        grep -q '8.*Vision ECH' "$tmp/menu"
+        ech_menu <<< $'2\n2\n0' > "$tmp/menu"
+        sed -E $'s/\033\\[[0-9;]*m//g' "$tmp/menu" > "$tmp/plain"
+        for label in '1.*XHTTP' '2.*Vision' '3.*Hysteria2' '4.*优选节点'; do
+            [ "$(grep -c "^  $label" "$tmp/plain")" -ge 4 ]
+        done
+        grep -q '^  2\. TCP Vision .*独立关闭' "$tmp/plain"
+        (
+            ech_show_status() { :; }
+            ech_is_direct_enabled() { return 0; }
+            ech_is_hy2_enabled() { return 0; }
+            load_ech_meta() { CF_ECH_ENABLED=1; }
+            ech_apply_inbound_keys() { echo "$1 $2" >> "$tmp/actions"; }
+            ech_set_cdn() { echo "cdn $1" >> "$tmp/actions"; }
+            ech_test() { echo test >> "$tmp/actions"; }
+            manage_ech() { echo "$*" >> "$tmp/actions"; }
+            ech_menu <<< $'1\n3\n4\n5\n6\n4\n\n7\n8\n2\n0' >/dev/null
+            printf '%s\n' 'direct off' 'hy2 off' 'cdn off' 'cdn set' 'vision on' test 'all off' | cmp - "$tmp/actions"
+        )
         [ "$(manage_vision link)" = "$uri" ]
         [ "$(ech_get_inbound_keys xhttp-cdn-443-in)" = secret-second.example ]
         _doctor_check_ech_parity
