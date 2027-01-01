@@ -1195,6 +1195,14 @@ export_migrate_command() {
         if [ -n "$vision_tcp" ]; then
             [[ "$vision_tcp" =~ ^[1-9][0-9]{0,4}$ ]] && (( vision_tcp <= 65535 )) || return 1
             cmd_groups+=("--vision --vision-port ${vision_tcp}")
+            case "${VISION_ECH_MODE:-follow}" in
+                on)
+                    local vision_keys
+                    vision_keys=$(ech_get_inbound_keys vision-in)
+                    [ -n "$vision_keys" ] || { echo "Vision ECH 密钥缺失，请先执行 xm doctor --fix" >&2; return 1; }
+                    cmd_groups+=("--vision-ech-keys $(xm_shell_quote "$vision_keys")") ;;
+                off) cmd_groups+=("--vision-ech off") ;;
+            esac
         else
             cmd_groups+=("--no-vision")
         fi
@@ -2030,10 +2038,12 @@ _doctor_ech_parity() {
     if [ -n "$cert" ] && ! _system_cert_has_dns_san "$cert"; then
         return 0
     fi
+    local vision_mode=follow vision_fix=""
     local d_flag="" h_flag="" meta tcp vis h3 hy2 direct="" independent=""
     if [ -f "${ECH_CONF:-}" ]; then
         d_flag=$(grep '^DIRECT_ECH_DISABLED=' "$ECH_CONF" | head -n1 | cut -d= -f2 | tr -d "\"' \t\r\n" || true)
         h_flag=$(grep '^HY2_ECH_DISABLED=' "$ECH_CONF" | head -n1 | cut -d= -f2 | tr -d "\"' \t\r\n" || true)
+        vision_mode=$(grep '^VISION_ECH_MODE=' "$ECH_CONF" | head -n1 | cut -d= -f2 | tr -d "\"' \t\r\n" || true)
     fi
     meta=$(jq -r '
         def key($tags):
@@ -2048,6 +2058,22 @@ _doctor_ech_parity() {
     [ -n "$hy2" ] || return 1
 
     local -a probs=()
+    if [[ "$vision_mode" == on || "$vision_mode" == off ]]; then
+        if [[ "$vision_mode" == off && "$vis" != - && "$vis" != _ ]]; then
+            probs+=("Vision ECH 已关闭但入站残留密钥")
+            vision_fix=delete
+        elif [[ "$vision_mode" == on && "$vis" == _ ]]; then
+            probs+=("Vision 缺失独立 ECH 密钥")
+            if [ "$action" = fix ]; then
+                ech_generate_pair "$ECH_DEFAULT_OUTER_SNI" >/dev/null || return 1
+                vision_fix="${_ECH_GEN_KEYS:-}"
+                [ -n "$vision_fix" ] || return 1
+            fi
+        fi
+        vis=-
+    else
+        vision_mode=follow
+    fi
     local k
     for k in "$tcp" "$vis" "$h3"; do
         if [[ "$k" != - && "$k" != _ ]]; then direct="$k"; break; fi
@@ -2090,13 +2116,14 @@ _doctor_ech_parity() {
     local tmp_dir tmp_cfg rc=1
     tmp_dir=$(mktemp -d) || return 1
     tmp_cfg="$tmp_dir/config.json"
-    if jq --arg dt "$direct" --arg ht "$independent" '
+    if jq --arg dt "$direct" --arg ht "$independent" --arg vm "$vision_mode" --arg vk "$vision_fix" '
         def applykey($key):
             if $key == "delete" then del(.streamSettings.tlsSettings.echServerKeys)
             elif $key != "" then .streamSettings.tlsSettings.echServerKeys = $key
             else . end;
         .inbounds |= map(
             if .streamSettings.security != "tls" then .
+            elif .tag == "vision-in" and $vm != "follow" then applykey($vk)
             elif .tag == "hysteria2-in" then applykey($ht)
             elif .tag == "xhttp-h3-in" and $dt != "delete" and
                  (.streamSettings.tlsSettings.echServerKeys // "") != "" then .

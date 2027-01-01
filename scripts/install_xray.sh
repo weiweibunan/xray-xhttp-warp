@@ -1124,6 +1124,9 @@ if [ -n "$VISION_PORT" ] && { [ ! -s "$XRAY_CONFIG" ] || [ -n "${MIGRATE_VISION_
     fi
     # shellcheck disable=SC1090
     . "$vision_module"
+    if [ -n "${MIGRATE_VISION_ECH_KEYS:-}" ]; then
+        validate_ech_server_keys "$MIGRATE_VISION_ECH_KEYS" || { log_err "Vision ECH 密钥校验失败"; exit 1; }
+    fi
     _vision_render "$VISION_PORT" "$TMP_CFG" > "$TMP_CFG_DIR/vision.json" || exit 1
     mv -f "$TMP_CFG_DIR/vision.json" "$TMP_CFG"
 fi

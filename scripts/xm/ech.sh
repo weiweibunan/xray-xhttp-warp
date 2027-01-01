@@ -4,6 +4,7 @@
 # ==============================================================================
 # TLS ECH (Encrypted Client Hello) 独立开关与管理模块
 #   1) direct : 直连 XHTTP / Vision 节点服务端 (xhttp-cdn-443-in / xhttp-direct-in + xhttp-h3-in) echServerKeys
+#      vision : 默认跟随直连，也可独立开关和轮换
 #   2) hy2    : Hysteria2 节点服务端 (hysteria2-in) 独立 echServerKeys
 #   3) cdn    : 优选节点客户端 ECH 订阅参数 (/etc/xray/ech.conf，不改动服务端)
 # ==============================================================================
@@ -241,6 +242,7 @@ ech_apply_inbound_keys_locked() {
     command -v jq >/dev/null 2>&1 || { echo -e "${RED}❌ 当前系统缺少 jq，无法更新 ECH 配置！${PLAIN}"; return 1; }
     load_tunnel_meta
 
+    load_ech_meta
     local tags_json="" mode_label=""
     case "$mode" in
         direct)
@@ -254,6 +256,18 @@ ech_apply_inbound_keys_locked() {
             fi
             tags_json='["xhttp-cdn-443-in", "xhttp-direct-in", "xhttp-h3-in", "vision-in"]'
             mode_label="直连 XHTTP + Vision"
+            if [ "$VISION_ECH_MODE" != follow ]; then
+                tags_json='["xhttp-cdn-443-in","xhttp-direct-in","xhttp-h3-in"]'
+                mode_label="直连 XHTTP"
+            fi
+            ;;
+        vision)
+            if [ "$TUNNEL_MODE" = 1 ] || ! jq -e 'any(.inbounds[]?; .tag=="vision-in" and .streamSettings.security=="tls")' "$CONFIG" >/dev/null; then
+                echo "无 Vision TLS 入站，请先在原生模式执行 xm vision enable" >&2
+                return 1
+            fi
+            tags_json='["vision-in"]'
+            mode_label="TCP Vision"
             ;;
         hy2)
             if ! jq -e '(.inbounds // []) | any(.tag == "hysteria2-in")' "$CONFIG" >/dev/null 2>&1; then
@@ -285,7 +299,13 @@ ech_apply_inbound_keys_locked() {
     tmp_dir=$(mktemp -d)
     tmp_cfg="${tmp_dir}/config.json"
 
-    if [ "$action" = "on" ]; then
+    if [ "$action" = follow ]; then
+        jq --arg tcp "$(_ech_resolve_direct_tcp_tag)" '
+            (first(.inbounds[] | select(.tag==$tcp) | .streamSettings.tlsSettings.echServerKeys) // "") as $k
+            | (.inbounds[] | select(.tag=="vision-in").streamSettings.tlsSettings) |=
+              (if $k=="" then del(.echServerKeys) else .echServerKeys=$k end)
+        ' "$CONFIG" > "$tmp_cfg" || { rm -rf "$tmp_dir"; return 1; }
+    elif [ "$action" = "on" ]; then
         ech_generate_pair "$outer_sni" || { rm -rf "$tmp_dir"; return 1; }
         jq --argjson tags "$tags_json" --arg k "$_ECH_GEN_KEYS" '
             .inbounds |= map(
@@ -324,12 +344,16 @@ ech_apply_inbound_keys_locked() {
     load_ech_meta
     if [ "$mode" = "direct" ]; then
         [ "$action" = "on" ] && DIRECT_ECH_DISABLED="0" || DIRECT_ECH_DISABLED="1"
+    elif [ "$mode" = vision ]; then
+        VISION_ECH_MODE="$action"
     elif [ "$mode" = "hy2" ]; then
         [ "$action" = "on" ] && HY2_ECH_DISABLED="0" || HY2_ECH_DISABLED="1"
     fi
     save_ech_meta || return 1
 
-    if [ "$action" = "on" ]; then
+    if [ "$action" = follow ]; then
+        echo "Vision ECH 已恢复跟随 XHTTP，请更新订阅"
+    elif [ "$action" = "on" ]; then
         echo -e "${GREEN}✅ 已开启 ${mode_label} TLS ECH（外层公开 SNI: ${_ECH_GEN_SNI}，非 ECH 连接仍向下兼容）！${PLAIN}"
         echo -e "  客户端 ECHConfigList: ${CYAN}${_ECH_GEN_CFG}${PLAIN}"
         local _chk_cert="" _chk_sni=""
@@ -472,7 +496,7 @@ ech_show_status() {
     [ -n "$hy2_c" ] && hy2_outer=$(ech_extract_public_name "$hy2_c" 2>/dev/null || true)
 
     echo -e "${BLUE}==================================================${PLAIN}"
-    echo -e "${GREEN}         TLS ECH (加密 SNI) 三开关状态面板        ${PLAIN}"
+    echo -e "${GREEN}         TLS ECH (加密 SNI) 状态面板        ${PLAIN}"
     echo -e "${BLUE}==================================================${PLAIN}"
 
     if [ "$TUNNEL_MODE" = "1" ]; then
@@ -501,7 +525,14 @@ ech_show_status() {
         vis_k=$(ech_get_inbound_keys vision-in)
         if [ "$ip_only" = 1 ]; then
             echo "     Vision              : ECH 不适用（无域名证书）"
-        elif [ "$vis_k" != "$tcp_k" ]; then
+        elif [ "$VISION_ECH_MODE" = on ] && [ -n "$vis_k" ]; then
+            local vis_cfg vis_outer
+            vis_cfg=$(ech_derive_config_list "$vis_k" 2>/dev/null || true)
+            vis_outer=$(ech_extract_public_name "$vis_cfg" 2>/dev/null || true)
+            echo "     TCP Vision          : 独立开启（外层 SNI ${vis_outer:-未知}）"
+        elif [ "$VISION_ECH_MODE" = off ] && [ -z "$vis_k" ]; then
+            echo "     TCP Vision          : 独立关闭"
+        elif [ "$VISION_ECH_MODE" != follow ] || [ "$vis_k" != "$tcp_k" ]; then
             echo -e "     Vision              : ${YELLOW}未同步，请执行 xm doctor --fix${PLAIN}"
         elif [ -n "$vis_k" ]; then
             echo -e "     Vision              : ${GREEN}已同步直连 ECH${PLAIN}"
@@ -1270,13 +1301,14 @@ ech_print_help() {
     echo "=================================================="
     echo "xm ech                        打开 TLS ECH 交互管理菜单"
     echo "xm ech test --vision-only     仅验证 Vision 的 ECH、普通 TLS 兼容及错误密钥拒绝"
-    echo "xm ech status                 查看直连 / Hy2 / 优选三开关状态与配置"
-    echo "xm ech direct on|off [--sni]  开关直连 XHTTP + Vision 服务端 ECH"
+    echo "xm ech status                 查看直连 / Vision / Hy2 / 优选状态与配置"
+    echo "xm ech direct on|off [--sni]  开关 XHTTP 和跟随的 Vision ECH"
+    echo "xm ech vision on|off|follow|rotate|test|status  单独管理 TCP Vision ECH"
     echo "xm ech hy2 on|off [--sni]     单独开关 Hysteria2 服务端 ECH"
     echo "xm ech cdn on|off [参数]      开关优选节点客户端 ECH 订阅参数"
     echo "xm ech cdn set                交互选择优选节点 ECH DoH 源"
-    echo "xm ech rotate [direct|hy2|all] [--sni]  轮换 ECH 密钥或修改外层 SNI"
-    echo "xm ech all on|off [--sni]     快捷全开或全关三项 ECH"
+    echo "xm ech rotate [direct|vision|hy2|all] [--sni]  轮换 ECH 密钥或修改外层 SNI"
+    echo "xm ech all on|off [--sni]     快捷全开或全关所有 ECH"
     echo "xm ech test [--build-only <文件>]  沙箱自检 RFC 9849 HPKE ECH 握手延迟与错密钥拦截"
     echo "=================================================="
 }
@@ -1297,6 +1329,30 @@ ech_parse_sni_opt() {
         esac
     done
     return 0
+}
+
+ech_is_vision_enabled() {
+    [ -n "$(ech_get_inbound_keys vision-in)" ]
+}
+
+ech_vision_menu() {
+    local choice="" sni=""
+    if ! jq -e 'any(.inbounds[]?; .tag=="vision-in")' "$CONFIG" >/dev/null; then
+        echo "请先通过 xm 10 启用 Vision"
+        return 1
+    fi
+    echo "  1. 独立开启或轮换密钥   2. 独立关闭   3. 恢复跟随 XHTTP"
+    echo "  4. 仅测试 Vision ECH   0. 返回"
+    read_tty -r -p "请选择 [0-4]: " choice || return 0
+    case "$choice" in
+        1) read_tty -r -p "外层公开 SNI [${ECH_DEFAULT_OUTER_SNI}]: " sni || return 0
+           ech_apply_inbound_keys vision on "${sni:-$ECH_DEFAULT_OUTER_SNI}" ;;
+        2) ech_apply_inbound_keys vision off ;;
+        3) ech_apply_inbound_keys vision follow ;;
+        4) ech_test --vision-only ;;
+        0|"") return 0 ;;
+        *) echo "无效选项"; return 1 ;;
+    esac
 }
 
 ech_menu() {
@@ -1340,9 +1396,9 @@ ech_menu() {
         fi
 
         if ech_is_direct_enabled; then
-            echo -e "  ${GREEN}1.${PLAIN} 关闭 直连 ECH (XHTTP + Vision) ${GREEN}[当前: 开]${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} 关闭 XHTTP ECH（含跟随的 Vision） ${GREEN}[当前: 开]${PLAIN}"
         else
-            echo -e "  ${GREEN}1.${PLAIN} 开启 直连 ECH (XHTTP + Vision) ${YELLOW}[当前: 关]${PLAIN}"
+            echo -e "  ${GREEN}1.${PLAIN} 开启 XHTTP ECH（含跟随的 Vision） ${YELLOW}[当前: 关]${PLAIN}"
         fi
         if ech_is_hy2_enabled; then
             echo -e "  ${GREEN}2.${PLAIN} 关闭 Hysteria2 节点独立 ECH ${GREEN}[当前: 开]${PLAIN}"
@@ -1355,12 +1411,13 @@ ech_menu() {
             echo -e "  ${GREEN}3.${PLAIN} 开启 优选节点客户端 ECH 订阅参数 ${YELLOW}[当前: 关]${PLAIN}"
         fi
         echo -e "  ${GREEN}4.${PLAIN} 更换优选节点 ECH DoH 源 / 自定义参数"
-        echo -e "  ${GREEN}5.${PLAIN} 轮换直连/Hy2 ECH 密钥或自定义外层公开 SNI"
+        echo -e "  ${GREEN}5.${PLAIN} 轮换 XHTTP / Hy2 / Vision 密钥或修改外层 SNI"
         echo -e "  ${GREEN}6.${PLAIN} 一键沙箱测试 ECH 握手与兼容性 (test)"
         echo -e "  ${GREEN}7.${PLAIN} 快捷全开 / 全部关闭所有 ECH 开关"
+        echo -e "  ${GREEN}8.${PLAIN} VLESS + TCP + TLS + Vision ECH（独立开关 / 跟随 / 测试）"
         echo -e "  ${GREEN}0.${PLAIN} 返回主菜单"
         local c="" sni_in=""
-        read_tty -r -p "请选择 [0-7]: " c || return 0
+        read_tty -r -p "请选择 [0-8]: " c || return 0
         c=$(echo "$c" | tr -d ' \t\r\n')
         case "$c" in
             1)
@@ -1388,19 +1445,21 @@ ech_menu() {
                 ;;
             4) ech_set_cdn set ;;
             5)
-                echo -e "  1) 轮换直连 XHTTP ECH   2) 轮换 Hysteria2 ECH   3) 全部已开启服务端轮换"
+                echo -e "  1) 轮换直连 XHTTP ECH   2) 轮换 Hysteria2 ECH   3) 批量轮换   4) 仅轮换 Vision ECH"
                 local rc=""
-                read_tty -r -p "请选择 [1-3，默认 3]: " rc || continue
+                read_tty -r -p "请选择 [1-4，默认 3]: " rc || continue
                 [ -z "$rc" ] && rc="3"
                 read_tty -r -p "新外层公开 SNI [直接回车默认 ${ECH_DEFAULT_OUTER_SNI}]: " sni_in || sni_in=""
                 sni_in="${sni_in:-$ECH_DEFAULT_OUTER_SNI}"
                 case "$rc" in
                     1) ech_apply_inbound_keys direct on "$sni_in" || true ;;
                     2) ech_apply_inbound_keys hy2 on "$sni_in" || true ;;
+                    4) ech_apply_inbound_keys vision on "$sni_in" || true ;;
                     3) manage_ech rotate all --sni "$sni_in" || echo "部分 ECH 操作失败，请查看上方结果" ;;
                 esac
                 ;;
             6) ech_test || true ;;
+            8) ech_vision_menu || true ;;
             7)
                 local ac=""
                 read_tty -r -p "快捷操作: 1) 全部开启   2) 全部关闭   0) 取消: " ac || continue
@@ -1432,6 +1491,12 @@ _ech_batch() {
     else
         echo "直连 ECH 失败" >&2
         rc=1
+    fi
+    load_ech_meta
+    if [ "$TUNNEL_MODE" != 1 ] && [ "$VISION_ECH_MODE" != follow ] &&
+        jq -e 'any(.inbounds[]?; .tag=="vision-in")' "$CONFIG" >/dev/null &&
+        { [ "$op" != rotate ] || ech_is_vision_enabled; }; then
+        ech_apply_inbound_keys vision "$action" "$sni" || { echo "Vision ECH 失败" >&2; rc=1; }
     fi
     if [ "$has_hy2" = true ]; then
         if ech_apply_inbound_keys hy2 "$action" "$sni"; then
@@ -1472,6 +1537,18 @@ manage_ech() {
             ;;
         status|show|info)
             ech_show_status
+            ;;
+        vision)
+            local action="${1:-status}"
+            [ $# -eq 0 ] || shift
+            case "$action" in
+                on|enable|rotate) ech_parse_sni_opt "$@" || return 1
+                    ech_apply_inbound_keys vision on "$_ECH_OPT_SNI" ;;
+                off|follow) [ $# -eq 0 ] || return 1; ech_apply_inbound_keys vision "$action" ;;
+                test) ech_test --vision-only "$@" ;;
+                status|show) ech_show_status ;;
+                *) echo "用法: xm ech vision on|off|follow|rotate|test|status"; return 1 ;;
+            esac
             ;;
         direct|xhttp)
             local act="${1:-status}"
@@ -1525,11 +1602,12 @@ manage_ech() {
             ech_parse_sni_opt "$@" || return 1
             load_tunnel_meta
             case "$target" in
+                vision) ech_apply_inbound_keys vision on "$_ECH_OPT_SNI" ;;
                 direct) ech_apply_inbound_keys direct on "$_ECH_OPT_SNI" ;;
                 hy2) ech_apply_inbound_keys hy2 on "$_ECH_OPT_SNI" ;;
                 all) xm_config_locked _ech_batch rotate "$_ECH_OPT_SNI" ;;
                 *)
-                    echo "用法: xm ech rotate [direct|hy2|all] [--sni 外层域名]"
+                    echo "用法: xm ech rotate [direct|vision|hy2|all] [--sni 外层域名]"
                     return 1
                     ;;
             esac

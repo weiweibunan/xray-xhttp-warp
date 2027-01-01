@@ -3065,6 +3065,8 @@ print_install_cli_help() {
   --vision                    启用直连 VLESS RAW + TLS + Vision，原生新装默认开启 9443/tcp
   --no-vision                 不安装 Vision，迁移时保留关闭状态
   --vision-port <端口>        指定 Vision TCP 端口并启用节点
+  --vision-ech off|follow     迁移时关闭 Vision ECH 或跟随 XHTTP
+  --vision-ech-keys <密钥串>  迁移独立的 Vision ECH 服务端密钥
   --hy2-port <端口>           指定 Hysteria2 UDP 监听端口 (如 18443)
   --hy2-auth <密码>           指定 Hysteria2 认证密码
   --hy2-obfs <密码>           指定 Hysteria2 Salamander UDP 混淆密码
@@ -3312,6 +3314,18 @@ parse_install_cli_args() {
                 esac
                 shift
                 ;;
+            --vision-ech-keys)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                [[ "$val" =~ ^[A-Za-z0-9+/=_-]+$ ]] || { log_err "Vision ECH 密钥格式无效"; exit 1; }
+                export MIGRATE_CLI_MODE=1 MIGRATE_VISION_ECH_MODE=on MIGRATE_VISION_ECH_KEYS="$val"
+                shift
+                ;;
+            --vision-ech)
+                val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
+                [[ "$val" == off || "$val" == follow ]] || { log_err "请选择 off 或 follow"; exit 1; }
+                export MIGRATE_CLI_MODE=1 MIGRATE_VISION_ECH_MODE="$val" MIGRATE_VISION_ECH_KEYS=""
+                shift
+                ;;
             --hy2-ech-keys)
                 val=$(_need_val "$@"); [ "$has_eq" -eq 0 ] && shift
                 val=$(printf '%s' "$val" | tr -d ' \t\r\n')
@@ -3545,6 +3559,7 @@ CF_ECH_ENABLED="${cf_en}"
 CF_ECH_CONFIG="${cf_cfg}"
 DIRECT_ECH_DISABLED="${dir_dis}"
 HY2_ECH_DISABLED="${hy2_dis}"
+VISION_ECH_MODE="${MIGRATE_VISION_ECH_MODE:-follow}"
 EOF
     )
     chmod 600 "$ECH_CONF"
@@ -4040,9 +4055,13 @@ merge_preserved_xray_state() {
             return 1
         fi
     fi
+    local vis_mode=follow
+    if [ -f "${ECH_CONF:-}" ]; then
+        vis_mode=$(grep '^VISION_ECH_MODE=' "$ECH_CONF" | head -n1 | cut -d= -f2 | tr -d '" \r' || true)
+    fi
     local merged_tmp="${new_cfg}.merged.json"
     if jq -s \
-        --argjson keep_vision "$has_vision" \
+        --arg vis_mode "$vis_mode" --argjson keep_vision "$has_vision" \
         --arg mode "$mode" \
         --argjson h3p "${h3_port:-0}" \
         --arg ncert "$new_cert" \
@@ -4139,7 +4158,9 @@ merge_preserved_xray_state() {
                     | .settings.clients[0].id = $src.settings.clients[0].id
                     | .streamSettings.tlsSettings.certificates = $src.streamSettings.tlsSettings.certificates
                     | .streamSettings.tlsSettings.rejectUnknownSni = ($src.streamSettings.tlsSettings.rejectUnknownSni // false)
-                    | if ($src.streamSettings.tlsSettings.echServerKeys // "") != "" then
+                    | if $vis_mode=="on" then .
+                      elif $vis_mode=="off" then del(.streamSettings.tlsSettings.echServerKeys)
+                      elif ($src.streamSettings.tlsSettings.echServerKeys // "") != "" then
                         .streamSettings.tlsSettings.echServerKeys = $src.streamSettings.tlsSettings.echServerKeys
                       else del(.streamSettings.tlsSettings.echServerKeys) end)]
               else . end

@@ -419,12 +419,15 @@ load_ech_meta() {
     CF_ECH_CONFIG="$ECH_DEFAULT_CF_CONFIG"
     DIRECT_ECH_DISABLED="0"
     HY2_ECH_DISABLED="0"
+    VISION_ECH_MODE=follow
     if [ -f "$ECH_CONF" ]; then
         local en cfg d_dis h_dis
         en=$(grep -E '^CF_ECH_ENABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
         cfg=$(grep -E '^CF_ECH_CONFIG=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
         d_dis=$(grep -E '^DIRECT_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
         h_dis=$(grep -E '^HY2_ECH_DISABLED=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
+        VISION_ECH_MODE=$(grep -E '^VISION_ECH_MODE=' "$ECH_CONF" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d "\"' \r" || true)
+        case "$VISION_ECH_MODE" in on|off) ;; *) VISION_ECH_MODE=follow ;; esac
         [ -n "$en" ] && CF_ECH_ENABLED="$en"
         [ -n "$cfg" ] && CF_ECH_CONFIG="$cfg"
         [ -n "$d_dis" ] && DIRECT_ECH_DISABLED="$d_dis"
@@ -446,6 +449,7 @@ save_ech_meta() {
         printf 'CF_ECH_CONFIG="%s"\n' "${CF_ECH_CONFIG:-$ECH_DEFAULT_CF_CONFIG}"
         printf 'DIRECT_ECH_DISABLED="%s"\n' "${DIRECT_ECH_DISABLED:-0}"
         printf 'HY2_ECH_DISABLED="%s"\n' "${HY2_ECH_DISABLED:-0}"
+        printf 'VISION_ECH_MODE="%s"\n' "${VISION_ECH_MODE:-follow}"
     } > "$tmp_ech" && chmod 600 "$tmp_ech" && mv -f "$tmp_ech" "$ECH_CONF" || {
         rm -f -- "$tmp_ech"
         return 1

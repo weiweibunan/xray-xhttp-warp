@@ -319,7 +319,7 @@ xm_print_help() {
   hy2 [子命令] (11)             管理 Hysteria2 节点、端口跳跃自愈与真机自检 (status|test|enable|cc|hop|disable|--help)
   tunnel / 12 [子命令]           管理 Cloudflare Tunnel 隧道、H2/H3 测速、优选 CDN 与协议栈
                                 (支持: status|enable|token|proto|ip-version|cdn|restart|log|update-core|disable|--help)
-  ech [子命令] (13)             管理 TLS ECH 加密 SNI 三开关与 HPKE 密码学自检 (xm ech --help)
+  ech [子命令] (13)             管理 TLS ECH 加密 SNI 设置与 HPKE 密码学自检 (xm ech --help)
 
   ── 网络与分流 ──
   warp [子命令] (14)            管理三引擎 WARP 分流与自愈 (mode [wg|client|masque]|heal [--ai]|watchdog [on|off|status])
@@ -715,6 +715,7 @@ _xm_menu_rows() {
                 ech=()
                 if [ "$TUNNEL_MODE" != 1 ]; then
                     ech_is_direct_enabled && ech+=("直连")
+                    ech_is_vision_enabled && ech+=("Vision")
                     if [ "$2" = 1 ] && ech_is_hy2_enabled; then ech+=("Hy2"); fi
                 fi
                 [ "$CF_ECH_ENABLED" != 1 ] || ech+=("优选")

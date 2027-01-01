@@ -34,7 +34,7 @@
 | 10 | `xm vision` | 管理 VLESS + TCP (RAW) + TLS + Vision |
 | 11 | `xm hy2` | 管理 Hysteria2、拥塞控制和端口跳跃 |
 | 12 | `xm tunnel` | 管理 Cloudflare Tunnel、域名、Token、传输协议和优选地址 |
-| 13 | `xm ech` | 管理直连、Hy2 和优选节点的 ECH 设置 |
+| 13 | `xm ech` | 管理 XHTTP、Vision、Hy2 和优选节点的 ECH 设置 |
 
 ### 查看和测试
 
@@ -60,6 +60,15 @@ xm ech test --vision-only
 | 隧道自动选择协议 | `xm tunnel proto auto` |
 | 查看隧道优选地址选项 | `xm tunnel --help` |
 | 管理 ECH | `xm ech --help` 查看开关、测试和密钥轮换参数 |
+
+**单独管理 Vision ECH**　进入 `xm 13` 选 `8`。默认跟随直连 XHTTP，单独开启或关闭后不再随 XHTTP 改变。更改后请刷新订阅或重新导入 `xm vision link`。
+
+| 操作 | 命令 |
+| --- | --- |
+| 独立开启或轮换密钥 | `xm ech vision on` 或 `xm ech rotate vision`，可附加 `--sni 外层域名` |
+| 只关闭 Vision ECH | `xm ech vision off` |
+| 恢复跟随 XHTTP | `xm ech vision follow` |
+| 只测 Vision | `xm ech vision test` |
 
 批量 ECH 操作会逐项报告结果。部分失败时，命令返回非零状态，已经成功的改动仍然保留。请先用 `xm ech status` 核对，再处理失败项，避免重复轮换其他节点的密钥。
 
@@ -102,7 +111,7 @@ MASQUE 下 `xm warp test` 检查当前出站，`xm warp heal` 失败时验证另
 | 20 | `xm test` | 用 Xray 校验配置文件 |
 | 21 | `xm doctor` | 检查服务、证书、ECH、网络和权限，别名 `xm check` |
 
-先用 `xm doctor` 查看结果。`--deep` 增加实际网络探测，`--json` 输出机器可读结果，`--fix` 会修改配置并可能重启服务。修复 ECH 时会保留已有的独立 H3 和 Hy2 密钥，并让 Vision 与 TCP 同步。裸 IP 证书跳过 ECH 修复。
+先用 `xm doctor` 查看结果。`--deep` 增加实际网络探测，`--json` 输出机器可读结果，`--fix` 会修改配置并可能重启服务。修复 ECH 时会保留已有的独立 H3、Vision 和 Hy2 密钥。仅在跟随模式下同步 Vision 与 XHTTP TCP。裸 IP 证书跳过 ECH 修复。
 
 修改 SSH 端口或登录方式时，保留当前会话，另开一个终端确认能正常登录后再退出。
 

@@ -41,7 +41,15 @@ vision_build_share_uri() {
 
 _vision_render() {
     local source_cfg="${2:-$CONFIG}"
-    jq --argjson port "$1" '
+    local mode="${MIGRATE_VISION_ECH_MODE:-${VISION_ECH_MODE:-follow}}" key="${MIGRATE_VISION_ECH_KEYS:-}"
+    if [ "$mode" = on ] && [ -z "$key" ] && [ "$1" != 0 ]; then
+        key=$(jq -r '.inbounds[] | select(.tag=="vision-in") | .streamSettings.tlsSettings.echServerKeys // empty' "$source_cfg" | tr -d '\r')
+        if [ -z "$key" ]; then
+            ech_generate_pair "$ECH_DEFAULT_OUTER_SNI" || return 1
+            key="$_ECH_GEN_KEYS"
+        fi
+    fi
+    jq --argjson port "$1" --arg mode "$mode" --arg key "$key" '
         .inbounds |= map(select(.tag != "vision-in"))
         | if $port == 0 then .
           else
@@ -52,6 +60,7 @@ _vision_render() {
                  or any(.outbounds[]?; .tag == "socks-warp" and .settings.port == $port)
               then error("Vision TCP 端口冲突，请使用其他端口") else . end
             | $src.streamSettings.tlsSettings as $tls
+            | (if $mode=="follow" then ($tls.echServerKeys // "") elif $mode=="on" then $key else "" end) as $ech
             | if (($src.settings.clients[0].id // "") == "" or
                   ($tls.certificates[0].certificateFile // "") == "" or
                   ($tls.certificates[0].keyFile // "") == "")
@@ -61,7 +70,7 @@ _vision_render() {
                 settings:{clients:[{id:$src.settings.clients[0].id, flow:"xtls-rprx-vision"}], decryption:"none"},
                 streamSettings:{network:"raw", security:"tls", tlsSettings:({
                     minVersion:"1.3", certificates:$tls.certificates, rejectUnknownSni:($tls.rejectUnknownSni // false)
-                } + (if ($tls.echServerKeys // "") != "" then {echServerKeys:$tls.echServerKeys} else {} end))}, sniffing:($src.sniffing // {enabled:false})
+                } + (if $ech != "" then {echServerKeys:$ech} else {} end))}, sniffing:($src.sniffing // {enabled:false})
             }]
           end' "$source_cfg"
 }
@@ -88,6 +97,7 @@ _vision_apply_locked() (
     printf -v cleanup 'rm -rf -- %q' "$dir"
     trap "$cleanup" EXIT
     umask 077
+    load_ech_meta
     _vision_render "$port" > "$dir/config.json" || return 1
     if [ "$port" != 0 ]; then
         cert=$(jq -r '.inbounds[-1].streamSettings.tlsSettings.certificates[0].certificateFile' "$dir/config.json" | tr -d '\r')

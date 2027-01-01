@@ -32,7 +32,7 @@ jq -e '.inbounds[-1] | .port == 9443 and .settings.clients[0].flow == "xtls-rprx
 uri=$(manage_vision link)
 [[ "$uri" == 'vless://00000000-0000-4000-8000-000000000001@[2001:db8::1]:9443?'*'type=tcp&flow=xtls-rprx-vision'*'sni=example.com#'* ]]
 load_tunnel_meta() { TUNNEL_MODE=0; CF_TUNNEL_ENABLED=0; }
-load_ech_meta() { CF_ECH_ENABLED=0; }
+echo CF_ECH_ENABLED=0 > "$ECH_CONF"
 collect_share_uris 1 > "$tmp/sub"
 grep -Fx "$uri" "$tmp/sub" >/dev/null
 # Exercise the installer merge without sourcing its installation side effects.
@@ -48,7 +48,7 @@ jq -e '.inbounds[-1] | .tag == "vision-in" and .port == 9443 and
 (
     source scripts/xm/ech.sh
     source scripts/xm/system.sh
-    save_ech_meta() { printf 'DIRECT_ECH_DISABLED=%s\n' "$DIRECT_ECH_DISABLED" > "$ECH_CONF"; }
+
     ech_generate_pair() { _ECH_GEN_SNI="$1"; _ECH_GEN_KEYS="secret-$1"; _ECH_GEN_CFG="public-$1+/="; }
     ech_derive_config_list() { echo "public-${1#secret-}+/="; }
     ech_extract_public_name() { echo outer.example; }
@@ -128,6 +128,37 @@ jq -e '.inbounds[-1] | .tag == "vision-in" and .port == 9443 and
     jq -e '(.outbounds|length)==3 and all(.outbounds[]; .settings.flow=="xtls-rprx-vision" and .streamSettings.network=="raw" and .settings.port==9443)
         and [.outbounds[].streamSettings.tlsSettings.echConfigList] == ["public-second.example+/=",null,"wrong"]
         and (.routing.rules|length)==3' "$tmp/test.json" >/dev/null
+    (
+        open_firewall_port_xm() { :; }
+        close_firewall_port_xm() { :; }
+        read_tty() { read -r "${!#}"; }
+        ech_menu <<< $'8\n2\n0' > "$tmp/menu"
+        grep -q '8.*Vision ECH' "$tmp/menu"
+        [ "$(manage_vision link)" = "$uri" ]
+        [ "$(ech_get_inbound_keys xhttp-cdn-443-in)" = secret-second.example ]
+        _doctor_check_ech_parity
+        manage_ech direct on --sni third.example >/dev/null
+        [ -z "$(ech_get_inbound_keys vision-in)" ]
+        manage_ech vision on --sni separate.example >/dev/null
+        [ "$(ech_get_inbound_keys vision-in)" = secret-separate.example ]
+        manage_ech rotate vision --sni fourth.example >/dev/null
+        [ "$(ech_get_inbound_keys xhttp-cdn-443-in)" = secret-third.example ]
+        manage_ech direct off >/dev/null
+        _doctor_fix_ech_parity
+        _doctor_check_ech_parity
+        [[ "$(manage_vision link)" == *'&ech=public-fourth.example%2B%2F%3D#'* ]]
+        manage_vision enable 19445 >/dev/null
+        [ "$(ech_get_inbound_keys vision-in)" = secret-fourth.example ]
+        cp "$tmp/base" "$tmp/reinstall"
+        merge_preserved_xray_state "$CONFIG" "$tmp/reinstall" native 443
+        jq -e '.inbounds[-1].streamSettings.tlsSettings.echServerKeys == "secret-fourth.example"' "$tmp/reinstall" >/dev/null
+        manage_ech vision follow >/dev/null
+        [ -z "$(ech_get_inbound_keys vision-in)" ]
+        manage_ech direct on --sni shared.example >/dev/null
+        [ "$(ech_get_inbound_keys vision-in)" = secret-shared.example ]
+        manage_vision enable 9443 >/dev/null
+        echo "[OK] xm 13 Vision independent ECH, rotation, doctor, port, reinstall and follow"
+    )
     ech_apply_inbound_keys direct off >/dev/null
     [ "$(manage_vision link)" = "$uri" ]
     _doctor_check_ech_parity

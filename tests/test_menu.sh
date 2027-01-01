@@ -21,6 +21,7 @@ handlers=(show_info show_sub reset_uuid start_xray stop_xray restart_xray status
     cf_tunnel_proto_short_badge() { echo H3; }
     hy2_get_current_cc_info() { _HY2_META_PORT=18443; }
     vision_port() { echo 9443; }
+    ech_is_vision_enabled() { return 0; }
     ech_is_direct_enabled() { return 0; }
     ech_is_hy2_enabled() { return 0; }
     warp_is_masque() { return 1; }
@@ -36,6 +37,7 @@ MOCK
 COLUMNS=80 bash "$tmp/xm" <<< 0 | sed -E $'s/\033\\[[0-9;]*m//g' > "$tmp/screen"
 [ "$(grep -c ' ── ' "$tmp/screen")" -eq 7 ]
 grep -q '9443/tcp' "$tmp/screen"
+grep -E '13\..*Vision' "$tmp/screen" >/dev/null
 grep -q '18443/udp' "$tmp/screen"
 grep -q '每日 23:00' "$tmp/screen"
 COLUMNS=40 bash "$tmp/xm" <<< 0 > "$tmp/narrow"
@@ -49,7 +51,7 @@ for idx in "${!commands[@]}"; do
     [[ "$cli" == "CALLED ${handlers[idx]} "* ]]
     [ "$cli" = "$(bash "$tmp/xm" "${commands[idx]}" arg)" ]
 done
-for n in 5 10 21 24 26; do
+for n in 5 10 13 21 24 26; do
     menu_result=$(bash "$tmp/xm" <<< "$n" | tail -1)
     [[ "$menu_result" == "CALLED ${handlers[n-1]} "* ]]
 done

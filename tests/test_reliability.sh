@@ -100,6 +100,12 @@ grep -q -- '--vision --vision-port 19443' "$tmp/export"
     [ "$MIGRATE_VISION_PORT" = 19443 ]
     _vision_render "$MIGRATE_VISION_PORT" "$tmp/base" > "$tmp/import"
     cmp "$CONFIG" "$tmp/import"
+    parse_install_cli_args --vision-ech-keys samplekey
+    _vision_render 19443 "$tmp/base" > "$tmp/import"
+    jq -e '.inbounds[-1].streamSettings.tlsSettings.echServerKeys=="samplekey"' "$tmp/import" >/dev/null
+    parse_install_cli_args --vision-ech off
+    _vision_render 19443 "$tmp/base" > "$tmp/import"
+    jq -e '.inbounds[-1].streamSettings.tlsSettings.echServerKeys==null' "$tmp/import" >/dev/null
     parse_install_cli_args --vision-port=12345
     [ "$MIGRATE_VISION_PORT" = 12345 ]
 )

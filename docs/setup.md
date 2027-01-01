@@ -72,7 +72,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 ## ECH 与客户端兼容性
 
-原生新装使用域名证书时，直连节点默认启用 ECH。Vision 继承 XHTTP TCP 的密钥，Hysteria2 独立管理。裸 IP 证书不附带 ECH 参数。优选节点的 ECH 开关只影响导出的客户端参数。
+原生新装使用域名证书时，直连节点默认启用 ECH。Vision 默认跟随 XHTTP TCP，可在 `xm 13` 选择 `8` 单独管理，Hysteria2 独立管理。裸 IP 证书不附带 ECH 参数。优选节点的 ECH 开关只影响导出的客户端参数。
 
 - `xm ech status` 查看各组设置。链接含 `ech=` 表示已导出客户端配置，实际握手还取决于客户端支持。
 - `xm ech test --vision-only` 在服务器上检查 Vision 的 ECH 握手、普通 TLS 兼容性和错误密钥拒绝。若缺少明确的 TLS 拒绝记录，结果会显示“无法确认”。
