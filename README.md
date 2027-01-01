@@ -158,11 +158,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 | `xm route` / `xm 19` | **Xray 分流规则、命中模拟器与一键场景预设**：<br>• `add` / `combo` / `del [--yes]` / `move` / `strategy` / `stack`：管理 `v6v4` / `v6` / `v4` / `direct` / `block` 规则与多源协议栈自适应校准<br>• **`xm route test <域名\|IP\|URL> [--port P] [--net tcp\|udp] [--proto 协议] [--in 入站tag]`**：按真实优先级逐条模拟域名、精确 IPv4/IPv6 CIDR、端口、协议与 `domainStrategy` 二次解析命中序号 `[Rule #N] -> outboundTag`<br>• **`xm route preset [list\|ai\|streaming\|anti-bt\|cn-direct\|global-warp\|default] [--yes]`**：一键应用 AI 全家桶、流媒体解锁、屏蔽 BT 防封机、大陆直连、全局 WARP 隐藏源站 IP 或恢复出厂默认 |
 | `xm update-core` / `xm update-cloudflared` | `.dgst` / SHA256 严格摘要校验升级 Xray 6 架构内核与 `cloudflared`（同目录防 `/tmp noexec` 预检，启动异常自动原子回退旧内核并恢复在线） |
 | `xm update-geo` / `xm geo-cron` | `.sha256sum` 校验原子更新 `geosite.dat` / `geoip.dat`（校验或重载失败自动回退旧库，日志超限自动裁剪）及定时自动更新管理 |
-| `xm update-script` / `xm 16` | 默认从同一份 GitHub 源码包更新主入口和模块，按目标版本的模块清单校验。用新版更新器成功更新一次后，可用 `xm update-script --rollback` 离线切回上一套脚本。仅回退管理脚本，不更改节点配置和内核。 |
+| `xm update-script` / `xm 16` | 默认从同一份 GitHub 源码包更新主入口和模块，按目标版本的模块清单校验。替换失败时自动恢复已改动的模块，成功后清除临时备份。 |
 | `xm reinstall [-y]` / `xm 17` | 保持全部现有参数与证书无损重建配置结构 |
 | `xm migrate [选项]` / `xm 23` | 导出明文跨机迁移/重装命令。已启用的 Vision 会带上 `--vision --vision-port <端口>`，目标机遇到 TCP 端口冲突时会中止。 |
 | `xm test` / `xm 11` | 校验 `/etc/xray/config.json` 语法正确性 |
-| `xm uninstall` / `xm 24` | 卸载 Xray 和本项目管理的隧道组件。默认保留 WARP、证书和 acme.sh，包括 `--yes` 模式。`--purge-cert` 仅删除项目的证书文件，`--purge-warp` 会清理系统 WARP 客户端与注册信息，其他服务也可能受到影响。 |
+| `xm uninstall` / `xm 24` | 卸载 Xray 和本项目管理的隧道组件。默认同时清理系统 WARP 客户端和注册信息，`--yes` 也一样。其他服务共用 WARP 时请用 `xm uninstall --keep-warp`。默认保留证书和 acme.sh，`--purge-cert` 仅删除项目证书文件。 |
 
 ### 2. 集成双引擎 WARP 子命令 (`xm warp` / `xm 15` / 兼容 `warp`)
 

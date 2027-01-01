@@ -127,14 +127,19 @@ cmp "$tmp/oldcore" "$target/core.sh"
 _xm_publish_release "$tmp/release-files" "$target" "$cli"
 cmp scripts/xm/vision.sh "$target/vision.sh"
 cmp scripts/xm_ctl.sh "$cli"
-_xm_update_files offline "$target" "$cli" --rollback
-cmp "$tmp/original" "$cli"
-cmp "$tmp/oldcore" "$target/core.sh"
-echo "[OK] Target module list, incomplete update, failed publish and offline rollback"
+[ ! -e "$target/.previous" ]
+if compgen -G "$target/.update.*" >/dev/null; then exit 1; fi
+[[ "$(update_xm_script 0 --help)" == "用法: xm update-script" ]]
+echo "[OK] Failed updates recover automatically, successful updates retain no backups"
 
-# Only inspect uninstall scope. Never invoke the actual remover in tests.
-uninstall_body=$(declare -f uninstall_xray)
-[[ "$uninstall_body" == *'keep_warp=1'* && "$uninstall_body" == *'--purge-warp'* ]]
+# Stub the removal boundary before testing options. No service or package is touched.
+uninstall_body=$(declare -f _xm_uninstall_components)
 [[ "$uninstall_body" == *'_core_is_only_warp_mode'* ]]
 [[ "$uninstall_body" != *'/root/.acme.sh'* && "$uninstall_body" != *'autoremove'* ]]
-echo "[OK] Shared acme.sh and WARP preservation defaults"
+_xm_uninstall_components() { printf '%s' "$*"; }
+read_tty() { confirm=y; }
+[ "$(uninstall_xray)" = "0 0 0" ]
+[ "$(uninstall_xray --yes)" = "1 0 0" ]
+[ "$(uninstall_xray --yes --keep-warp)" = "1 0 1" ]
+[ "$(uninstall_xray --keep-warp --purge-cert)" = "0 1 1" ]
+echo "[OK] Uninstall removes WARP by default and respects --keep-warp"

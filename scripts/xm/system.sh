@@ -482,12 +482,12 @@ cleanup_autostart_hooks() {
 }
 
 uninstall_xray() {
-    local auto_yes=0 purge_cert=0 keep_warp=1 _arg confirm=""
+    local auto_yes=0 purge_cert=0 keep_warp=0 _arg confirm=""
     for _arg in "$@"; do
         case "$_arg" in
             help|-h|--help)
                 echo "用法: xm uninstall [--yes|-y] [--purge-cert] [--purge-warp | --keep-warp]"
-                echo "默认保留 WARP 和证书。--purge-cert 只删除项目证书文件，--purge-warp 会删除系统 WARP 客户端和注册信息。"
+                echo "默认清理系统 WARP 客户端和注册信息，使用 --keep-warp 保留。默认保留证书和 acme.sh，--purge-cert 只删除项目证书文件。"
                 return 0
                 ;;
             --yes|-y) auto_yes=1 ;;
@@ -499,13 +499,21 @@ uninstall_xray() {
     done
 
     if [ "$auto_yes" -ne 1 ]; then
-        read_tty -r -p "⚠️ 确认要彻底卸载 Xray 及隧道服务与配置吗？(y/n): " confirm
+        local scope="Xray 及隧道服务与配置"
+        [ "$keep_warp" = 1 ] || scope+="、系统 WARP 客户端及注册信息"
+        [ "$purge_cert" = 0 ] || scope+="、项目证书"
+        read_tty -r -p "确认卸载并清理${scope}？[y/N] " confirm || return 1
         if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
             echo -e "${YELLOW}已取消卸载。${PLAIN}"
             return 0
         fi
     fi
 
+    _xm_uninstall_components "$auto_yes" "$purge_cert" "$keep_warp"
+}
+
+_xm_uninstall_components() {
+    local auto_yes="$1" purge_cert="$2" keep_warp="$3"
     load_tunnel_meta
     local _cf_unit_managed=0 _cf_init_managed=0 _cf_has_external=0
     if declare -F is_xm_managed_cloudflared_unit >/dev/null 2>&1; then
@@ -530,7 +538,7 @@ uninstall_xray() {
     fi
 
     # In WARP-only mode stop_xray disconnects the shared client. Explicit
-    # --purge-warp already performs disconnection after confirmation below.
+    # Disconnect only in the WARP cleanup block so --keep-warp preserves the session.
     if ! _core_is_only_warp_mode; then stop_xray; fi
     hy2_hop_teardown
     local vision_tcp
@@ -619,33 +627,25 @@ uninstall_xray() {
             has_warp=1
         fi
         if [ "$has_warp" -eq 1 ]; then
-            local purge_warp=1
-            if [ "$auto_yes" -ne 1 ]; then
-                local rm_warp=""
-                read_tty -r -p "检测到 Cloudflare 官方 WARP 客户端 (warp-svc)，是否删除系统 WARP 及其注册信息？[y/N]: " rm_warp || rm_warp="n"
-                [[ "$rm_warp" == "y" || "$rm_warp" == "Y" ]] || purge_warp=0
+            if command -v warp-cli >/dev/null 2>&1; then
+                warp-cli --accept-tos disconnect 2>/dev/null || true
+                warp-cli --accept-tos registration delete 2>/dev/null || warp-cli --accept-tos delete 2>/dev/null || true
             fi
-            if [ "$purge_warp" -eq 1 ]; then
-                if command -v warp-cli >/dev/null 2>&1; then
-                    warp-cli --accept-tos disconnect 2>/dev/null || true
-                    warp-cli --accept-tos registration delete 2>/dev/null || warp-cli --accept-tos delete 2>/dev/null || true
-                fi
-                if is_systemd; then
-                    systemctl stop warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
-                    systemctl disable warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
-                fi
-                pkill -x warp-svc 2>/dev/null || true
-                if command -v apt-get >/dev/null 2>&1; then
-                    command -v apt-mark >/dev/null 2>&1 && apt-mark unhold cloudflare-warp >/dev/null 2>&1 || true
-                    DEBIAN_FRONTEND=noninteractive apt-get purge -y cloudflare-warp 2>/dev/null || true
-                fi
-                rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
-                      /etc/apt/sources.list.d/cloudflare-client.list \
-                      /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-                rm -rf /var/lib/cloudflare-warp
-                is_systemd && systemctl daemon-reload 2>/dev/null || true
-                echo -e "${YELLOW}🗑️ 已一并卸载清理 Cloudflare WARP 服务与凭据。${PLAIN}"
+            if is_systemd; then
+                systemctl stop warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
+                systemctl disable warp-proxy-autoconnect.service warp-svc.service 2>/dev/null || true
             fi
+            pkill -x warp-svc 2>/dev/null || true
+            if command -v apt-get >/dev/null 2>&1; then
+                command -v apt-mark >/dev/null 2>&1 && apt-mark unhold cloudflare-warp >/dev/null 2>&1 || true
+                DEBIAN_FRONTEND=noninteractive apt-get purge -y cloudflare-warp 2>/dev/null || true
+            fi
+            rm -f /etc/systemd/system/warp-proxy-autoconnect.service \
+                  /etc/apt/sources.list.d/cloudflare-client.list \
+                  /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+            rm -rf /var/lib/cloudflare-warp
+            is_systemd && systemctl daemon-reload 2>/dev/null || true
+            echo -e "${YELLOW}🗑️ 已一并卸载清理 Cloudflare WARP 服务与凭据。${PLAIN}"
         fi
     fi
 
@@ -713,7 +713,7 @@ _xm_stage_release() {
     _xm_check_release "$root"
 }
 
-# Stage on each target filesystem; publish the entry point last. Preserve a local rollback copy.
+# Publish the entry point last. Keep temporary module copies only until this update succeeds.
 _xm_publish_release() (
     local root="$1" target="$2" cli="$3" stage next file mode list
     local -a modules changed=()
@@ -750,39 +750,21 @@ _xm_publish_release() (
             install -m 644 "$root/scripts/xm/$file.sh" "$stage/$file.sh" || return 1
         fi
     done
-    for file in "$target"/*.sh; do
-        [ ! -f "$file" ] || cp -p "$file" "$stage/old/" || return 1
-    done
-    if [ -f "$cli" ]; then cp -p "$cli" "$stage/old/xm" || return 1; fi
     for file in "$stage"/*.sh; do
         file=${file##*/}
+        if [ -f "$target/$file" ]; then cp -p "$target/$file" "$stage/old/" || return 1; fi
         changed+=("$file")
         mv -f "$stage/$file" "$target/$file" || return 1
     done
     mv -f "$next" "$cli" || return 1
     done_update=1
-    if [ -f "$stage/old/xm" ]; then
-        rm -rf -- "$target/.previous"
-        mv "$stage/old" "$target/.previous" || echo "更新已完成，但旧版本备份保存失败" >&2
-    fi
 )
 
 _xm_update_files() (
-    local repo="$1" target="$2" cli="$3" action="$4" tmp file
+    local repo="$1" target="$2" cli="$3" tmp
     tmp=$(mktemp -d) || return 1
     trap 'rm -rf -- "$tmp"' EXIT
-    if [ "$action" = --rollback ]; then
-        mkdir -p "$tmp/scripts/xm" || return 1
-        cp "$target/.previous/xm" "$tmp/scripts/xm_ctl.sh" || return 1
-        for file in "$target/.previous/"*.sh; do
-            case "${file##*/}" in
-                common.sh|install_cert.sh) cp "$file" "$tmp/scripts/" || return 1 ;;
-                *) cp "$file" "$tmp/scripts/xm/" || return 1 ;;
-            esac
-        done
-    else
-        _xm_stage_release "$tmp" "$repo" || return 1
-    fi
+    _xm_stage_release "$tmp" "$repo" || return 1
     _xm_publish_release "$tmp" "$target" "$cli"
 )
 
@@ -791,13 +773,13 @@ update_xm_script() {
     local target="${XM_LIB_DIR:-/usr/local/lib/xm}"
     [ $# -eq 0 ] || shift
     case "${1:-}" in
-        help|-h|--help) echo "用法: xm update-script [--rollback]"; return 0 ;;
-        ""|--rollback) ;;
+        help|-h|--help) echo "用法: xm update-script"; return 0 ;;
+        "") ;;
         *) echo "不支持的更新选项" >&2; return 1 ;;
     esac
     mkdir -p "$target" || return 1
-    if ! CONFIG="$target/.update" xm_config_locked _xm_update_files "$repo" "$target" /usr/local/bin/xm "${1:-}"; then
-        echo "xm 更新或回退失败，请检查下载、模块及备份" >&2
+    if ! CONFIG="$target/.update" xm_config_locked _xm_update_files "$repo" "$target" /usr/local/bin/xm; then
+        echo "xm 更新失败，请检查下载、模块和写入权限" >&2
         return 1
     fi
     ln -sf /usr/local/bin/xm /usr/bin/xm 2>/dev/null || true
