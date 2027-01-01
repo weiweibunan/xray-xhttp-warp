@@ -173,4 +173,5 @@ if command -v jq >/dev/null; then
     bash tests/test_reliability.sh
 fi
 
+bash tests/test_menu.sh
 echo "=== ALL REGRESSION TESTS PASSED ==="

@@ -2141,7 +2141,7 @@ show_cf_tunnel_status() {
 
     if [ "$TUNNEL_MODE" != "1" ] && [ "$CF_TUNNEL_ENABLED" != "1" ] && [ "$has_xt" != "1" ]; then
         echo -e "  隧道启用状态  : ${YELLOW}未启用${PLAIN}"
-        echo -e "  开启提示      : 运行 ${GREEN}xm tunnel enable${PLAIN}（或 ${GREEN}xm 8${PLAIN}）可随时开启第 4 个隧道优选节点。"
+        echo -e "  开启提示      : 运行 ${GREEN}xm tunnel enable${PLAIN}（或 ${GREEN}xm 12${PLAIN}）可随时开启第 4 个隧道优选节点。"
         echo -e "${BLUE}====================================================================${PLAIN}"
         return 0
     fi
@@ -2236,7 +2236,7 @@ configure_cf_tunnel_flow_locked() {
     load_tunnel_meta
 
     if [ "$sub_cmd" = "token" ] && ! is_tunnel_active && [ "$#" -eq 0 ]; then
-        echo -e "${YELLOW}⚠️ 当前尚未启用 Cloudflare Tunnel。若要在标准 VPS 模式开启附加隧道，请运行 xm tunnel enable（或 xm 8）。${PLAIN}"
+        echo -e "${YELLOW}⚠️ 当前尚未启用 Cloudflare Tunnel。若要在标准 VPS 模式开启附加隧道，请运行 xm tunnel enable（或 xm 12）。${PLAIN}"
         return 1
     fi
 
@@ -2443,10 +2443,10 @@ update_tunnel_token() {
 tunnel_print_help() {
     cat << 'EOF'
 ====================================================================
-      Cloudflare Tunnel 隧道管理与协议优选 (xm tunnel / xm 8)
+      Cloudflare Tunnel 隧道管理与协议优选 (xm tunnel / xm 12)
 ====================================================================
 用法:
-  xm tunnel / xm 8                           打开 Cloudflare Tunnel 交互管理子菜单
+  xm tunnel / xm 12                           打开 Cloudflare Tunnel 交互管理子菜单
   xm tunnel status                           查看隧道实时运行状态、/ready 探针、边缘机房与 RTT 遥测
   xm tunnel enable [选项]                    开启或更新隧道配置 (容器模式与标准 VPS 双模式通用)
   xm tunnel token [<Token>|选项]             更新隧道 Token / 域名 / 端口 / 路径 / 传输协议
@@ -2560,12 +2560,12 @@ _cf_tunnel_interactive_menu() {
         echo ""
         echo -e "${BLUE}====================================================================${PLAIN}"
         if [ "$TUNNEL_MODE" = "1" ]; then
-            echo -e "${GREEN}          容器/NAT 模式 Cloudflare Tunnel 隧道管理 (xm 8)           ${PLAIN}"
+            echo -e "${GREEN}          容器/NAT 模式 Cloudflare Tunnel 隧道管理 (xm 12)           ${PLAIN}"
             echo -e "  当前状态: ${run_badge} | 域名: ${CYAN}${CF_TUNNEL_DOMAIN:-未设置} -> 127.0.0.1:${cur_port:-${CF_LOCAL_PORT:-8080}}${PLAIN}"
             echo -e "  传输协议: ${CYAN}$(cf_tunnel_proto_label)${PLAIN} | 边缘栈: ${CYAN}${CF_TUNNEL_IP_VERSION:-auto}${PLAIN}"
             echo -e "  优选地址: ${CYAN}${CF_CDN_ENDPOINTS:-默认 (${CDN_HOST}:443)}${PLAIN}"
         else
-            echo -e "${GREEN}          标准 VPS Cloudflare Tunnel 附加隧道管理 (xm 8)            ${PLAIN}"
+            echo -e "${GREEN}          标准 VPS Cloudflare Tunnel 附加隧道管理 (xm 12)            ${PLAIN}"
             if [ "$CF_TUNNEL_ENABLED" = "1" ] || [ "$has_xt" = "1" ]; then
                 echo -e "  当前状态: ${GREEN}已开启${PLAIN} (${run_badge}) | ${CYAN}${CF_TUNNEL_DOMAIN:-未设置} -> 127.0.0.1:${cur_port:-${CF_LOCAL_PORT:-8080}}${PLAIN}"
                 echo -e "  传输协议: ${CYAN}$(cf_tunnel_proto_label)${PLAIN} | 边缘栈: ${CYAN}${CF_TUNNEL_IP_VERSION:-auto}${PLAIN}"

@@ -75,6 +75,59 @@ is_systemd() {
     [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ "$(ps -p 1 -o comm= 2>/dev/null)" = "systemd" ]
 }
 
+# Menu and CLI share one 1-based index. Labels are padded by terminal cell width.
+_XM_COMMANDS=(
+    [1]=info sub uuid
+    start stop restart status log loglevel
+    vision hy2 tunnel ech
+    warp route geo bbr
+    cert ssh test doctor
+    update-core update-script reinstall migrate
+    uninstall
+)
+_XM_LABELS=(
+    [1]="查看节点与链接      "
+    "导出聚合订阅        "
+    "修改节点 UUID       "
+    "启动服务            "
+    "停止服务            "
+    "重启服务            "
+    "查看运行状态        "
+    "查看实时日志        "
+    "设置日志级别        "
+    "VLESS TLS Vision    "
+    "Hysteria2           "
+    "Cloudflare Tunnel   "
+    "TLS ECH 加密        "
+    "WARP 双引擎管理     "
+    "路由与多出口分流    "
+    "GeoIP / Geosite     "
+    "BBR 与网络优化      "
+    "SSL 证书管理        "
+    "SSH 安全管理        "
+    "校验配置文件        "
+    "健康体检与修复      "
+    "更新 Xray 内核      "
+    "更新 xm 管理脚本    "
+    "保留配置重装        "
+    "导出迁移命令        "
+    "卸载 Xray 和 WARP   "
+)
+_XM_GROUPS=(
+    [1]="节点与订阅"
+    [4]="服务管理"
+    [10]="协议与传输"
+    [14]="网络与分流"
+    [18]="系统与维护"
+    [22]="更新与迁移"
+    [26]="危险操作"
+)
+
+# Keep sudo's original argv and leave the independent warp CLI untouched.
+if [ "$_CALLER_NAME" != warp ] && [[ "${1:-}" =~ ^([1-9]|1[0-9]|2[0-6])$ ]]; then
+    set -- "${_XM_COMMANDS[$1]}" "${@:2}"
+fi
+
 _NEEDS_ROOT=1
 _xm_args_want_help() {
     local _prev="" _a _idx=0
@@ -121,7 +174,7 @@ if _xm_all_modules_present || [ -w "$_XM_MOD_DIR" ] || [ -w "$(dirname "$_XM_MOD
                 esac
                 ;;
         esac
-    elif [ "${1:-}" = "warp" ] || [ "${1:-}" = "15" ]; then
+    elif [ "${1:-}" = "warp" ]; then
         case "${2:-}" in
             help|-h|--help) _NEEDS_ROOT=0 ;;
             status|info|test) _can_unpriv_warp_cli && _NEEDS_ROOT=0 ;;
@@ -136,7 +189,7 @@ if _xm_all_modules_present || [ -w "$_XM_MOD_DIR" ] || [ -w "$(dirname "$_XM_MOD
                 esac
                 ;;
         esac
-    elif [ "${1:-}" = "ssh" ] || [ "${1:-}" = "ssh-port" ] || [ "${1:-}" = "18" ]; then
+    elif [ "${1:-}" = "ssh" ] || [ "${1:-}" = "ssh-port" ]; then
         case "${2:-}" in
             help|-h|--help|status|info|show) _NEEDS_ROOT=0 ;;
             *)
@@ -150,18 +203,18 @@ if _xm_all_modules_present || [ -w "$_XM_MOD_DIR" ] || [ -w "$(dirname "$_XM_MOD
                 esac
                 ;;
         esac
-    elif [ "${1:-}" = "migrate" ] || [ "${1:-}" = "export" ] || [ "${1:-}" = "23" ] || \
-         [ "${1:-}" = "tunnel" ] || [ "${1:-}" = "8" ] || \
-         [ "${1:-}" = "ech" ] || [ "${1:-}" = "tls-ech" ] || [ "${1:-}" = "21" ] || \
-         [ "${1:-}" = "hy2" ] || [ "${1:-}" = "hysteria" ] || [ "${1:-}" = "hysteria2" ] || [ "${1:-}" = "20" ] || \
-         [ "${1:-}" = "route" ] || [ "${1:-}" = "routes" ] || [ "${1:-}" = "19" ] || \
-         [ "${1:-}" = "sub" ] || [ "${1:-}" = "subscription" ] || [ "${1:-}" = "22" ] || \
-         [ "${1:-}" = "geo" ] || [ "${1:-}" = "geo-cron" ] || [ "${1:-}" = "10" ] || \
-         [ "${1:-}" = "cert" ] || [ "${1:-}" = "14" ] || \
-         [ "${1:-}" = "update-script" ] || [ "${1:-}" = "self-update" ] || [ "${1:-}" = "upgrade-script" ] || [ "${1:-}" = "16" ] || \
-         [ "${1:-}" = "reinstall" ] || [ "${1:-}" = "rebuild" ] || [ "${1:-}" = "17" ] || \
-         [ "${1:-}" = "uninstall" ] || [ "${1:-}" = "del" ] || [ "${1:-}" = "24" ] || \
-         [ "${1:-}" = "doctor" ] || [ "${1:-}" = "check" ] || [ "${1:-}" = "25" ] || [ "${1:-}" = "d" ]; then
+    elif [ "${1:-}" = "migrate" ] || [ "${1:-}" = "export" ] || \
+         [ "${1:-}" = "tunnel" ] || \
+         [ "${1:-}" = "ech" ] || [ "${1:-}" = "tls-ech" ] || \
+         [ "${1:-}" = "hy2" ] || [ "${1:-}" = "hysteria" ] || [ "${1:-}" = "hysteria2" ] || \
+         [ "${1:-}" = "route" ] || [ "${1:-}" = "routes" ] || \
+         [ "${1:-}" = "sub" ] || [ "${1:-}" = "subscription" ] || \
+         [ "${1:-}" = "geo" ] || [ "${1:-}" = "geo-cron" ] || \
+         [ "${1:-}" = "cert" ] || \
+         [ "${1:-}" = "update-script" ] || [ "${1:-}" = "self-update" ] || [ "${1:-}" = "upgrade-script" ] || \
+         [ "${1:-}" = "reinstall" ] || [ "${1:-}" = "rebuild" ] || \
+         [ "${1:-}" = "uninstall" ] || [ "${1:-}" = "del" ] || \
+         [ "${1:-}" = "doctor" ] || [ "${1:-}" = "check" ]; then
         case "${2:-}" in
             help|-h|--help) _NEEDS_ROOT=0 ;;
             *)
@@ -245,36 +298,51 @@ xm_print_help() {
 ====================================================================
 用法:
   xm                            打开交互式综合管理主菜单 (含实时健康状态仪表盘)
-  xm <1-26> [参数...]           按主菜单序号直接执行对应功能 (如: xm 8, xm 19, xm 25)
+  xm <1-26> [参数...]           按主菜单序号直接执行对应功能 (如: xm 2, xm 10, xm 21)
   xm <子命令> [参数...]         按功能子命令执行非交互管理
 
-核心子命令 (括号内为等价数字快捷方式):
+主菜单与命令行共用编号，自动化脚本建议使用英文命令。
+
+  ── 节点与订阅 ──
   info (1)                      查看节点分享链接与运行详情
-  start / stop / restart (2-4)  启动 / 停止 / 重启服务 (reload 仅重载 Xray)
-  status (5)                    查看 Xray 与 Cloudflare Tunnel 运行状态
-  log [xray|tunnel] (6)         实时查看 Xray 或 Cloudflare Tunnel 日志
-  uuid [新UUID] (7)             更换或自定义节点 UUID
-  tunnel / 8 [子命令]           管理 Cloudflare Tunnel 隧道、H2/H3 测速、优选 CDN 与协议栈
+  sub [base64|raw|--no-ech](2) 导出全节点聚合订阅串或原始链接列表
+  uuid [新UUID] (3)             更换或自定义节点 UUID
+
+  ── 服务管理 ──
+  start / stop / restart (4-6)  启动 / 停止 / 重启服务 (reload 仅重载 Xray)
+  status (7)                    查看 Xray 与 Cloudflare Tunnel 运行状态
+  log [xray|tunnel] (8)         实时查看 Xray 或 Cloudflare Tunnel 日志
+  loglevel [级别] (9)          切换 Xray 日志级别 (error|warning|info|debug)
+
+  ── 协议与传输 ──
+  vision [子命令] (10)          管理 VLESS + TCP (RAW) + TLS + Vision (status|enable [端口]|link|disable)
+  hy2 [子命令] (11)             管理 Hysteria2 节点、端口跳跃自愈与真机自检 (status|test|enable|cc|hop|disable|--help)
+  tunnel / 12 [子命令]           管理 Cloudflare Tunnel 隧道、H2/H3 测速、优选 CDN 与协议栈
                                 (支持: status|enable|token|proto|ip-version|cdn|restart|log|update-core|disable|--help)
-  update-core (9)               升级 Xray 官方最新内核 (隧道启用时同步检查 cloudflared)
-  geo / geo-cron (10)           管理与定时自动更新 geosite/geoip 规则库
-  test (11)                     校验 Xray 配置文件语法
-  bbr (12)                      开启 TCP BBR + fq 与 UDP/TCP 缓冲区调优
-  loglevel [级别] (13)          切换 Xray 日志级别 (error|warning|info|debug)
-  cert [status|issue|renew](14) 管理 SSL 与短期 IP 证书 (acme.sh + 6h 自动续期)
-  warp [子命令] (15)            管理双引擎 WARP 分流与自愈 (mode [wg|client]|heal [--ai]|watchdog [on|off|status])
+  ech [子命令] (13)             管理 TLS ECH 加密 SNI 三开关与 HPKE 密码学自检 (xm ech --help)
+
+  ── 网络与分流 ──
+  warp [子命令] (14)            管理双引擎 WARP 分流与自愈 (mode [wg|client]|heal [--ai]|watchdog [on|off|status])
                                 (支持: test [--ai]|endpoint [auto]|license|register|status|--help)
-  update-script (16)            在线热更新 xm 管理脚本与子模块
-  reinstall [--yes] (17)        保持当前参数一键重装并同步最新配置结构
-  ssh [子命令|端口] (18)        SSH 安全加固与密钥管理中心 (status|port|key|password|fix-perms|--help)
-  route [test|preset|...] (19)  分流路由管理、规则命中模拟器与场景预设 (xm route --help)
-  hy2 [子命令] (20)             管理 Hysteria2 节点、端口跳跃自愈与真机自检 (status|test|enable|cc|hop|disable|--help)
-  ech [子命令] (21)             管理 TLS ECH 加密 SNI 三开关与 HPKE 密码学自检 (xm ech --help)
-  sub [base64|raw|--no-ech](22) 导出全节点聚合订阅串或原始链接列表
-  migrate [--help] (23)         导出跨机迁移 / 明文带参重装一键命令
-  uninstall [--yes] (24)        默认卸载 Xray 和 WARP，使用 --keep-warp 保留 WARP
-  doctor [--fix] [--deep] [--json] (25) 全栈健康体检、深度出口探测与一键自愈 (快捷键: d，别名: xm check)
-  vision [子命令] (26)          管理 VLESS + TCP (RAW) + TLS + Vision (status|enable [端口]|link|disable)
+  route [test|preset|...] (15)  分流路由管理、规则命中模拟器与场景预设 (xm route --help)
+  geo / geo-cron (16)           管理与定时自动更新 geosite/geoip 规则库
+  bbr (17)                      开启 TCP BBR + fq 与 UDP/TCP 缓冲区调优
+
+  ── 系统与维护 ──
+  cert [status|issue|renew](18) 管理 SSL 与短期 IP 证书 (acme.sh + 6h 自动续期)
+  ssh [子命令|端口] (19)        SSH 安全加固与密钥管理中心 (status|port|key|password|fix-perms|--help)
+  test (20)                     校验 Xray 配置文件语法
+  doctor [--fix] [--deep] [--json] (21) 全栈健康体检、深度出口探测与一键自愈 (别名: xm check)
+
+  ── 更新与迁移 ──
+  update-core (22)               升级 Xray 官方最新内核 (隧道启用时同步检查 cloudflared)
+  update-script (23)            在线热更新 xm 管理脚本与子模块
+  reinstall [--yes] (24)        保持当前参数一键重装并同步最新配置结构
+  migrate [--help] (25)         导出跨机迁移 / 明文带参重装一键命令
+
+  ── 危险操作 ──
+  uninstall [--yes] (26)        默认卸载 Xray 和 WARP，使用 --keep-warp 保留 WARP
+
   help / -h / --help            显示本帮助信息
 ====================================================================
 EOF
@@ -585,14 +653,125 @@ xm_render_dashboard_header() {
         anom=$((anom + 1))
     fi
 
-    echo -e " 状态: ${xray_b}${tun_b}${warp_b}${cert_b}${bbr_b}${hy2_warn_b}"
+    if [[ "${_xm_cols:-}" =~ ^[1-4][0-9]$ ]]; then
+        echo -e " ${xray_b}${tun_b}"
+        echo -e " ${warp_b# | }"
+    else
+        echo -e " ${xray_b}${tun_b}${warp_b}"
+    fi
+    local details="${cert_b}${bbr_b}${hy2_warn_b}"
+    echo -e " ${details# | }"
     if [ "$anom" -gt 0 ]; then
-        echo -e " ${YELLOW}⚠ 检测到 ${anom} 项异常，输入 ${GREEN}d${YELLOW} (或执行 ${GREEN}xm doctor --fix${YELLOW}) 可一键体检并自动修复！${PLAIN}"
+        echo -e " ${YELLOW}⚠ 检测到 ${anom} 项异常，选择 21 查看详情，或执行 xm doctor。${PLAIN}"
     fi
 }
 
+_xm_menu_rows() {
+    local i cmd heading number_color label_color status color geo vision
+    local cols="${_xm_cols:-80}" compact=0
+    if [[ "$cols" =~ ^[1-9][0-9]?$ ]] && (( cols < 60 )); then compact=1; fi
+    local dim="\033[90m" title="\033[1;36m"
+    local -a ech
+    load_ech_meta
+    for i in "${!_XM_COMMANDS[@]}"; do
+        cmd=${_XM_COMMANDS[i]}
+        heading=${_XM_GROUPS[i]:-}
+        if [ -n "$heading" ]; then
+            color=$title
+            [ "$cmd" != uninstall ] || color=$RED
+            if [ "$compact" = 1 ]; then
+                printf '%b ── %s ──%b\n' "$color" "$heading" "$PLAIN"
+            else
+                printf '%b ── %s ───────────────────────────────────────────%b\n' "$color" "$heading" "$PLAIN"
+            fi
+        fi
+        status=""
+        color=$GREEN
+        number_color=$GREEN
+        label_color=$PLAIN
+        case "$cmd" in
+            vision)
+                if [ ! -f "$_XM_MOD_DIR/vision.sh" ]; then
+                    status="缺少模块，请更新 xm"; color=$YELLOW
+                elif vision=$(vision_port 2>/dev/null) && [ -n "$vision" ]; then
+                    status="$vision/tcp"
+                else
+                    status="未启用"; color=$dim
+                fi ;;
+            hy2)
+                if [ "$2" = 1 ]; then
+                    status="${_HY2_META_PORT}/udp"
+                    if [ "${_HY2_CUR_HOP_LIVE:-1}" = 0 ]; then
+                        status+=" · 跳跃异常"; color=$YELLOW
+                    fi
+                else
+                    status="未启用"; color=$dim
+                fi ;;
+            tunnel)
+                if [ "$1" = 1 ]; then
+                    status="在线"
+                    if [ "$compact" = 0 ]; then status+=" · $(cf_tunnel_proto_short_badge)"; fi
+                elif [ "$TUNNEL_MODE" = 1 ] || [ "$CF_TUNNEL_ENABLED" = 1 ]; then
+                    status="离线"; color=$RED
+                else
+                    status="未启用"; color=$dim
+                fi ;;
+            ech)
+                ech=()
+                if [ "$TUNNEL_MODE" != 1 ]; then
+                    ech_is_direct_enabled && ech+=("直连")
+                    if [ "$2" = 1 ] && ech_is_hy2_enabled; then ech+=("Hy2"); fi
+                fi
+                [ "$CF_ECH_ENABLED" != 1 ] || ech+=("优选")
+                if [ "${#ech[@]}" -gt 0 ]; then
+                    if [ "$compact" = 1 ]; then status="已启用"; else status="${ech[*]}"; fi
+                else
+                    status="未启用"; color=$dim
+                fi ;;
+            warp)
+                if is_using_builtin_warp_wg; then
+                    status="内置 WG"
+                elif command -v warp-cli >/dev/null 2>&1; then
+                    status="warp-cli"
+                elif [ -f "$WARP_CACHE_FILE" ]; then
+                    status="WG 凭据已缓存"; color=$YELLOW
+                else
+                    status="未启用"; color=$dim
+                fi ;;
+            geo)
+                geo=$(geo_cron_status_str || true)
+                if [[ "$geo" =~ Timer:\ \*-\*-\*\ ([0-9]{2}:[0-9]{2}):00\) ]]; then
+                    status="每日 ${BASH_REMATCH[1]}"
+                elif [[ "$geo" =~ Cron:\ ([0-9]+)\ ([0-9]+)\ \*\ \*\ \*\) ]]; then
+                    printf -v status '每日 %02d:%02d' "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[1]}))"
+                elif [[ "$geo" == 已开启* ]]; then
+                    status="定时更新"
+                else
+                    status="未定时"; color=$dim
+                fi ;;
+            uninstall) number_color=$RED; label_color=$RED ;;
+        esac
+        printf ' %b%2d. %b%s%b' "$number_color" "$i" "$label_color" "${_XM_LABELS[i]}" "$PLAIN"
+        if [ "$compact" = 0 ]; then
+            printf ' %b%-16s%b' "$dim" "($cmd)" "$PLAIN"
+        fi
+        if [ -n "$status" ]; then printf ' %b[%s]%b' "$color" "$status" "$PLAIN"; fi
+        printf '\n'
+    done
+    printf ' %b 0.%b 退出菜单\n' "$YELLOW" "$PLAIN"
+    echo -e "${BLUE}${_xm_rule:-============================================================}${PLAIN}"
+}
+
+
 menu() {
+    local _xm_rule _xm_cols
     while true; do
+        _xm_cols=${COLUMNS:-80}
+        if [ -t 0 ] && command -v stty >/dev/null 2>&1; then
+            read -r _ _xm_cols < <(stty size 2>/dev/null) || _xm_cols=${COLUMNS:-80}
+        fi
+        _xm_rule="============================================================"
+        if [[ "$_xm_cols" =~ ^[1-5][0-9]$ ]]; then _xm_rule="${_xm_rule:0:_xm_cols}"; fi
         _XM_CERT_CACHE_END=0
         load_tunnel_meta
         local _cf_live=0 _hy2_on=0
@@ -601,132 +780,56 @@ menu() {
         fi
         hy2_get_current_cc_info && _hy2_on=1
         [ -t 1 ] && clear 2>/dev/null || true
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e "${GREEN}       Xray 统一综合管理控制台 (/usr/local/bin/xm)${PLAIN}"
+        echo -e "${BLUE}${_xm_rule}${PLAIN}"
+        echo -e "${GREEN} Xray 统一综合管理控制台${PLAIN}"
         if [ ! -f "$CONFIG" ] && command -v warp-cli >/dev/null 2>&1; then
-            echo -e "       当前模式: ${CYAN}仅 Cloudflare WARP 客户端${PLAIN}"
+            echo -e " 当前模式: ${CYAN}仅 Cloudflare WARP 客户端${PLAIN}"
         elif [ "$TUNNEL_MODE" = "1" ]; then
-            echo -e "       当前模式: ${CYAN}容器/NAT 穿透模式 (Cloudflare Tunnel)${PLAIN}"
+            echo -e " 当前模式: ${CYAN}容器/NAT + CF 隧道${PLAIN}"
         elif [ "$CF_TUNNEL_ENABLED" = "1" ]; then
-            echo -e "       当前模式: ${CYAN}标准原生 VPS + CF 隧道双模式${PLAIN}"
+            echo -e " 当前模式: ${CYAN}原生 VPS + CF 隧道${PLAIN}"
         else
-            echo -e "       当前模式: ${CYAN}标准原生 VPS 模式${PLAIN}"
+            echo -e " 当前模式: ${CYAN}标准原生 VPS 模式${PLAIN}"
         fi
-        echo -e "--------------------------------------------------"
+        echo "${_xm_rule//=/-}"
         xm_render_dashboard_header "$_cf_live" "$_hy2_on" "${_HY2_CUR_HOP_LIVE:-1}"
-        echo -e "${BLUE}==================================================${PLAIN}"
-        echo -e " ${GREEN}1.${PLAIN} 查看节点链接与详细信息 (info)"
-        echo -e " ${GREEN}2.${PLAIN} 启动服务 (start)"
-        echo -e " ${GREEN}3.${PLAIN} 停止服务 (stop)"
-        echo -e " ${GREEN}4.${PLAIN} 重启服务 (restart)"
-        echo -e " ${GREEN}5.${PLAIN} 查看详细运行状态 (status)"
-        echo -e " ${GREEN}6.${PLAIN} 查看实时日志 (log)"
-        echo -e "--------------------------------------------------"
-        echo -e " ${GREEN}7.${PLAIN} 更换/自定义 用户 UUID (uuid)"
-        if [ "$TUNNEL_MODE" = "1" ]; then
-            if [ "$_cf_live" -eq 1 ]; then
-                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 隧道与 H2/H3 协议 (tunnel) ${GREEN}[运行中 | $(cf_tunnel_proto_short_badge)]${PLAIN}"
-            else
-                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 隧道与 H2/H3 协议 (tunnel) ${RED}[未运行! | $(cf_tunnel_proto_short_badge)]${PLAIN}"
-            fi
-        elif [ "$CF_TUNNEL_ENABLED" = "1" ]; then
-            if [ "$_cf_live" -eq 1 ]; then
-                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${GREEN}[运行中 | $(cf_tunnel_proto_short_badge)]${PLAIN}"
-            else
-                echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${RED}[已开启·未运行! | $(cf_tunnel_proto_short_badge)]${PLAIN}"
-            fi
-        else
-            echo -e " ${GREEN}8.${PLAIN} 管理 Cloudflare Tunnel 附加隧道 (tunnel) ${YELLOW}[未开启]${PLAIN}"
-        fi
-        echo -e " ${GREEN}9.${PLAIN} 升级 Xray 官方最新内核 (update-core)"
-        if is_geo_schedule_active; then
-            echo -e " ${GREEN}10.${PLAIN} 管理与定时更新 geosite/geoip 规则库 (geo / geo-cron) ${GREEN}[$(geo_cron_status_str)]${PLAIN}"
-        else
-            echo -e " ${GREEN}10.${PLAIN} 管理与定时更新 geosite/geoip 规则库 (geo / geo-cron) ${YELLOW}[未开启]${PLAIN}"
-        fi
-        echo -e " ${GREEN}11.${PLAIN} 校验配置文件语法 (test)"
-        echo -e " ${GREEN}12.${PLAIN} 检查/重跑系统 BBR 与网络优化 (bbr) ${GREEN}[安装默认开启]${PLAIN}"
-        echo -e " ${GREEN}13.${PLAIN} 切换 Xray 日志级别 (loglevel)"
-        echo -e " ${GREEN}14.${PLAIN} SSL 证书申请/查看/续期 (cert)"
-        if is_using_builtin_warp_wg; then
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${GREEN}[内置WG]${PLAIN}"
-        elif [ -f "$CONFIG" ] && grep -q '"socks-warp"' "$CONFIG" 2>/dev/null && command -v warp-cli >/dev/null 2>&1; then
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${CYAN}[warp-cli]${PLAIN}"
-        elif command -v warp-cli >/dev/null 2>&1; then
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${CYAN}[warp-cli]${PLAIN}"
-        elif [ -f "$WARP_CACHE_FILE" ]; then
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${YELLOW}[WG凭据已缓存]${PLAIN}"
-        else
-            echo -e " ${GREEN}15.${PLAIN} 管理 Cloudflare WARP 双引擎分流 (warp) ${YELLOW}[未启用]${PLAIN}"
-        fi
-        echo -e " ${GREEN}16.${PLAIN} 仅更新 xm 管理脚本 (update-script)"
-        echo -e " ${GREEN}17.${PLAIN} 一键保持当前参数重装同步最新配置 (reinstall)"
-        echo -e " ${GREEN}18.${PLAIN} SSH 端口修改与仅密钥登录加固 (ssh)"
-        echo -e " ${GREEN}19.${PLAIN} 管理分流路由与 WARP 多出口 (route)"
-        if [ "$_hy2_on" -eq 1 ]; then
-            if [ "${_HY2_CUR_HOP_LIVE:-1}" = "0" ]; then
-                echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${YELLOW}[已开启 | ${_HY2_CUR_BADGE}]${PLAIN}"
-            else
-                echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${GREEN}[已开启 | ${_HY2_CUR_BADGE}]${PLAIN}"
-            fi
-        else
-            echo -e " ${GREEN}20.${PLAIN} 管理 Hysteria2 协议节点 (hy2) ${YELLOW}[未开启]${PLAIN}"
-        fi
-        load_ech_meta
-        local _ech_badges=()
-        if [ "$TUNNEL_MODE" = "1" ]; then
-            [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
-        else
-            ech_is_direct_enabled && _ech_badges+=("直连:开") || _ech_badges+=("直连:关")
-            ech_is_hy2_enabled && _ech_badges+=("Hy2:开") || _ech_badges+=("Hy2:关")
-            [ "$CF_ECH_ENABLED" = "1" ] && _ech_badges+=("优选:开") || _ech_badges+=("优选:关")
-        fi
-        echo -e " ${GREEN}21.${PLAIN} 管理 TLS ECH 加密 SNI (ech) ${CYAN}[${_ech_badges[*]}]${PLAIN}"
-        echo -e " ${GREEN}22.${PLAIN} 导出全节点 Base64 聚合订阅 (sub)"
-        echo -e " ${GREEN}23.${PLAIN} 导出跨机迁移/明文重装一键命令 (migrate)"
-        echo -e "--------------------------------------------------"
-        echo -e " ${RED}24.${PLAIN} 卸载 Xray 和 WARP (uninstall)"
-        echo -e " ${GREEN}25.${PLAIN} 全栈健康体检与一键自愈 (doctor) ${CYAN}[快捷键: d]${PLAIN}"
-        local _vision_port
-        if [ -f "$_XM_MOD_DIR/vision.sh" ]; then
-            _vision_port=$(vision_port 2>/dev/null || true)
-        else
-            _vision_port="缺少模块，请执行 xm update-script"
-        fi
-        echo -e " ${GREEN}26.${PLAIN} 管理 VLESS + TCP (RAW) + TLS + Vision (vision) [${_vision_port:-未开启}]"
-        echo -e " ${YELLOW}0.${PLAIN} 退出菜单"
-        echo -e "${BLUE}==================================================${PLAIN}"
+        _xm_menu_rows "$_cf_live" "$_hy2_on"
         local choice=""
-        read_tty -r -p "请输入选项 [0-26 / d]: " choice || break
+        read_tty -r -p "请输入选项 [0-26]: " choice || break
         choice="${choice//[[:space:]]/}"
+        if [[ "$choice" =~ ^([1-9]|1[0-9]|2[0-6])$ ]]; then
+            choice="${_XM_COMMANDS[choice]}"
+        elif [[ "$choice" != 0 && "$choice" != doctor && "$choice" != check && -n "$choice" ]]; then
+            choice=invalid
+        fi
         case "$choice" in
             "") continue ;;
-            1) show_info ;;
-            2) start_xray ;;
-            3) stop_xray ;;
-            4) restart_xray ;;
-            5) status_xray ;;
-            6) show_log ;;
-            7) reset_uuid ;;
-            8) manage_native_tunnel && continue ;;
-            9) upgrade_core ;;
-            10) manage_geo && continue ;;
-            11) test_config ;;
-            12) enable_bbr ;;
-            13) set_loglevel ;;
-            14) manage_cert && continue ;;
-            15) manage_warp && continue ;;
-            16) update_xm_script 1 ;;
-            17) reinstall_keep_params 1 ;;
-            18) manage_ssh && continue ;;
-            19) manage_routes && continue ;;
-            20) manage_hy2 && continue ;;
-            21) manage_ech && continue ;;
-            22) show_sub ;;
-            23) export_migrate_command ;;
-            24) uninstall_xray ;;
-            26) manage_vision ;;
-            25|d|D|doctor|check)
+            info) show_info ;;
+            start) start_xray ;;
+            stop) stop_xray ;;
+            restart) restart_xray ;;
+            status) status_xray ;;
+            log) show_log ;;
+            uuid) reset_uuid ;;
+            tunnel) manage_native_tunnel && continue ;;
+            update-core) upgrade_core ;;
+            geo) manage_geo && continue ;;
+            test) test_config ;;
+            bbr) enable_bbr ;;
+            loglevel) set_loglevel ;;
+            cert) manage_cert && continue ;;
+            warp) manage_warp && continue ;;
+            update-script) update_xm_script 1 ;;
+            reinstall) reinstall_keep_params 1 ;;
+            ssh) manage_ssh && continue ;;
+            route) manage_routes && continue ;;
+            hy2) manage_hy2 && continue ;;
+            ech) manage_ech && continue ;;
+            sub) show_sub ;;
+            migrate) export_migrate_command ;;
+            uninstall) uninstall_xray ;;
+            vision) manage_vision ;;
+            doctor|check)
                 local _doc_rc=0
                 manage_doctor --interactive || _doc_rc=$?
                 [ "$_doc_rc" -eq 2 ] && continue
@@ -750,24 +853,24 @@ fi
 
 if _xm_args_want_help "$@"; then
     case "${1:-}" in
-        ""|menu|help|-h|--help|1|info|2|start|3|stop|4|restart|res|reload|reload-xray|5|status|7|uuid|9|update-core|update-cloudflared|upgrade-cloudflared|update-geo|11|test|12|bbr|13|loglevel)
+        ""|menu|help|-h|--help|info|start|stop|restart|res|reload|reload-xray|status|uuid|update-core|update-cloudflared|upgrade-cloudflared|update-geo|test|bbr|loglevel)
             xm_print_help
             exit 0
             ;;
-        6|log)
+        log)
             echo "用法: xm log [xray|tunnel]"
             exit 0
             ;;
-        8|tunnel|token)
+        tunnel|token)
             tunnel_print_help
             exit 0
             ;;
-        21|ech|tls-ech)
+        ech|tls-ech)
             ech_print_help
             exit 0
             ;;
-        26|vision) vision_help; exit 0 ;;
-        25|doctor|check|d)
+        vision) vision_help; exit 0 ;;
+        doctor|check)
             doctor_print_help
             exit 0
             ;;
@@ -777,37 +880,37 @@ fi
 case "${1:-}" in
     ""|menu) menu ;;
     help|-h|--help) xm_print_help ;;
-    1|info) show_info ;;
-    22|sub|subscription) shift; show_sub "$@" ;;
-    2|start) start_xray ;;
-    3|stop) stop_xray ;;
-    4|restart|res) restart_xray ;;
+    info) show_info ;;
+    sub|subscription) shift; show_sub "$@" ;;
+    start) start_xray ;;
+    stop) stop_xray ;;
+    restart|res) restart_xray ;;
     reload|reload-xray) restart_xray_only ;;
-    5|status) status_xray ;;
-    6|log) shift; show_log "$@" ;;
-    13|loglevel) set_loglevel "${2:-}" ;;
-    7|uuid) reset_uuid "${2:-}" ;;
+    status) status_xray ;;
+    log) shift; show_log "$@" ;;
+    loglevel) set_loglevel "${2:-}" ;;
+    uuid) reset_uuid "${2:-}" ;;
     token) shift; update_tunnel_token "$@" ;;
-    8|tunnel) shift; manage_native_tunnel "$@" ;;
-    14|cert) shift; manage_cert "$@" ;;
-    15|warp) shift; manage_warp "$@" ;;
-    9|update-core) upgrade_core ;;
+    tunnel) shift; manage_native_tunnel "$@" ;;
+    cert) shift; manage_cert "$@" ;;
+    warp) shift; manage_warp "$@" ;;
+    update-core) upgrade_core ;;
     update-cloudflared|upgrade-cloudflared) upgrade_cloudflared ;;
     update-geo) upgrade_geo ;;
-    16|update-script|self-update|upgrade-script) shift; update_xm_script 0 "$@" ;;
-    17|reinstall|rebuild) shift; reinstall_keep_params 0 "$@" ;;
-    23|migrate|export) shift; export_migrate_command "$@" ;;
-    10|geo) shift; manage_geo "$@" ;;
+    update-script|self-update|upgrade-script) shift; update_xm_script 0 "$@" ;;
+    reinstall|rebuild) shift; reinstall_keep_params 0 "$@" ;;
+    migrate|export) shift; export_migrate_command "$@" ;;
+    geo) shift; manage_geo "$@" ;;
     geo-cron) shift; set_geo_schedule_cli "$@" ;;
-    11|test) test_config ;;
-    12|bbr) enable_bbr ;;
-    18|ssh|ssh-port) shift; manage_ssh "$@" ;;
-    19|route|routes) shift; manage_routes "$@" ;;
-    20|hy2|hysteria|hysteria2) shift; manage_hy2 "$@" ;;
-    21|ech|tls-ech) shift; manage_ech "$@" ;;
-    26|vision) shift; manage_vision "$@" ;;
-    24|uninstall|del) shift; uninstall_xray "$@" ;;
-    25|doctor|check|d) shift; manage_doctor "$@" ;;
+    test) test_config ;;
+    bbr) enable_bbr ;;
+    ssh|ssh-port) shift; manage_ssh "$@" ;;
+    route|routes) shift; manage_routes "$@" ;;
+    hy2|hysteria|hysteria2) shift; manage_hy2 "$@" ;;
+    ech|tls-ech) shift; manage_ech "$@" ;;
+    vision) shift; manage_vision "$@" ;;
+    uninstall|del) shift; uninstall_xray "$@" ;;
+    doctor|check) shift; manage_doctor "$@" ;;
     *)
         echo -e "${RED}❌ 未知命令参数: ${1}（运行 'xm --help' 查看支持的子命令）${PLAIN}" >&2
         exit 1

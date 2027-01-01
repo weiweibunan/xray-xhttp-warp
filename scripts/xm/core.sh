@@ -721,7 +721,7 @@ show_info() {
             domain_ok=1
             domain_disp="${CYAN}${CF_TUNNEL_DOMAIN}${PLAIN}"
         else
-            domain_disp="${RED}${CF_TUNNEL_DOMAIN:-未绑定有效域名} (请执行 xm 8 配置合法域名)${PLAIN}"
+            domain_disp="${RED}${CF_TUNNEL_DOMAIN:-未绑定有效域名} (请执行 xm 12 配置合法域名)${PLAIN}"
         fi
 
         if [ "$WARP_ENABLED" = "1" ]; then
@@ -742,7 +742,7 @@ show_info() {
             [ -n "$_ep" ] && _tun_eps+=("$_ep")
         done < <(cf_iter_cdn_endpoints 443)
         local _cdn_disp="${_tun_eps[*]}"
-        [ -z "${CF_CDN_ENDPOINTS:-}" ] && _cdn_disp="${_tun_eps[0]} (默认，可通过 xm 8 -> cdn 自定义优选 IP/域名)"
+        [ -z "${CF_CDN_ENDPOINTS:-}" ] && _cdn_disp="${_tun_eps[0]} (默认，可通过 xm 12 -> cdn 自定义优选 IP/域名)"
 
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "  运行模式      : ${CYAN}容器/NAT 穿透模式 (Cloudflare Tunnel 隧道入栈)${PLAIN}"
@@ -771,11 +771,11 @@ show_info() {
             done
         else
             echo -e "${RED}⚠️ 尚未配置合法的 Cloudflare 隧道域名（禁止使用裸 IP 作为 CDN SNI），无法生成可用链接！${PLAIN}"
-            echo -e "${YELLOW}👉 请运行 'xm 8' (或 'xm tunnel') 绑定有效隧道域名后重试。${PLAIN}"
+            echo -e "${YELLOW}👉 请运行 'xm 12' (或 'xm tunnel') 绑定有效隧道域名后重试。${PLAIN}"
         fi
         echo -e "${BLUE}====================================================================${PLAIN}"
         echo -e "💡 ${CYAN}优选节点使用贴士：${PLAIN}"
-        echo -e "  1. 可执行 ${GREEN}xm 8${PLAIN} (${GREEN}xm tunnel cdn${PLAIN}) 自定义与实测多个 Cloudflare 优选 IP/域名及端口（如 443/2053/8443）。"
+        echo -e "  1. 可执行 ${GREEN}xm 12${PLAIN} (${GREEN}xm tunnel cdn${PLAIN}) 自定义与实测多个 Cloudflare 优选 IP/域名及端口（如 443/2053/8443）。"
         echo -e "  2. 确保 Cloudflare Zero Trust 中已为 ${CYAN}${CF_TUNNEL_DOMAIN:-隧道域名}${PLAIN} 配置 Public Hostname 指向："
         echo -e "     - Service Type : ${GREEN}HTTP${PLAIN} ${YELLOW}(勿选 HTTPS，且切勿开启 HTTP2 connection)${PLAIN}"
         echo -e "     - URL          : ${GREEN}127.0.0.1:${port_local}${PLAIN} ${YELLOW}(请填 127.0.0.1，勿填 localhost 以免触发 IPv6 [::1] 拒连)${PLAIN}"
@@ -902,7 +902,7 @@ show_info() {
     echo -e "  分流出站配置  : ${warp_route_desc}"
     echo -e "${BLUE}==================================================${PLAIN}"
     if [ "$is_ip_cert" -eq 1 ]; then
-        echo -e "${YELLOW}ℹ️  节点 1 (CDN 优选) 已自动略过：当前使用裸 IP 证书 (${sni_eff})，Cloudflare CDN 禁止裸 IP 作为回源 SNI/Host (Error 1003)；如需 CDN 优选请绑定域名证书或开启 xm 8 隧道。${PLAIN}"
+        echo -e "${YELLOW}ℹ️  节点 1 (CDN 优选) 已自动略过：当前使用裸 IP 证书 (${sni_eff})，Cloudflare CDN 禁止裸 IP 作为回源 SNI/Host (Error 1003)；如需 CDN 优选请绑定域名证书或开启 xm 12 隧道。${PLAIN}"
     else
         local cdn_host_url
         cdn_host_url=$(format_host_for_url "${CDN_HOST:-www.shopify.com}")
@@ -939,7 +939,7 @@ show_info() {
             done
             echo -e "  💡 Zero Trust Public Hostname (${CYAN}${CF_TUNNEL_DOMAIN}${PLAIN}) 请指向: ${GREEN}HTTP -> 127.0.0.1:${port_xt}${PLAIN} ${YELLOW}(勿填 localhost / 勿开启 HTTP2 connection)${PLAIN}"
         else
-            echo -e "  ${RED}⚠️ 附加隧道尚未绑定合法域名 (${CF_TUNNEL_DOMAIN:-未设置})，请运行 'xm 8' 更新绑定域名以生成有效隧道节点！${PLAIN}"
+            echo -e "  ${RED}⚠️ 附加隧道尚未绑定合法域名 (${CF_TUNNEL_DOMAIN:-未设置})，请运行 'xm 12' 更新绑定域名以生成有效隧道节点！${PLAIN}"
         fi
     fi
     local vision_uri=""
@@ -981,7 +981,7 @@ collect_share_uris() {
         path_xc=$(get_inbound_field "xhttp-tunnel-in" "path")
         [ -z "$path_xc" ] && path_xc="/${uuid}-xc"
         if ! is_valid_cf_tunnel_domain "$CF_TUNNEL_DOMAIN"; then
-            echo -e "${RED}❌ 尚未配置合法的 Cloudflare 隧道绑定域名 (${CF_TUNNEL_DOMAIN:-空})，请先执行 'xm 8' 绑定域名！${PLAIN}" >&2
+            echo -e "${RED}❌ 尚未配置合法的 Cloudflare 隧道绑定域名 (${CF_TUNNEL_DOMAIN:-空})，请先执行 'xm 12' 绑定域名！${PLAIN}" >&2
             return 1
         fi
         local -a _tun_eps=()

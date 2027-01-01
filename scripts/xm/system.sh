@@ -2921,7 +2921,7 @@ manage_doctor() {
             fi
             st6="fail"
             det6="Cloudflare Tunnel (cloudflared) 未运行${lock_note6}"
-            hint6="请执行 xm doctor --fix 或 xm 8 restart 重启隧道"
+            hint6="请执行 xm doctor --fix 或 xm 12 restart 重启隧道"
         elif [ "$stale_lock6" -eq 1 ]; then
             st6="warn"
             det6="cloudflared 运行中，但检测到失效进程遗留的维护锁 (${mlock6})"

@@ -266,7 +266,7 @@ if [ "${REINSTALL_MODE:-0}" = "1" ]; then
             log_ok "✅ [一键重装] 自动保留附加 Cloudflare Tunnel (${CF_DOMAIN} -> 127.0.0.1:${LOCAL_PORT})"
         else
             OPT_CF_TUNNEL=false
-            log_warn "⚠️ [一键重装] 检测到附加隧道标记但缺少有效已保存 Token/域名，已自动跳过附加隧道恢复（重装后可执行 'xm 8' 重新配置）。"
+            log_warn "⚠️ [一键重装] 检测到附加隧道标记但缺少有效已保存 Token/域名，已自动跳过附加隧道恢复（重装后可执行 'xm 12' 重新配置）。"
         fi
     fi
 elif [ "${MIGRATE_CLI_MODE:-0}" = "1" ]; then

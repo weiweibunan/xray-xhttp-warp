@@ -133,38 +133,41 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 
 ## 快捷管理命令
 
-> 💡 所有管理功能已统一整合进 **`xm`** 控制台与命令行（`xm 1` ~ `xm 26` 及快捷体检键 `d`）；所有命令及子命令均支持免提权 `--help` 查看用法。原 `warp` 命令作为兼容软链接保留（`warp test --ai` 等价于 `xm warp test --ai`）。
+> **升级提醒**　菜单已按功能重新编号，命令行数字快捷方式同步调整。Vision 改为 `xm 10`，体检改为 `xm 21`，卸载改为 `xm 26`。请将旧自动化脚本中的数字替换为英文命令。
+
+> 💡 所有管理功能已统一整合进 **`xm`** 控制台与命令行（共 26 项）；所有命令及子命令均支持免提权 `--help` 查看用法。原 `warp` 命令作为兼容软链接保留（`warp test --ai` 等价于 `xm warp test --ai`）。
 
 ### 1. Xray 统一管理器 (`xm`)
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `xm` / `xm --help` | 打开带 **`<50ms` 实时健康状态栏** 的交互式管理控制台菜单（支持 `xm 1` ~ `xm 26` / `d` 快捷调用；`--help` 免提权查看完整帮助） |
-| `xm doctor [--fix] [--deep] [--json]` (`xm 25` / `xm check`) | **全栈健康体检、深度出口探测与一键自愈**：扫描低延迟 BBR/缓冲/`nf_conntrack`、Xray 配置与存活、`geosite`/`geoip`、SSL/6 天短期 IP 证书续期定时器与 `rejectUnknownSni` 同步、ECH 密钥一致性、`nftables` 与 Hy2 跳跃 NAT、Tunnel `/ready`、WARP 双引擎及 SSH `StrictModes`；**`--deep`** 实测端到端 WARP 出口（`--deep --fix` 自动联动 `xm warp heal` 自愈），`--json` 输出机器可读报告 |
+| `xm` / `xm --help` | 打开带 **实时健康状态栏** 的交互式管理控制台菜单（支持全部 26 项快捷调用；`--help` 免提权查看完整帮助） |
 | `xm info` / `xm 1` | 查看当前所有活跃节点详情与 `vless://` / `hysteria2://` 分享链接 |
-| `xm sub [base64\|raw] [--no-ech]` / `xm 22` | 一键导出当前全部活跃节点的合并 Base64 订阅串或原始链接列表（附带 `--no-ech` 可剥离 `&ech=` 参数兼容第三方内核客户端） |
-| `xm start` / `xm stop` / `xm status` | 启动、停止服务或查看运行状态（启动/重启时自动检测并自愈被冲刷的 Hysteria2 跳跃 NAT 规则） |
-| `xm restart` / `xm reload` | 安全校验配置并重启服务（`xm reload` 仅无损重载 Xray，不中断 Cloudflare Tunnel） |
-| `xm log [xray\|tunnel]` | 实时查看 Xray 或 Cloudflare 隧道日志（`Ctrl+C` 安全返回） |
-| `xm loglevel <级别>` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
-| `xm uuid [UUID]` | 更换或自定义 36 位 UUID 并自动同步入站路径 |
-| `xm tunnel` / `xm 8` | Cloudflare Tunnel 全功能管理：`enable\|disable`、`status`（实时 HA 连接数/边缘机房/QUIC RTT）、`proto [auto\|http2\|quic\|default]`（ABBA 双轮测速择优）、`cdn`（自定义/实测优选地址）、`ip-version [auto\|4\|6]`、`restart`、`log`、`update-core` |
-| `xm vision` / `xm 26` | 安装时可指定 `--vision` 或 `--vision-port 9443`。管理 VLESS + TCP (RAW) + TLS 1.3 + Vision 直连节点。用 `xm vision enable 9443` 启用或改端口，`status` 查看配置，`link` 导出链接，`disable` 关闭。沿用原生直连节点的证书、UUID 与分流，独立监听 TCP，默认 9443。请在云安全组放行该端口。变更会重启正在运行的 Xray。链接加入 `xm info` 和 `xm sub`，不经过 HTTP CDN，纯隧道模式不支持。 |
-| `xm hy2` / `xm 20` | Hysteria2 QUIC 节点管理：`enable\|disable`、`cc` (`standard\|conservative\|aggressive\|reno\|brutal UP/DOWN`)、`hop <on\|off\|20000-20999\|heal>`（实时核验内核 NAT 规则防假绿灯，联动持久化 `nftables` 放行）、**`xm hy2 test [--fix]`**（构建匹配沙箱配置执行本地真 QUIC 握手与跳跃自检） |
-| `xm ech` / `xm 21` | TLS ECH (加密 SNI) 独立三开关（`direct` / `hy2` / `cdn`）、密钥轮换 `rotate` 与 **`xm ech test [--build-only <文件>]`** RFC 9849 HPKE (`echForceQuery: "full"`) 正向 RTT + 同外层 SNI 错公钥密码学拦截 + DoH Type65 自检 |
-| `xm cert` / `xm 14` | SSL 与 6 天短期裸 IP 证书管理：`status` 查看、`issue` 申请/更换（动态同步全入站 `rejectUnknownSni`）、`renew` 强制续期及 6 小时 `xray-cert-renew.timer`/Cron 无人值守续期 |
-| `xm bbr` / `xm 12` | 开启 TCP BBR + fq 并写入 `/etc/sysctl.d/99-xray-tune.conf`（内存分级 `4MB/8MB/16MB` 缓冲、`tcp_fastopen=3`、`tcp_slow_start_after_idle=0`、`tcp_notsent_lowat=131072`、`tcp_mtu_probing=1` 与 `nf_conntrack` 调优） |
-| `xm ssh` / `xm 18` | **SSH 端口、密钥与防锁死安全中心**：交互式子菜单及 CLI `status`、`port [PORT]`（仅改端口）、`<PORT> [--yes]`（改端口+仅密钥加固）、`key list\|add [PUBKEY] [--user USER]\|gen`、`password <on\|off>`、`fix-perms [--check]`（自动检测修复 `StrictModes` 主目录 `go-w` / `.ssh 0700` / `authorized_keys 0600`，过滤云镜像受限占位公钥，并持久化 `nftables` 放行规则） |
-| `xm route` / `xm 19` | **Xray 分流规则、命中模拟器与一键场景预设**：<br>• `add` / `combo` / `del [--yes]` / `move` / `strategy` / `stack`：管理 `v6v4` / `v6` / `v4` / `direct` / `block` 规则与多源协议栈自适应校准<br>• **`xm route test <域名\|IP\|URL> [--port P] [--net tcp\|udp] [--proto 协议] [--in 入站tag]`**：按真实优先级逐条模拟域名、精确 IPv4/IPv6 CIDR、端口、协议与 `domainStrategy` 二次解析命中序号 `[Rule #N] -> outboundTag`<br>• **`xm route preset [list\|ai\|streaming\|anti-bt\|cn-direct\|global-warp\|default] [--yes]`**：一键应用 AI 全家桶、流媒体解锁、屏蔽 BT 防封机、大陆直连、全局 WARP 隐藏源站 IP 或恢复出厂默认 |
-| `xm update-core` / `xm update-cloudflared` | `.dgst` / SHA256 严格摘要校验升级 Xray 6 架构内核与 `cloudflared`（同目录防 `/tmp noexec` 预检，启动异常自动原子回退旧内核并恢复在线） |
-| `xm update-geo` / `xm geo-cron` | `.sha256sum` 校验原子更新 `geosite.dat` / `geoip.dat`（校验或重载失败自动回退旧库，日志超限自动裁剪）及定时自动更新管理 |
-| `xm update-script` / `xm 16` | 默认从同一份 GitHub 源码包更新主入口和模块，按目标版本的模块清单校验。替换失败时自动恢复已改动的模块，成功后清除临时备份。 |
-| `xm reinstall [-y]` / `xm 17` | 保持全部现有参数与证书无损重建配置结构 |
-| `xm migrate [选项]` / `xm 23` | 导出明文跨机迁移/重装命令。已启用的 Vision 会带上 `--vision --vision-port <端口>`，目标机遇到 TCP 端口冲突时会中止。 |
-| `xm test` / `xm 11` | 校验 `/etc/xray/config.json` 语法正确性 |
-| `xm uninstall` / `xm 24` | 卸载 Xray 和本项目管理的隧道组件。默认同时清理系统 WARP 客户端和注册信息，`--yes` 也一样。其他服务共用 WARP 时请用 `xm uninstall --keep-warp`。默认保留证书和 acme.sh，`--purge-cert` 仅删除项目证书文件。 |
+| `xm sub [base64\|raw] [--no-ech]` / `xm 2` | 一键导出当前全部活跃节点的合并 Base64 订阅串或原始链接列表（附带 `--no-ech` 可剥离 `&ech=` 参数兼容第三方内核客户端） |
+| `xm uuid [UUID]` / `xm 3` | 更换或自定义 36 位 UUID 并自动同步入站路径 |
+| `xm start` (4) / `xm stop` (5) / `xm status` (7) | 启动、停止服务或查看运行状态（启动/重启时自动检测并自愈被冲刷的 Hysteria2 跳跃 NAT 规则） |
+| `xm restart` / `xm reload` / `xm 6` | 安全校验配置并重启服务（`xm reload` 仅无损重载 Xray，不中断 Cloudflare Tunnel） |
+| `xm log [xray\|tunnel]` / `xm 8` | 实时查看 Xray 或 Cloudflare 隧道日志（`Ctrl+C` 安全返回） |
+| `xm loglevel <级别>` / `xm 9` | 一键切换 Xray 日志级别（`error` / `warning` / `info` / `debug`） |
+| `xm vision` / `xm 10` | 安装时可指定 `--vision` 或 `--vision-port 9443`。管理 VLESS + TCP (RAW) + TLS 1.3 + Vision 直连节点。用 `xm vision enable 9443` 启用或改端口，`status` 查看配置，`link` 导出链接，`disable` 关闭。沿用原生直连节点的证书、UUID 与分流，独立监听 TCP，默认 9443。请在云安全组放行该端口。变更会重启正在运行的 Xray。链接加入 `xm info` 和 `xm sub`，不经过 HTTP CDN，纯隧道模式不支持。 |
+| `xm hy2` / `xm 11` | Hysteria2 QUIC 节点管理：`enable\|disable`、`cc` (`standard\|conservative\|aggressive\|reno\|brutal UP/DOWN`)、`hop <on\|off\|20000-20999\|heal>`（实时核验内核 NAT 规则防假绿灯，联动持久化 `nftables` 放行）、**`xm hy2 test [--fix]`**（构建匹配沙箱配置执行本地真 QUIC 握手与跳跃自检） |
+| `xm tunnel` / `xm 12` | Cloudflare Tunnel 全功能管理：`enable\|disable`、`status`（实时 HA 连接数/边缘机房/QUIC RTT）、`proto [auto\|http2\|quic\|default]`（ABBA 双轮测速择优）、`cdn`（自定义/实测优选地址）、`ip-version [auto\|4\|6]`、`restart`、`log`、`update-core` |
+| `xm ech` / `xm 13` | TLS ECH (加密 SNI) 独立三开关（`direct` / `hy2` / `cdn`）、密钥轮换 `rotate` 与 **`xm ech test [--build-only <文件>]`** RFC 9849 HPKE (`echForceQuery: "full"`) 正向 RTT + 同外层 SNI 错公钥密码学拦截 + DoH Type65 自检 |
+| `xm warp` / `xm 14` | 管理 WARP 引擎、连接状态与出口，详见下方子命令表。 |
+| `xm route` / `xm 15` | **Xray 分流规则、命中模拟器与一键场景预设**：<br>• `add` / `combo` / `del [--yes]` / `move` / `strategy` / `stack`：管理 `v6v4` / `v6` / `v4` / `direct` / `block` 规则与多源协议栈自适应校准<br>• **`xm route test <域名\|IP\|URL> [--port P] [--net tcp\|udp] [--proto 协议] [--in 入站tag]`**：按真实优先级逐条模拟域名、精确 IPv4/IPv6 CIDR、端口、协议与 `domainStrategy` 二次解析命中序号 `[Rule #N] -> outboundTag`<br>• **`xm route preset [list\|ai\|streaming\|anti-bt\|cn-direct\|global-warp\|default] [--yes]`**：一键应用 AI 全家桶、流媒体解锁、屏蔽 BT 防封机、大陆直连、全局 WARP 隐藏源站 IP 或恢复出厂默认 |
+| `xm geo` (16) / `xm update-geo` / `xm geo-cron` | `.sha256sum` 校验原子更新 `geosite.dat` / `geoip.dat`（校验或重载失败自动回退旧库，日志超限自动裁剪）及定时自动更新管理 |
+| `xm bbr` / `xm 17` | 开启 TCP BBR + fq 并写入 `/etc/sysctl.d/99-xray-tune.conf`（内存分级 `4MB/8MB/16MB` 缓冲、`tcp_fastopen=3`、`tcp_slow_start_after_idle=0`、`tcp_notsent_lowat=131072`、`tcp_mtu_probing=1` 与 `nf_conntrack` 调优） |
+| `xm cert` / `xm 18` | SSL 与 6 天短期裸 IP 证书管理：`status` 查看、`issue` 申请/更换（动态同步全入站 `rejectUnknownSni`）、`renew` 强制续期及 6 小时 `xray-cert-renew.timer`/Cron 无人值守续期 |
+| `xm ssh` / `xm 19` | **SSH 端口、密钥与防锁死安全中心**：交互式子菜单及 CLI `status`、`port [PORT]`（仅改端口）、`<PORT> [--yes]`（改端口+仅密钥加固）、`key list\|add [PUBKEY] [--user USER]\|gen`、`password <on\|off>`、`fix-perms [--check]`（自动检测修复 `StrictModes` 主目录 `go-w` / `.ssh 0700` / `authorized_keys 0600`，过滤云镜像受限占位公钥，并持久化 `nftables` 放行规则） |
+| `xm test` / `xm 20` | 校验 `/etc/xray/config.json` 语法正确性 |
+| `xm doctor [--fix] [--deep] [--json]` (`xm 21` / `xm check`) | **全栈健康体检、深度出口探测与一键自愈**：扫描低延迟 BBR/缓冲/`nf_conntrack`、Xray 配置与存活、`geosite`/`geoip`、SSL/6 天短期 IP 证书续期定时器与 `rejectUnknownSni` 同步、ECH 密钥一致性、`nftables` 与 Hy2 跳跃 NAT、Tunnel `/ready`、WARP 双引擎及 SSH `StrictModes`；**`--deep`** 实测端到端 WARP 出口（`--deep --fix` 自动联动 `xm warp heal` 自愈），`--json` 输出机器可读报告 |
+| `xm update-core` / `xm update-cloudflared` / `xm 22` | `.dgst` / SHA256 严格摘要校验升级 Xray 6 架构内核与 `cloudflared`（同目录防 `/tmp noexec` 预检，启动异常自动原子回退旧内核并恢复在线） |
+| `xm update-script` / `xm 23` | 默认从同一份 GitHub 源码包更新主入口和模块，按目标版本的模块清单校验。替换失败时自动恢复已改动的模块，成功后清除临时备份。 |
+| `xm reinstall [-y]` / `xm 24` | 保持全部现有参数与证书无损重建配置结构 |
+| `xm migrate [选项]` / `xm 25` | 导出明文跨机迁移/重装命令。已启用的 Vision 会带上 `--vision --vision-port <端口>`，目标机遇到 TCP 端口冲突时会中止。 |
+| `xm uninstall` / `xm 26` | 卸载 Xray 和本项目管理的隧道组件。默认同时清理系统 WARP 客户端和注册信息，`--yes` 也一样。其他服务共用 WARP 时请用 `xm uninstall --keep-warp`。默认保留证书和 acme.sh，`--purge-cert` 仅删除项目证书文件。 |
 
-### 2. 集成双引擎 WARP 子命令 (`xm warp` / `xm 15` / 兼容 `warp`)
+### 2. 集成双引擎 WARP 子命令 (`xm warp` / `xm 14` / 兼容 `warp`)
 
 | 命令 | 说明 |
 | :--- | :--- |
@@ -187,7 +190,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/weiweibunan/xray-xhttp-warp/
 ## 节点链接用途对照
 
 * **🌐 优选节点：【VLESS - XHTTP - CDN / Cloudflare Tunnel 优选节点】(隧道模式默认 / 原生模式节点 1 & 可选节点 4)**
-  * 连接地址：隧道节点可通过 `xm 8` (`xm tunnel cdn`) 自定义单个或多个 Cloudflare 优选 IP/优选域名与官方 HTTPS 端口（如 `443/2053/2083/2087/2096/8443`，支持 IPv6 自动方括号封装与 `xm sub` 多节点展开）。
+  * 连接地址：隧道节点可通过 `xm 12` (`xm tunnel cdn`) 自定义单个或多个 Cloudflare 优选 IP/优选域名与官方 HTTPS 端口（如 `443/2053/2083/2087/2096/8443`，支持 IPv6 自动方括号封装与 `xm sub` 多节点展开）。
   * 特点：源站隐藏在 Cloudflare 后面，防墙、救砖、晚高峰优化；**节点 4 (CF Tunnel 优选)** 由 `cloudflared -> HTTP://127.0.0.1:8080` 免证书纯内网回源，无需暴露公网入站端口。若使用 Clash.Meta (Mihomo) / sing-box 等不支持 Xray `domain+DoH` 动态 ECH 语法的客户端，可使用 `xm sub --no-ech` 导出或执行 `xm ech cdn off`。
 * **🛡️ 直连节点：【VLESS - XHTTP - TCP 直连】(仅原生 VPS 模式)**
   * 连接地址：你的真实域名/IP (默认 443)

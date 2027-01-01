@@ -20,7 +20,7 @@
 hy2_print_help() {
     cat << 'EOF'
 用法:
-  xm hy2                                   打开 Hysteria2 交互管理菜单 (等价于 xm 20)
+  xm hy2                                   打开 Hysteria2 交互管理菜单 (等价于 xm 11)
   xm hy2 status                            查看 Hysteria2 节点状态、内核跳跃规则与分享链接
   xm hy2 test [--fix]                      真机沙箱自检 Hysteria2 本地 QUIC 握手与端口跳跃规则 (--fix 自动修复丢失跳跃规则)
   xm hy2 enable [选项]                     开启或更新 Hysteria2 节点配置

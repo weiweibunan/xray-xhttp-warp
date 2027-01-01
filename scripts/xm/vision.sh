@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 可选直连入站，独立 TCP 端口，复用主节点的证书、UUID 与路由。
 vision_help() {
-    echo "用法：xm vision 或 xm 26，子命令 status | enable [端口] | link | disable"
+    echo "用法：xm vision 或 xm 10，子命令 status | enable [端口] | link | disable"
     echo "需要原生直连 TLS 节点。默认 9443/tcp，启用或修改端口会重载运行中的 Xray。"
 }
 
