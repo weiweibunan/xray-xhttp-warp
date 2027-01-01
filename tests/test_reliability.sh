@@ -106,17 +106,19 @@ sed 's/ ssh vision)/ ssh)/' scripts/xm_ctl.sh > "$cli"
 cp "$cli" "$tmp/original"
 cp scripts/xm/*.sh scripts/{common,install_cert}.sh "$target/"
 rm "$target/vision.sh"
+XM_LIB_DIR="$target" REPO_URL=file:///missing bash scripts/xm_ctl.sh --help > "$tmp/offline"
+grep -q update-script "$tmp/offline"
 echo '# old' >> "$target/core.sh"
 cp "$target/core.sh" "$tmp/oldcore"
 # Stage a broken target, then simulate an entry point replacement failure.
-mv "$tmp/release-files/scripts/xm/vision.sh" "$tmp/hidden"
-if _xm_publish_release "$tmp/release-files" "$target" "$cli" 2>/dev/null; then exit 1; fi
-cmp "$tmp/oldcore" "$target/core.sh"
-mv "$tmp/hidden" "$tmp/release-files/scripts/xm/vision.sh"
 mv() {
     if [ "${!#}" = "$cli" ]; then return 1; fi
     command mv "$@"
 }
+command mv "$tmp/release-files/scripts/xm/vision.sh" "$tmp/hidden"
+if _xm_publish_release "$tmp/release-files" "$target" "$cli" 2>/dev/null; then exit 1; fi
+cmp "$tmp/oldcore" "$target/core.sh"
+command mv "$tmp/hidden" "$tmp/release-files/scripts/xm/vision.sh"
 if _xm_publish_release "$tmp/release-files" "$target" "$cli" 2>/dev/null; then exit 1; fi
 unset -f mv
 cmp "$tmp/original" "$cli"
@@ -133,5 +135,6 @@ echo "[OK] Target module list, incomplete update, failed publish and offline rol
 # Only inspect uninstall scope. Never invoke the actual remover in tests.
 uninstall_body=$(declare -f uninstall_xray)
 [[ "$uninstall_body" == *'keep_warp=1'* && "$uninstall_body" == *'--purge-warp'* ]]
+[[ "$uninstall_body" == *'_core_is_only_warp_mode'* ]]
 [[ "$uninstall_body" != *'/root/.acme.sh'* && "$uninstall_body" != *'autoremove'* ]]
 echo "[OK] Shared acme.sh and WARP preservation defaults"

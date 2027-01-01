@@ -28,7 +28,7 @@ jobs:
           python-version: '3.13'
 
       - name: Install shellcheck
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck jq
 
       - name: Run bash syntax & regression tests
         run: bash tests/test_regressions.sh
@@ -36,9 +36,13 @@ jobs:
       - name: Run shellcheck (fail on errors; summarize warnings)
         run: |
           mapfile -t SH_FILES < <(find . -name '*.sh' -not -path './.git/*' | sort)
-          shellcheck --severity=error "${SH_FILES[@]}"
-          echo "=== ShellCheck warning count (non-blocking baseline) ==="
-          shellcheck --severity=warning -f gcc "${SH_FILES[@]}" | wc -l || true
+          report="$RUNNER_TEMP/shellcheck.json"
+          rc=0
+          shellcheck --severity=warning --format=json "${SH_FILES[@]}" > "$report" || rc=$?
+          if (( rc > 1 )); then exit "$rc"; fi
+          jq -r '.[] | select(.level == "error") | "\(.file):\(.line):\(.column) SC\(.code) \(.message)"' "$report"
+          jq '[.[] | select(.level == "warning")] | length | "ShellCheck warnings: \(.)"' -r "$report"
+          jq -e 'type == "array" and all(.[]; .level != "error")' "$report" > /dev/null
 
       - name: Download latest Xray-core release (linux-64)
         env:

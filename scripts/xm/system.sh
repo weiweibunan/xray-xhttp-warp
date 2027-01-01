@@ -529,7 +529,9 @@ uninstall_xray() {
         fi
     fi
 
-    stop_xray
+    # In WARP-only mode stop_xray disconnects the shared client. Explicit
+    # --purge-warp already performs disconnection after confirmation below.
+    if ! _core_is_only_warp_mode; then stop_xray; fi
     hy2_hop_teardown
     local vision_tcp
     vision_tcp=$(vision_port 2>/dev/null || true)

@@ -65,6 +65,7 @@ fi
 _xm_all_modules_present() {
     local _m
     for _m in "${XM_MODULES[@]}"; do
+        [ "$_m" != vision ] || continue
         [ -f "${_XM_MOD_DIR}/${_m}.sh" ] || return 1
     done
     return 0
@@ -203,12 +204,12 @@ _xm_load_modules() {
             if [ -f "${_XM_MOD_DIR}/${_m}.sh" ]; then
                 continue
             fi
-            if [ "$_m" = vision ]; then
-                echo "缺少可选模块 vision，请在联网后执行 xm update-script" >&2
-                continue
-            fi
             if ! curl -fsSL --connect-timeout 15 --retry 3 "${_repo}/scripts/xm/${_m}.sh${_cb}" -o "${_stage}/${_m}.sh" || \
                ! bash -n "${_stage}/${_m}.sh" 2>/dev/null; then
+                if [ "$_m" = vision ]; then
+                    rm -f "$_stage/vision.sh"
+                    continue
+                fi
                 rm -rf "$_stage"
                 echo -e "${RED}❌ 下载或校验模块 scripts/xm/${_m}.sh 失败，请检查网络连接后重试！${PLAIN}" >&2
                 exit 1
@@ -687,7 +688,11 @@ menu() {
         echo -e " ${RED}24.${PLAIN} 彻底卸载清理组件 (uninstall)"
         echo -e " ${GREEN}25.${PLAIN} 全栈健康体检与一键自愈 (doctor) ${CYAN}[快捷键: d]${PLAIN}"
         local _vision_port
-        _vision_port=$(vision_port 2>/dev/null || true)
+        if [ -f "$_XM_MOD_DIR/vision.sh" ]; then
+            _vision_port=$(vision_port 2>/dev/null || true)
+        else
+            _vision_port="缺少模块，请执行 xm update-script"
+        fi
         echo -e " ${GREEN}26.${PLAIN} 管理 VLESS + TCP (RAW) + TLS + Vision (vision) [${_vision_port:-未开启}]"
         echo -e " ${YELLOW}0.${PLAIN} 退出菜单"
         echo -e "${BLUE}==================================================${PLAIN}"
