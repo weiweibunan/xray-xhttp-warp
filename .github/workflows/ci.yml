@@ -58,3 +58,24 @@ jobs:
         env:
           XRAY_BIN: /tmp/xray/xray
         run: python tests/verify_configs.py
+
+      - name: Compare user-space WireGuard and MASQUE in an isolated container
+        if: github.ref == 'refs/heads/fix/native-masque'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+            -subj '/CN=bench.example' -addext 'subjectAltName=DNS:bench.example' \
+            -keyout "$tmp/key.pem" -out "$tmp/cert.pem"
+          for limit in 1 0.5; do
+            echo "CPU quota $limit"
+            docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+              --user "$(id -u):$(id -g)" --cpus "$limit" --memory 128m --memory-swap 128m \
+              --tmpfs /tmp:rw,nosuid,nodev,size=8m,mode=1777 \
+              -v "$tmp:/cert:ro" -v "/tmp/xray:/xray:ro" -v "$PWD/tests:/tests:ro" \
+              -e XRAY_BIN=/xray/xray -e BENCH_CERT_DIR=/cert -e GOMAXPROCS=1 \
+              -e BENCH_MODES='wg h2 h3 h3 h2 wg' \
+              python:3.13-slim python -B /tests/bench_masque.py
+          done
