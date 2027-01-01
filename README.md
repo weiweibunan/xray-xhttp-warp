@@ -2,7 +2,7 @@
 
 在 Linux VPS 或容器上部署 Xray，用 `xm` 管理节点、订阅、证书和 WARP 分流。
 
-[安装与配置](docs/setup.md) · [全部 26 项命令](docs/commands.md) · [故障排查](#故障排查) · [更新与迁移](#更新与迁移)
+[安装与配置](docs/setup.md) · [全部 26 项命令](docs/commands.md) · [架构拓扑图](#架构拓扑图) · [故障排查](#故障排查) · [更新与迁移](#更新与迁移)
 
 ## 快速安装
 
@@ -42,6 +42,74 @@ xm sub raw       # 逐行输出节点链接
 | Cloudflare Tunnel | 通过隧道访问，纯隧道模式仅提供此类节点 | 本地 `127.0.0.1:8080` |
 
 直连端口需要在云安全组放行，以 `xm info` 显示的实际端口为准。隧道回源端口无需对公网开放。
+
+## 架构拓扑图
+
+<details>
+<summary>原生 VPS 模式 · 直连、CDN 与 WARP 分流</summary>
+
+```mermaid
+flowchart TD
+    Client(["客户端 (v2rayN / Clash.Meta / Karing)"])
+
+    subgraph CDN["Cloudflare CDN 边缘"]
+        CFEdge["Cloudflare Anycast 节点 (HTTPS)"]
+    end
+
+    subgraph VPS["VPS 服务端"]
+        Vision["vision-in (TCP + TLS + Vision，默认 9443)"]
+        In443["xhttp-cdn-443-in (TCP 443，HTTP/2 或 HTTP/1.1)"]
+        InH3["xhttp-h3-in (QUIC/UDP 443，冲突回退 8443)"]
+        InHy2["hysteria2-in (可选 QUIC + UDP 端口跳跃)"]
+
+        Router{"Xray 路由分流 (AsIs)"}
+
+        OutDirect["freedom (直连)"]
+        OutBlock["freedom firewall (拦截 geoip:private)"]
+        OutWarpV6V4["freedom (ForceIPv6v4 IPv6 优先，回退 IPv4)"]
+        WarpEngine["内置用户态 WireGuard (自适应协议栈 domainStrategy) 或 socks-warp"]
+    end
+
+    TargetDirect["常规国际网站 (原生 VPS 速度)"]
+    TargetAI["OpenAI / Gemini (IPv6 优先，自动回退 IPv4)"]
+
+    Client -->|Vision 直连| Vision
+    Client -->|XHTTP 直连| In443
+    Client -->|CDN 优选| CFEdge -->|HTTPS 回源| In443
+    Client -->|HTTP/3 直连| InH3
+    Client -->|Hy2 可选端口跳跃| InHy2
+
+    Vision --> Router
+    In443 --> Router
+    InH3 --> Router
+    InHy2 --> Router
+
+    Router -->|私网/回环 IP| OutBlock
+    Router -->|常规流量| OutDirect --> TargetDirect
+    Router -->|geosite:openai / geosite:google-deepmind| OutWarpV6V4
+
+    OutWarpV6V4 -->|dialerProxy| WarpEngine
+    WarpEngine -->|Cloudflare WARP IPv6 优先出口| TargetAI
+```
+
+</details>
+
+<details>
+<summary>容器 / NAT 模式 · Cloudflare Tunnel 与 WireGuard 分流</summary>
+
+```mermaid
+flowchart TD
+    Client(["客户端 (v2rayN / Clash.Meta / Karing)"]) -->|CF 优选 IP:443| CFEdge["Cloudflare Anycast 边缘 (自动 TLS)"]
+    CFEdge -->|Argo 双向隧道| CFTunnel["cloudflared (主动出站连接)"]
+    CFTunnel -->|HTTP 127.0.0.1:8080| Inbound["Xray (xhttp-tunnel-in)"]
+
+    Inbound --> Router{"Xray 路由分流 (AsIs)"}
+    Router -->|私网/回环 IP| OutBlock["freedom firewall (拦截 geoip:private)"]
+    Router -->|常规流量| OutDirect["freedom (容器直连出站)"] --> TargetDirect["国际互联网络"]
+    Router -->|geosite:openai / geosite:google-deepmind| OutWarp["内置 WireGuard (IPv6 优先，回退 IPv4)"] --> TargetAI["Cloudflare WARP IPv6 优先出口 (OpenAI / Gemini)"]
+```
+
+</details>
 
 ## 故障排查
 
